@@ -20,7 +20,8 @@ OUT = os.path.join(ROOT, "out", "phase1")
 CORE = {"cellGcmSys", "cellSpurs", "cellFs", "cellPad", "cellAudio", "cellVdec", "cellAdec",
         "cellAtrac", "sysPrxForUser", "cellSysutil", "cellSysmodule", "cellResc", "cellVideoOut",
         "cellSync", "cellSync2", "cellGame", "cellSaveData", "cellRtc", "cellPamf", "cellDmux",
-        "cellSpursJq", "cellFiber", "libmixer", "cellL10n", "cellFont", "cellFontFT"}
+        "cellSpursJq", "cellFiber", "libmixer", "cellL10n", "cellFont", "cellFontFT",
+        "sys_fs", "sys_io"}   # sys_fs = cellFs*, sys_io = cellPad*
 # Online / PSN / Uplay plumbing: clean offline answers so boot never waits on them.
 ONLINE_PREFIX = ("sceNp", "cellNetCtl", "cellHttp", "cellSsl", "sys_net", "cellNetAoi",
                  "cellVoice", "cellSysutilAvc", "sceNpTrophy", "cellRudp")
