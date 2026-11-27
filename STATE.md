@@ -16,5 +16,5 @@ Ninja 1.13.2, Vulkan SDK 1.4.363.0. No FFmpeg yet (only cellVdec needs it; ATRAC
 - EBOOT.BIN and UplayBrowser.ppu.self are retail SELF (SCE, key rev 0x1c). Shaders are NPD .sdat. No game .sprx.
 - BLOCKED: decrypt EBOOT.BIN with `tools\rpcs3\rpcs3.exe --decrypt <EBOOT.BIN>` (user runs it), then run the audit.
 
-## Open decisions (user)
-- Windows renderer: upstream runs games only on D3D12; Vulkan on Windows is opt-in/early.
+## Decisions
+- 2026-11-27: bring-up on D3D12 (only Windows backend that runs games upstream); Vulkan stays the target after boot.
