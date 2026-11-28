@@ -238,6 +238,33 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
   0x1C2/0x3C from the same lr: check. Job binary 0x1E7AE00 runs interpreted (lift it at base 0x7C00 later).
   BLACKLIST_PM_LSDUMP=<dir>: src/compat/pm_lsdump.c snapshots every PM context's LS+regs every 30 s.
   PM disassembly: scratchpad-style script over tools/prx/libspurs_jq.prx, LS x = file 0x7300 + x - 0xA00.
+- M5 STALL AFTER THE CINEMATIC (2026-11-28, runs 15-21, 840-900 s each; frames stop at ~11500-12960, the
+  last ones near-black, game threads keep running). Fixed so far:
+  - job fp 0x343F840C4887F4E4 (70688 B, chain 1, NOT in the EBOOT, streamed from data) was dropped -> FIFO
+    jump-park resyncs. lift_spujob.py JOB_FILES lifts SPU_DUMP_MISS captures from tools/spujobs/ (ignored,
+    game-derived; recapture with SPU_DUMP_MISS=<dir> if missing). Now ~650 hits/run, no late resyncs.
+  - job fp 0xA525A4C0774FE89D (14656 B) = Edge "JobExtrudeAndCull" (shadow extrusion), lifted the same way.
+  Open (not reproducible every run, timing-dependent):
+  a) run20: A525 job runs once and hits "EDGE ASSERTION FAILURE" line 462 of JobExtrudeAndCull.cpp
+     (assert fn LS 0x630, prints string 0x3480, stop 0x3FFF -> "[spu] img=... synthesised stop 0x3FFF at LS
+     0x00668"). Check at 0x21B4: (r88 + *(r81)) & 15 != 0; fn 0x2038(r3,r4): r88 = word at r4+0x54 (param
+     struct, likely in the ioBuffer). Then the PPU spins forever in func_0127ECE0 (lwarx loop on obj+0x1D0,
+     obj 0x1184C510 in run20) waiting for the job's completion. Suspect our spurs_job.c LS layout (ioBuffer
+     packing: each DMA element is rounded to 16 B; hardware may keep the EA's low 4 bits, or a field is
+     read differently). Diag ready: BLACKLIST_DIAG_JOBSIZE=14656 (src/compat/job_diag.c, patched spurs_job.c)
+     dumps layout + descriptor for the first 3 such jobs. run21 never dispatched it (timing), retry.
+  b) run21: main loop iterates a list with NULL entries: HOTREAD on NULL+0x10/0xC in func_013E2134
+     (lr 0x013E2200), entries at [obj+0x30]+i -> +0x44 = 0. Probably data an SPU job should have built.
+  c) taskset 0x11379C00 runs out of ids ("no free task id (all 128 enabled)"): tasks of images 317482287
+     (spuelf_2ec652f9) / 293873639 (18427e7f) wait forever in a counting-semaphore loop (lifted fn 0x4664:
+     GETLLAR/PUTLLC decrement, waits at 0x46F4 while 0) on line 0x16C5CE00 (run19). Find the producer.
+  d) harmless so far: worker-thread exit callback through a destroyed object (null-call lr 0x00197428).
+  Tools added: BLACKLIST_PM_LSDUMP=<dir>, PPU_HOTMAP=1 (upstream), the "[evt] LONG flag_wait" print (20 s).
+  Test command (900 s; the stall shows at ~frame 12000):
+  BLACKLIST_USERDATA=... RSX_LIVE_DRAW=1 LD_FRAME_DUMP=out/m5/ldN LD_FRAME_DUMP_EVERY=240
+  PAD_SCRIPT="8:0x0008,14:0x0008,20:0x0008,28:0x4000,36:0x4000" SPU_DUMP_MISS=out/m5/missN
+  .venv/Scripts/python scripts/run_secondary.py --timeout 900 --log out/m5/runN.log -- build/d3d12/ProjectBlacklist.exe
+  game/PS3_GAME/USRDIR/EBOOT.elf     (mkdir the ld/miss dirs first; frames are PPM, mean brightness check).
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches
   the main menu. Verify with LD_FRAME_DUMP frames. Vulkan target later (draw engine needs guest programs
   + glslang).

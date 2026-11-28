@@ -52,6 +52,7 @@ JOBS = [
 # ignored by git). (file name in tools/spujobs, fingerprint)
 JOB_FILES = [
     ("spujob_343F840C4887F4E4_70688.bin", 0x343F840C4887F4E4),   # chain 1 job from gameplay start (not in EBOOT)
+    ("spujob_A525A4C0774FE89D_14656.bin", 0xA525A4C0774FE89D),   # job 0x117E5D80 at gameplay start (not in EBOOT)
 ]
 
 # SPURS policy modules carried inside firmware PRXs (tools/prx/<module>.prx, decrypted,

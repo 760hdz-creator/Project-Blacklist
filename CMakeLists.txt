@@ -213,6 +213,14 @@ bl_patch_upstream(runtime/spu/spu_channels.c
              ((ctx->pc & SPU_LS_MASK) == SPURS_PM_EXIT_TO_KERNEL_LS ||
               (ctx->pc & SPU_LS_MASK) == SPURS_PM_SELECT_WORKLOAD_LS)))) { /* Project Blacklist */")
 
+# Diagnostics: BLACKLIST_DIAG_JOBSIZE=<bytes> dumps a job's LS layout + descriptor (src/compat/job_diag.c).
+bl_patch_upstream(runtime/spu/spurs_job.c
+    REPLACE
+        "    /* SPURS_JOB_DESCDUMP=1: hexdump the guest job descriptor."
+        "    { extern void bl_job_diag(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)@SEMI@
+      bl_job_diag(job_ea, size_bin, dsz, io_ls, out_ls, s_ls, stack_top, n_dma, n_cache)@SEMI@ } /* Project Blacklist */
+    /* SPURS_JOB_DESCDUMP=1: hexdump the guest job descriptor.")
+
 # SPU programs lifted by scripts/lift_spu.py into src/gen/spu (upstream
 # build_spu_workloads.py; sources.cmake lists the registered images and the
 # fingerprint table, which self-registers from a constructor).
