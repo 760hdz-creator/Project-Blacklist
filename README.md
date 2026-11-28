@@ -1,5 +1,7 @@
 ﻿<div align="center">
 
+<img src="docs/banner.jpg" alt="Project Blacklist" width="100%">
+
 # Project Blacklist
 
 **Tom Clancy's Splinter Cell: Blacklist (PS3) rebuilt as a native PC game.**
