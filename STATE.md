@@ -144,8 +144,22 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
   .venv/Scripts/python scripts/run_secondary.py --timeout 180 --log out/m3/x.log -- build/d3d12/ProjectBlacklist.exe
   game/PS3_GAME/USRDIR/EBOOT.elf   (CELLMARK_DUMP reads the legacy backbuffer: always black with the live engine.)
 - Job descriptors: +0x78 holds the job's command-buffer EA (BLACKLIST_DIAG_JOBDESC=1 prints them).
-- NEXT (needs a new milestone from the user): press-start text/UI overlay, input, menus; Vulkan target later
-  (draw engine needs guest programs + glslang).
+- M4 progress (2026-11-27): PRESS START SCREEN RENDERS (out/m4/ld4 frames ~1260-1620: logo, "PRESS START",
+  autosave notice). Root cause of the frozen backdrop: OUR shim cellFiberPpuContextSelf (0x34A81091) took r3 as
+  an out-pointer and stored 0 through it; the function takes no argument and returns the context. func_0018E260
+  calls it with the new "MyLevel" object in r3, so the store zeroed its vtable -> NULL calls on tid 6 every frame,
+  no menu, no pad polling. Found by PPU_WWATCH on the heap band 0x11CB0000+0x20000 (object EA moves per run).
+  Also added HLE cellSpursJoinTask2 (0xA7A94892, waits on the enabled bit, exit code from +0x1980) and
+  cellSpursDestroyTaskset2 (0x1EBCF459); both were faked CELL_OK before. NID names: hash the strings in
+  tools/rpcs3/*.exe (433 cellSpurs/cellFiber/... names).
+- userdata/dev_flash/sys/external/flashMP3.pic must exist (copy from tools/rpcs3/dev_flash, firmware-derived,
+  not committed), else "cellMSMP3Decoder: Error loading MP3 codec".
+- Pad input: PAD_SCRIPT="<sec>:<mask>,..." times count from the FIRST cellPadGetData poll; START=0x0008,
+  CROSS=0x4000 (DIGITAL1 low byte, DIGITAL2 in bits 8-15). PAD_FILE=<path> for closed loop. "[cellPad] GetData
+  polling begins" marks the first poll (it never printed while MyLevel was broken).
+- Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches
+  the main menu. Verify with LD_FRAME_DUMP frames. Vulkan target later (draw engine needs guest programs
+  + glslang).
   Run M3 test: BLACKLIST_USERDATA=... BLACKLIST_WINDOW=secondary CELLMARK_DUMP=60 CELLMARK_DUMP_MINDRAWS=1
   CELLMARK_DUMP_DIR=out/m3/frames build/d3d12/ProjectBlacklist.exe game/PS3_GAME/USRDIR/EBOOT.elf
   Tools: PS3_HLE_ARGS=<nid hex> logs one import's args; NIDs = sha1(name+6759659904250490566427499489741A)[:4] LE.
