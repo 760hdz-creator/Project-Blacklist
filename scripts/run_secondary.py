@@ -105,7 +105,7 @@ def main():
         rc = code.value
     k32.CloseHandle(pi.hThread)
     k32.CloseHandle(pi.hProcess)
-    print(f"run_secondary: rc={rc} (window at {x},{y})")
+    print(f"run_secondary: rc={rc} (0x{rc:08X}) (window at {x},{y})")
     sys.exit(rc if rc < 256 else 1)
 
 

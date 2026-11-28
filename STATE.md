@@ -323,6 +323,44 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     size_io/size_out for layout and in the LS descriptor copy. bl_job_settle/snapshot removed (wrong
     theory). Stack-guard -64 fix stays (run27 had BOTH guards: 0x3FE0 memcheck + 0x3FF0 stack).
     Testing in run38.
+  - POST-CINEMATIC STALL FIXED (run39, commit ebcd1dc): A525 ran 42x, 0 asserts, frames to 19808 in
+    1200 s (900 s ~ frame 16992). In-engine scene renders after the cinematic (ld39 frame 12480+: night
+    sky, horizon, waypoint marker, lens flares), nearly static to 19680 -> likely waiting for input.
+    Runs now need --timeout 1200 (the cinematic ends ~600-900 s, varies by run). run40: PAD_STICK
+    "128,0,128,128,800,1180" (left stick forward 800-1180 s) + CROSS at 760/780 s to test movement.
+    Log floods (>5 GB) happened in 2 of ~7 runs (run33 early, run38 at frame 11648): unexplained, the
+    5 GB kill guard in the run command handles them.
+  - run40 (2026-11-28): much faster (cinematic done by ~7 min), in-game night scene at frame 13320, then
+    frames STOP. Watchdog: render thread tid 11 in func_00BDE8B8 (from func_012900F8+0x30): usleep(100) loop
+    while *(0x20000FC0) < 0x1D947 = RSX label 252 (cellGcmGetLabelAddress(byte obj+0x6710)), a GPU fence.
+    Cause: "FIFO resync (jump-park) 0x940C0 -> put 0xA9E10, rescued 2 fences, 0 labels" right before:
+    the 50 ms GCM_PARK_GRACE_MS ran out before the Edge job filled the self-JUMP hole, the span with the
+    label release was dropped. Test: run42 with GCM_PARK_GRACE_MS=10000 (if the park then resolves, the
+    job is just late; if it still resyncs, the job never comes).
+  - run41 (16:41, frames to 15600 then stop ~630 s): another stall form, also right after a jump-park
+    resync (0x20F9F0, line 9986473): render tid 11 waits in LLE libspurs_jq (lr 0x481030D8, jq 0x11390A00)
+    on flag 1 bits 0x4 ("LONG flag_wait" from line 9992444).
+  - TWO SESSIONS on this repo (2026-11-28): session B drives the game and owns job performance
+    (spurs_job.c, job_diag.c, BLACKLIST_JOBPROF; runs out/m5/fb_runN). The other session owns the FIFO
+    park/resync stall (cellGcmSys.c patch copy, run_secondary.py; runs out/m5/cc_runN). One game
+    instance at a time. Pending test: run40 command + GCM_PARK_GRACE_MS=10000.
+  - [session B] run41 pad script: START+CROSS at 200/203 s and 300/303 s seems to skip cinematic parts
+    (frame 15200 by 600 s). BLACKLIST_JOBPROF=1 (job_diag.c + 3 marks patched into spurs_job.c) prints per
+    job-binary size: count, stage/run/post us, busy %, job-thread count, every 10 s. run42 (menus only,
+    window closed externally at ~70 s): ~50 us per job (stage ~14 + run ~20 + post ~7), 2 job threads.
+    So the gameplay ~1 fps of run41 is probably NOT job cost (my 2.4 ms/job estimate was wrong).
+    fb_run43 (17:29-17:50): GCM_PARK_GRACE_MS=10000 + JOBPROF + run41 pad script, 1200 s.
+  - [session B] fb_run43 RESULT: with GCM_PARK_GRACE_MS=10000 there are 0 jump-park resyncs and frames
+    keep coming (21664 @600 s, 32352 @900 s, 42336 @1180 s, ~36 fps late). The Edge job that fills the
+    self-JUMP hole is late, not missing. Jobs: 21216 B ~2430/s 25 us, 70688 B (0x343F) ~1970/s 83 us,
+    ~22% of one thread, 2 job threads. BUT the dark-sky scene of run41/fb_run43 is the PAUSE screen
+    (HUD "PAUSED" bottom right, frame 42960): START at 300 s paused the game. Use only the 200/203 s
+    START+CROSS. fb_run44 (17:55-18:16) tests that + stick 500-1180 s.
+  - PARK GRACE DEFAULT (2026-11-28, after fb_run43): blacklist_paths.cpp prepare now sets
+    GCM_PARK_GRACE_MS=10000 unless the environment sets it. Not built yet (exe locked by fb_run44).
+    Side effect: a park the title really abandons now freezes the FIFO once for 10 s. Fallback if that
+    bites: make the resync rescue walk (cellGcmSys.c ~1954) step past CALLs instead of stopping there,
+    so label releases after a CALL are not lost.
   - USER REPORT 2026-11-28: the cutscene STUTTERS (seen live on the 2nd monitor). Suspects: log spam
     (~1.6M stderr lines/run), PPM dumps, interpreted SPU code. Check with a clean run (no diag env) after the stall.
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches

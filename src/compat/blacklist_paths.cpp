@@ -93,6 +93,13 @@ static void blacklist_prepare(const char* elf)
     set_default("PS3_GAMEDATA_ROOT", user);
     set_default("PS3_HDD1_ROOT", user / "dev_hdd1");
     set_default("PS3_DEV_FLASH", user / "dev_flash");
+
+    /* Edge geometry SPU jobs fill self-JUMP holes in the command buffer, and
+     * ours often land later than the runtime's 50 ms park grace. The resync
+     * then drops the span, with the label release the render thread waits on
+     * (run40: label 252 never reached, frames stop). With 10 s: no jump-park
+     * resync in 1200 s and frames keep coming (fb_run43). */
+    set_default("GCM_PARK_GRACE_MS", "10000");
 }
 
 /* The template runner never reads PARAM.SFO, so cellGame keeps its placeholder
