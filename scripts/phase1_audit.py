@@ -3,7 +3,7 @@ EBOOT.elf and write a short Markdown report.
 
     .venv/Scripts/python scripts/phase1_audit.py game/PS3_GAME/USRDIR/EBOOT.elf
 
-Output goes to out/phase1/ (ignored by git). ps3recomp is expected at tools/ps3recomp.
+Output goes to out/phase1/ (ignored by git). ps3recomp is the submodule at external/ps3recomp.
 """
 import collections
 import json
@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TOOLS = os.path.join(ROOT, "tools", "ps3recomp", "tools")
+TOOLS = os.path.join(ROOT, "external", "ps3recomp", "tools")
 OUT = os.path.join(ROOT, "out", "phase1")
 
 # Modules the engine needs for real (HLE must work, not just return CELL_OK).

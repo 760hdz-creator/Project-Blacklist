@@ -30,6 +30,27 @@ Early research. Nothing is playable yet.
 4. SPU jobs: recompile or HLE.
 5. RSX/GCM command stream to a native renderer.
 
+## Building
+
+Windows 10/11 x64. You need Python 3.10+, CMake 3.20+, Ninja, LLVM (clang-cl), the VS 2022 Build Tools C++ x64
+toolset (headers and libraries only, no IDE) and the Vulkan SDK. You also need your own decrypted `EBOOT.elf` of
+BLUS31025.
+
+```powershell
+git clone --recurse-submodules <repo>
+python -m venv .venv; .venv\Scripts\pip install -r external\ps3recomp\tools\requirements.txt
+.venv\Scripts\python scripts\lift.py <dump>\PS3_GAME\USRDIR\EBOOT.elf   # writes src/gen/ppu
+powershell -File scripts\build.ps1 -Rsx d3d12                          # or null / vulkan
+```
+
+| Path | What |
+|---|---|
+| `external/ps3recomp` | upstream toolkit, pinned submodule, never edited |
+| `src/gen/` | lifted code from `scripts/lift.py`, generated, not in git |
+| `src/compat/` | game-specific code: runner, path mapping, HLE overrides, NID shims, hooks |
+| `scripts/` | lift, build and audit scripts |
+| `docs/` | audit results and design notes |
+
 ## Legal
 
 Splinter Cell and Splinter Cell: Blacklist are trademarks of Ubisoft. This project is not affiliated with or endorsed
