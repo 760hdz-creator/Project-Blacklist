@@ -69,6 +69,23 @@ set(PS3RECOMP_SCAFFOLD
 
 file(GLOB COMPAT_SOURCES CONFIGURE_DEPENDS "${COMPAT_DIR}/*.cpp" "${COMPAT_DIR}/*.c")
 
+# Read-only disc mounts and the EDAT cache location (src/compat/fs_guard.cpp,
+# edat_cache.cpp): force-include a renaming header into the two upstream files
+# that need it, without editing upstream.
+set(FS_INJECT_SOURCES
+    "${PS3RECOMP_DIR}/runtime/ppu/ppu_fs.cpp"
+    "${PS3RECOMP_DIR}/runtime/syscalls/sys_fs.c")
+if(MSVC)
+    set(FS_INJECT_FLAG "/FI${COMPAT_DIR}/fs_guard_inject.h")
+else()
+    set(FS_INJECT_FLAG "-include;${COMPAT_DIR}/fs_guard_inject.h")
+endif()
+set_source_files_properties("${PS3RECOMP_DIR}/runtime/ppu/ppu_fs.cpp" PROPERTIES
+    COMPILE_OPTIONS "${FS_INJECT_FLAG}")
+# sys_fs.c is built inside the runtime library's directory scope.
+set_source_files_properties("${PS3RECOMP_DIR}/runtime/syscalls/sys_fs.c"
+    TARGET_DIRECTORY ps3recomp_runtime PROPERTIES COMPILE_OPTIONS "${FS_INJECT_FLAG}")
+
 add_executable(ProjectBlacklist
     ${COMPAT_SOURCES}
     ${PS3RECOMP_SCAFFOLD}

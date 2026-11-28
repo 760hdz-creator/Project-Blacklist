@@ -36,6 +36,9 @@
 namespace fs = std::filesystem;
 
 static const char* kTitleId = "BLUS31025";
+static std::string s_sfo;   /* <game>/PS3_GAME/PARAM.SFO, for the start hook */
+
+extern "C" void cellGame_init_from_paramsfo(const char* sfo_path);
 
 static fs::path exe_dir()
 {
@@ -75,13 +78,16 @@ static void blacklist_prepare(const char* elf)
     const char* ud = getenv("BLACKLIST_USERDATA");
     fs::path user = (ud && *ud) ? fs::path(ud) : exe_dir() / "userdata";
 
-    fs::create_directories(user / "dev_hdd0" / "game" / kTitleId / "USRDIR", ec);
+    /* Not game/<id>: the title creates it through cellGameCreateGameData when it
+     * installs, and a pre-made one would read as "already installed". */
+    fs::create_directories(user / "dev_hdd0" / "game", ec);
     fs::create_directories(user / "dev_hdd0" / "home" / "00000001" / "savedata", ec);
     fs::create_directories(user / "dev_hdd1", ec);
     fs::create_directories(user / "dev_flash", ec);
     if (ec) fprintf(stderr, "[paths] could not create %s: %s\n",
                     user.generic_string().c_str(), ec.message().c_str());
 
+    s_sfo = (game / "PS3_GAME" / "PARAM.SFO").generic_string();
     set_default("PS3_VFS_ROOT", game);
     set_default("PS3_HDD0_ROOT", user / "dev_hdd0");
     set_default("PS3_GAMEDATA_ROOT", user);
@@ -89,11 +95,18 @@ static void blacklist_prepare(const char* elf)
     set_default("PS3_DEV_FLASH", user / "dev_flash");
 }
 
+/* The template runner never reads PARAM.SFO, so cellGame keeps its placeholder
+ * title id (BLES00000) and every /dev_hdd0/game/<id> path is wrong. */
+static void blacklist_start(const char*)
+{
+    if (!s_sfo.empty()) cellGame_init_from_paramsfo(s_sfo.c_str());
+}
+
 namespace {
 struct Register {
     Register()
     {
-        static const PortExtensionCallbacks cb = { blacklist_prepare, nullptr, nullptr, nullptr };
+        static const PortExtensionCallbacks cb = { blacklist_prepare, blacklist_start, nullptr, nullptr };
         port_extension_register(&cb);
     }
 } s_register;
