@@ -48,11 +48,19 @@ JOBS = [
 ]
 
 # SPURS policy modules carried inside firmware PRXs (tools/prx/<module>.prx, decrypted,
-# not committed): (module, offset in the PRX's address space, size, fingerprint).
+# not committed): (module, offset in the PRX's address space, size, fingerprint, lift size).
 # The runtime loads a policy module at LS 0xA00 and enters it there
-# (runtime/spu/spurs_policy.c), and finds it by the FNV-1a-64 of all its bytes.
+# (runtime/spu/spurs_policy.c), and finds it by the FNV-1a-64 of its `size` bytes.
+# A module may DMA more of itself from wklCurrentAddr + size; `lift size` covers that
+# too, so functions that run across the first part's end are lifted whole. (With only
+# the first 16 KB lifted, the JobQueue function at LS 0x4994 ended at 0x4A00 without a
+# successor, returned with a stale pc and the drain re-entered 0x49C8 forever on the
+# lane that had just fetched a job.)
 PMS = [
-    ("libspurs_jq", 0x7200, 16384, 0x176499270D9C012A),   # JobQueue policy module (AddWorkload pm=0x48107200)
+    # JobQueue policy module (AddWorkload pm=0x48107200). LS 0xA00..0x6600: both parts
+    # (second part DMA'd from 0x4810B200 to LS 0x4A00). The init code at LS 0x8000..0x8490
+    # stays interpreted: job binaries are loaded over it at LS 0x7C00.
+    ("libspurs_jq", 0x7200, 16384, 0x176499270D9C012A, 0x5C00),
 ]
 PM_LS = 0xA00
 
@@ -139,10 +147,10 @@ def main():
         srcs.append(lift(name, code, 0, 0))
         regs.append((name + "_", 0, 0x30000000 | (fp & 0x0FFFFFFF), [(fp, name)]))
 
-    for module, off, size, want_fp in PMS:
+    for module, off, size, want_fp, lift_size in PMS:
         prx = open(os.path.join(ROOT, "tools", "prx", module + ".prx"), "rb").read()
-        code = read_ea(prx, off, size)
-        fp = fnv1a64(code)
+        code = read_ea(prx, off, lift_size)
+        fp = fnv1a64(code[:size])
         if fp != want_fp:
             sys.exit(f"[lift_spujob] {module}+0x{off:X}: fingerprint 0x{fp:016X}, expected 0x{want_fp:016X}")
         name = f"spupm_{fp:016X}"

@@ -177,15 +177,32 @@ bl_patch_upstream(runtime/syscalls/sys_event.c
 # branch-to-0 at 0x9D4 and the module never ran a job.
 bl_patch_upstream(runtime/spu/spu_interp.c
     REPLACE
+        "#include \"spu_interp_tables.inc\""
+        "#include \"spu_interp_tables.inc\"
+_Thread_local int bl_svc_from_interp@SEMI@ /* Project Blacklist: kernel service reached from interpreted code */"
         "if (ctx->pc == 0xA70u) {"
         "/* Project Blacklist: SPURS kernel services (exitToKernel 0x9C0, selectWorkload 0x9D0) are
          * intercepted by the resolver only@SEMI@ hand them back instead of interpreting empty LS. */
         if (ctx->policy_mode && (ctx->pc == 0x9C0u || ctx->pc == 0x9D0u)) {
+            bl_svc_from_interp = 1@SEMI@
             g_spu_interp_steps = steps@SEMI@ g_spu_interp_last_pc = ctx->pc@SEMI@ return ctx->pc@SEMI@
         }
         if (ctx->pc == 0xA70u) {")
+# A selectWorkload call from INTERPRETED code (bl_svc_from_interp, set above) must
+# resume interpreting at its return address: the interpreter has already returned,
+# so the plain "pc = link" ended the whole policy-module run there (pc 0x5F54) and
+# the next run restarted at 0xA00 -- the JobQueue module spun poll -> fetch -> poll
+# and never fetched a job.
 bl_patch_upstream(runtime/spu/spu_channels.c
     REPLACE
+        "        extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls, g_spurs_pm_exited@SEMI@"
+        "        extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls, g_spurs_pm_exited@SEMI@
+        extern _Thread_local int bl_svc_from_interp@SEMI@ const int bl_fi = bl_svc_from_interp@SEMI@ bl_svc_from_interp = 0@SEMI@ /* Project Blacklist */"
+        "              if (sp) memcpy(ctx->ls + 0x100, vm_base + sp, 0x80)@SEMI@ }"
+        "              if (sp) memcpy(ctx->ls + 0x100, vm_base + sp, 0x80)@SEMI@ }
+            { extern void bl_pm_lsdump(const spu_context*, unsigned)@SEMI@ bl_pm_lsdump(ctx, n)@SEMI@ } /* Project Blacklist diag */
+            ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK@SEMI@ /* Project Blacklist: resume the interpreter */
+            if (bl_fi && !spu_lifted_lookup(ctx, ctx->pc) && spu_smc_microstep(ctx)) return@SEMI@"
         "            spu_lifted_lookup(ctx, ctx->pc)) {"
         "            (spu_lifted_lookup(ctx, ctx->pc) || (ctx->policy_mode &&
              ((ctx->pc & SPU_LS_MASK) == SPURS_PM_EXIT_TO_KERNEL_LS ||
