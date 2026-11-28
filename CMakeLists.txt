@@ -51,6 +51,51 @@ message(STATUS "Blacklist: ${RECOMP_SOURCE_COUNT} lifted source file(s), RSX=${B
 # The runtime as a subdirectory, so its link requirements come with the target.
 add_subdirectory("${PS3RECOMP_DIR}" "${CMAKE_BINARY_DIR}/ps3recomp_sdk" EXCLUDE_FROM_ALL)
 
+# SPURS JTS (jump-to-self) in the job chain walker (src/compat/spurs_jts/*.inc).
+# jc_execute and its state are static in upstream cellSpurs.c, so a hook from a
+# compat file cannot reach them. Build a patched COPY instead: insert two
+# #includes at fixed anchors, fix the copy's relative includes, and swap the copy
+# into ps3recomp_runtime in place of the upstream file. Upstream is not edited.
+# A missing anchor (upstream changed) stops the configure.
+set(SPURS_UPSTREAM "${PS3RECOMP_DIR}/libs/spurs/cellSpurs.c")
+set(SPURS_PATCHED "${CMAKE_BINARY_DIR}/patched/cellSpurs.c")
+set(JTS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/compat/spurs_jts")
+file(READ "${SPURS_UPSTREAM}" _spurs)
+set(_a1 "        if (cmd != 0 && op == 0) {                    /* JOB */")
+set(_a2 "            jc_run_one_job((u32)(cmd & ~7ull), idx, size_desc);")
+foreach(_a IN ITEMS "${_a1}" "${_a2}")
+    string(FIND "${_spurs}" "${_a}" _pos)
+    if(_pos LESS 0)
+        message(FATAL_ERROR "cellSpurs.c JTS patch: anchor not found (upstream changed?): ${_a}")
+    endif()
+endforeach()
+string(REPLACE "${_a1}" "#include \"${JTS_DIR}/jc_jts_step.inc\"\n${_a1}" _spurs "${_spurs}")
+string(REPLACE "${_a2}" "${_a2}\n#include \"${JTS_DIR}/jc_jts_after_job.inc\"" _spurs "${_spurs}")
+string(REPLACE "\"../../runtime/" "\"${PS3RECOMP_DIR}/runtime/" _spurs "${_spurs}")
+string(REPLACE "#include \"cellSpurs.h\"" "#include \"${PS3RECOMP_DIR}/libs/spurs/cellSpurs.h\"" _spurs "${_spurs}")
+file(WRITE "${SPURS_PATCHED}.tmp" "${_spurs}")
+file(COPY_FILE "${SPURS_PATCHED}.tmp" "${SPURS_PATCHED}" ONLY_IF_DIFFERENT)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${SPURS_UPSTREAM}" "${JTS_DIR}/jc_jts_step.inc" "${JTS_DIR}/jc_jts_after_job.inc")
+get_target_property(_rt_src ps3recomp_runtime SOURCES)
+get_target_property(_rt_dir ps3recomp_runtime SOURCE_DIR)
+set(_rt_new "")
+set(_swapped 0)
+foreach(_s IN LISTS _rt_src)
+    get_filename_component(_abs "${_s}" ABSOLUTE BASE_DIR "${_rt_dir}")
+    if(_abs STREQUAL SPURS_UPSTREAM)
+        list(APPEND _rt_new "${SPURS_PATCHED}")
+        set(_swapped 1)
+    else()
+        list(APPEND _rt_new "${_s}")
+    endif()
+endforeach()
+if(NOT _swapped)
+    message(FATAL_ERROR "cellSpurs.c JTS patch: upstream file not in ps3recomp_runtime SOURCES")
+endif()
+set_property(TARGET ps3recomp_runtime PROPERTY SOURCES "${_rt_new}")
+message(STATUS "Blacklist: cellSpurs.c built from patched copy (SPURS JTS)")
+
 # SPU programs lifted by scripts/lift_spu.py into src/gen/spu (upstream
 # build_spu_workloads.py; sources.cmake lists the registered images and the
 # fingerprint table, which self-registers from a constructor).
