@@ -382,6 +382,12 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     lwmutex each blocked thread waits on (bl_lwm_wait), BLACKLIST_WATCHDOG now prints "blocked on
     lwmutex X: owner tid N, recursion R" and every fiber-ctx (state, lr, sp, guest stack "fiberctx").
     The upstream [LWM-BLOCK] line also shows the owner, but it is capped at the first 40 blocks.
+    Built + committed 4c1696a; smoke run out/m5/cc_run1.log prints 4 suspended fiber contexts (tid 6).
+  - GAMEPLAY FPS (~8): NOT logging (fb_run46 with PS3_VERBOSE=0: 12.9 MB log, same ~8 fps). Jobs are
+    ~22% of one thread (session B). New: BLACKLIST_PROF="<from>,<to>" (src/compat/profiler.cpp +
+    patched ppu_loader.cpp accessor bl_ppu_contexts) samples every guest thread ~1/ms and prints per
+    thread the share of "HLE <name>" vs "lr <addr>". Not built yet. NEXT: run with
+    BLACKLIST_PROF=650,750 during gameplay and see which thread limits the frame rate.
   - [session B] fb_run46 (PS3_VERBOSE=0, L3 every 20 s from 500 s + CROSS 10 s after each, stick fwd
     500-1180 s): log 12.9 MB (was ~600 MB); frames 14400 @600, 16768 @900, 19040 @1180 (~8 fps late,
     same as verbose fb_run44, so logging is not the gameplay fps limit). L3 WORKS: the "PRESS L3 TO
@@ -390,6 +396,14 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     does not walk. Pad layout is right (cellPad.h: RX/RY at 4/5, LX/LY at 6/7; press mode copies digital
     to pressure). Suspects: repeated L3 toggles crouch back, CROSS taps interrupt, or Sam faces the
     climbable obstacle. NEXT fb_run47: one L3 at 580 s, no CROSS, stick fwd 600-1180 s; check "5 M".
+  - [session B] fb_run47 PAD MOVES SAM: waypoint "7 M" (cyan) at frames 13920/14640 -> "5 M" (yellow)
+    from 15840 after the stick push at 600 s (motion in frames 14880-15120), then he stops at the
+    climbable spot and "PRESS L3 TO CROUCH" + "X CLIMB" appear THERE (my L3 at 580 s came too early).
+    Tutorial order: walk -> prompt -> L3 -> CROSS climb. REMAINING M5 GAP: the lower half of the frame
+    (ground, Sam) is pure black even at 5x gain (ld_fb_run47/frame_015840: lower-half mean 2.7); only
+    sky, clouds, horizon silhouettes, HUD and prompts draw. Next lead: what draws the world geometry
+    (live-draw stats show drop{prim=8 surface=105}, textures decodefail=3; RSX_LIVE_FEED_DBG /
+    GCM_METHOD_HIST on a gameplay frame).
   - USER REPORT 2026-11-28: the cutscene STUTTERS (seen live on the 2nd monitor). Suspects: log spam
     (~1.6M stderr lines/run), PPM dumps, interpreted SPU code. Check with a clean run (no diag env) after the stall.
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches
