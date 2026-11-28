@@ -115,7 +115,8 @@ static void spurs_join_task2(ppu_context* c)
  * Also unregistered upstream and faked as CELL_OK: tid 6 polls task 0 of taskset
  * 0x11379C00 with it right before the post-cinematic task burst (run22) and was
  * told the task had already finished. Same state as JoinTask2, without waiting:
- * CELL_SPURS_TASK_ERROR_BUSY while the task's enabled bit is still set. */
+ * CELL_SPURS_TASK_ERROR_AGAIN while the task's enabled bit is still set (the
+ * caller, func_001993DC, treats only 0x80410901 as "still running"). */
 static void spurs_try_join_task2(ppu_context* c)
 {
     const uint32_t ts = (uint32_t)c->gpr[3], id = (uint32_t)c->gpr[4], out = (uint32_t)c->gpr[5];
@@ -123,8 +124,8 @@ static void spurs_try_join_task2(ppu_context* c)
     const uint8_t m = (uint8_t)(0x80u >> (id & 7));
     static unsigned n = 0;
     if (vm_base[ts + 0x30 + id / 8] & m) {
-        if (n++ < 16) printf("[hle-shim] cellSpursTryJoinTask2(ts=0x%08X id=%u) -> BUSY\n", ts, id);
-        ret(c, 0x8041090Au);   /* CELL_SPURS_TASK_ERROR_BUSY */
+        if (n++ < 16) printf("[hle-shim] cellSpursTryJoinTask2(ts=0x%08X id=%u) -> AGAIN\n", ts, id);
+        ret(c, 0x80410901u);   /* CELL_SPURS_TASK_ERROR_AGAIN */
         return;
     }
     uint8_t* e = vm_base + ts + 0x1980 + 16u * id;
