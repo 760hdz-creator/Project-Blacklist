@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 extern uint8_t* vm_base;
 
@@ -85,5 +86,13 @@ void bl_job_post(const spu_context* c, uint32_t size_bin)
     ls_dump(c, "r33", c->gpr[33]._u32[0], 0x40);
     ls_dump(c, "ctx", 0x3FBC0, 0x40);
     ls_dump(c, "io ", 0x03C00, 0x400);
+    ls_dump(c, "desc", 0x3FC00, 0x60);   /* the copy the job ran with */
+    {   /* the live guest descriptor now: differs from the copy if the PPU reused it */
+        uint32_t job = lsw(c, 0x3FBC0 + 0x2C);
+        fprintf(stderr, "[job-stop]   guest desc 0x%08X now:", job);
+        for (uint32_t k = 0; k < 0x60; k += 4) fprintf(stderr, " %08X", be32(job + k));
+        fprintf(stderr, "\n");
+    }
     fflush(stderr);
 }
+

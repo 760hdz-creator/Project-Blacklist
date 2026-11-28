@@ -294,6 +294,35 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     32 B of the ioBuffer (io 0x3C00 + 0x3F0 ends at 0x3FF0, stack base 0x4000). Fix (CMakeLists patch of
     spurs_job.c): word1 = sp - stk_base - 64. Affects every job whose buffer ends right under the stack.
     The in-place flag pass over in2 (byte i at in2+i, trailing the reads) is by design.
+  - run31 (with the -64 fix, partial: killed by Claude Code for low system memory at ~frame 12064): A525
+    STILL asserts. Now only 0x3FF0..0x3FFF is DEADBEEF = the CRT's guard right AFTER the ioBuffer
+    (fn 0x317C: table 0x3870, entry = ioBuffer + align16(desc+0x14 sizeInOrInOut); guards after each buffer
+    are by design). At the stop r83 = 0xCB, r80 = 0x3FF0: the loop prefetched list[204], one past a
+    0x330-byte (204-entry) list. Count is desc+0x50 (r90; 0xC9 in run27). Suspect a descriptor whose count
+    and list size disagree (torn/reused descriptor: the PPU reuses them per frame and our jobs run late).
+    NEXT: rerun with BLACKLIST_DIAG_JOBSIZE=14656 BLACKLIST_DIAG_JOBSTOP=14656 and compare desc+0x50 with
+    in2 size/4 for the failing instance.
+  - run32 CONFIRMED TORN DESCRIPTOR: LS copy sizeInOrInOut 0x3F0, guest 0x400 (list 0x60+0x60+0x340,
+    count 0xCD). The game publishes the JOB command before its last descriptor store; jm2 on hardware
+    DMAs the descriptor ~1 us later, our walker reads at once. No job guards used. Fix: bl_job_settle
+    (job_diag.c, first thing in patched spu_run_spurs_job): wait <= 2 ms until an in-out job's
+    sizeInOrInOut >= sum of its input DMA sizes. "[job-settle]" lines log waits. Testing in run33.
+  - run33: early hang at frame 1824 (event-queue FULL spin, NULL writes, 57 GB log; deleted). Treated as the
+    known intermittent early stall; runs now get a 5 GB log-size kill guard. run34: too slow, timeout
+    before A525. run35 (1200 s): A525 asserted again with a CONSISTENT-at-settle but torn LS copy
+    (sizeIn 0x3E0 vs list 0x3F0; guest 0x3F0). Producer func_01281FFC writes +0x14, then +0x44/+0x40,
+    +0x50, then publishes (func_00BF5468): the copy saw new in2 + old sizeIn, so the descriptor was being
+    re-armed IN PLACE while our late walker staged it. bl_job_settle now also requires two identical
+    0x100-byte snapshots 2 us apart. Testing in run36. If it still tears: snapshot once and stage from the
+    snapshot (spurs_job.c reads the guest twice: g16/g32 at the top, memcpy later).
+  - CORRECTION (run37): NOT a torn descriptor. In every run the LS sizeInOrInOut is exactly guest - 16:
+    the JOBCRT Ver14 itself subtracts 16 (constant {0,-16,-16,0} at LS 0x36C0, applied to
+    useInOut/sizeIn/sizeOut/stack in fn 0x3090) when jobType (+0x2C byte) has 0x02 =
+    CELL_SPURS_JOB_TYPE_MEMORY_CHECK, then writes DEADBEEF at buffer + size. The job manager must
+    hand such jobs sizeIn/sizeOut + 16. Fix (CMakeLists spurs_job.c patch, bl_memchk): +16 to
+    size_io/size_out for layout and in the LS descriptor copy. bl_job_settle/snapshot removed (wrong
+    theory). Stack-guard -64 fix stays (run27 had BOTH guards: 0x3FE0 memcheck + 0x3FF0 stack).
+    Testing in run38.
   - USER REPORT 2026-11-28: the cutscene STUTTERS (seen live on the 2nd monitor). Suspects: log spam
     (~1.6M stderr lines/run), PPM dumps, interpreted SPU code. Check with a clean run (no diag env) after the stall.
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches

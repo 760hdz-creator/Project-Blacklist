@@ -216,6 +216,19 @@ bl_patch_upstream(runtime/spu/spu_channels.c
 # Diagnostics: BLACKLIST_DIAG_JOBSIZE=<bytes> dumps a job's LS layout + descriptor (src/compat/job_diag.c).
 bl_patch_upstream(runtime/spu/spurs_job.c
     REPLACE
+        "    uint32_t size_out = g32(job_ea + JH_SIZE_OUT)@SEMI@"
+        "    uint32_t size_out = g32(job_ea + JH_SIZE_OUT)@SEMI@
+    /* Project Blacklist: CELL_SPURS_JOB_TYPE_MEMORY_CHECK (jobType byte 0x02). The JOBCRT
+     * (Ver14) subtracts 16 from sizeInOrInOut and sizeOut in its LS copy of the descriptor
+     * (constant {0,-16,-16,0} at LS 0x36C0 of JobExtrudeAndCull) and writes a DEADBEEF guard
+     * at buffer + size. So the job manager hands it sizes +16 and room for the guard. Without
+     * that the guard landed on the last 16 bytes of the inputs (Edge assert line 480, no
+     * completion word, render thread stuck after the prologue cinematic). */
+    const uint32_t bl_memchk = (g32(job_ea + JH_JOB_TYPE) >> 24) & 2u@SEMI@
+    if (bl_memchk) { if (size_io) size_io += 16u@SEMI@ if (size_out) size_out += 16u@SEMI@ }"
+        "    memcpy(ls + desc_ls, vm_base + job_ea, dsz)@SEMI@"
+        "    memcpy(ls + desc_ls, vm_base + job_ea, dsz)@SEMI@
+    if (bl_memchk) { ls32(ls, desc_ls + JH_SIZE_IN_OR_INOUT, size_io)@SEMI@ ls32(ls, desc_ls + JH_SIZE_OUT, size_out)@SEMI@ } /* Project Blacklist */"
         "    /* SPURS_JOB_DESCDUMP=1: hexdump the guest job descriptor."
         "    { extern void bl_job_diag(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)@SEMI@
       bl_job_diag(job_ea, size_bin, dsz, io_ls, out_ls, s_ls, stack_top, n_dma, n_cache)@SEMI@ } /* Project Blacklist */
