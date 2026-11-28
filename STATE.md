@@ -278,6 +278,24 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     cellHttpInitCookie, sceNpBasicSetPresenceDetails2 (harmless). The semaphore wait (fn 0x4664 in
     src/gen/spujob/spuelf_2ec652f9b6f3) is a GETLLAR/PUTLLC decrement of a u16 count, waits on the
     lock-line-lost event while 0. NID resolver: scratch nid2.py idea = hash every identifier in tools/rpcs3/*.exe.
+  - run25 (TryJoinTask2 -> AGAIN): "no free task id" GONE. Frames still stop after the plane cinematic
+    (ld25 frame 12000 = cinematic, 12240+ black, live-draw frames stop at 12576, SetFlipHandler re-armed 9372x).
+    Log tail = taskset 0x12246A80 task 0 signal ping-pong (normal worker, spam). src/compat/watchdog.cpp:
+    BLACKLIST_WATCHDOG="300,450,..." dumps HLE-inflight + guest lr/stack per thread (run26).
+  - ROOT OF THE POST-CINEMATIC STALL (run26 watchdog): render thread tid 11 spins in func_0127ECE0 (wait
+    while word obj+0x1D0 == 0, obj 0x1184C100, called from func_0127ECF8 lr 0x0127ED64), so flips stop
+    (frames end between 300 and 450 s). The producer is the A525 JobExtrudeAndCull job: it runs ONCE per run,
+    right then, and ends at the Edge assert EVERY run ("[spu] img=... exit: synthesised stop 0x3FFF at LS
+    0x00668"; the EDGE text is not always printed). Fix the assert -> the job writes obj+0x1D0 -> rendering
+    continues. BLACKLIST_DIAG_JOBSTOP=14656 (job_diag.c bl_job_post, patched spurs_job.c) dumps GPRs + LS at the stop.
+  - A525 ASSERT ROOT CAUSE (runs 27-30): it is the line-480 check (prefetch of list[i+1] at 0x2254), not 462.
+    At i=199 list[200] (LS 0x3FE0) read DEADBEEF: the JOBCRT (fn 0x3230) writes DEADBEEF stack guards in the
+    32 B BELOW sp - r1.word1, and upstream spurs_job.c set word1 = sp - stk_base, so the guards hit the last
+    32 B of the ioBuffer (io 0x3C00 + 0x3F0 ends at 0x3FF0, stack base 0x4000). Fix (CMakeLists patch of
+    spurs_job.c): word1 = sp - stk_base - 64. Affects every job whose buffer ends right under the stack.
+    The in-place flag pass over in2 (byte i at in2+i, trailing the reads) is by design.
+  - USER REPORT 2026-11-28: the cutscene STUTTERS (seen live on the 2nd monitor). Suspects: log spam
+    (~1.6M stderr lines/run), PPM dumps, interpreted SPU code. Check with a clean run (no diag env) after the stall.
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches
   the main menu. Verify with LD_FRAME_DUMP frames. Vulkan target later (draw engine needs guest programs
   + glslang).

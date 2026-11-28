@@ -44,3 +44,46 @@ void bl_job_diag(uint32_t job_ea, uint32_t size_bin, uint32_t dsz, uint32_t io_l
     }
     fflush(stderr);
 }
+
+/*
+ * BLACKLIST_DIAG_JOBSTOP=<bytes>: after the first 2 jobs whose binary has that size,
+ * print every GPR's preferred word and the LS around the A525 alignment check
+ * (r81 = input pointer, r88 = desc+0x54, r29 = their sum; see STATE.md).
+ */
+#include "spu_context.h"
+
+static uint32_t lsw(const spu_context* c, uint32_t a)
+{
+    const uint8_t* p = c->ls + (a & 0x3FFFC);
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static void ls_dump(const spu_context* c, const char* tag, uint32_t a, uint32_t n)
+{
+    a &= 0x3FFF0;
+    for (uint32_t o = 0; o < n; o += 32) {
+        fprintf(stderr, "[job-stop]   %s %05X:", tag, a + o);
+        for (uint32_t k = 0; k < 32; k += 4) fprintf(stderr, " %08X", lsw(c, a + o + k));
+        fprintf(stderr, "\n");
+    }
+}
+
+void bl_job_post(const spu_context* c, uint32_t size_bin)
+{
+    static long want = -1;
+    static int shown = 0;
+    if (want < 0) { const char* e = getenv("BLACKLIST_DIAG_JOBSTOP"); want = e ? atol(e) : 0; }
+    if (!want || (long)size_bin != want || shown >= 2) return;
+    shown++;
+    fprintf(stderr, "[job-stop] size=%u pc=0x%05X status=0x%X\n", size_bin, c->pc, (unsigned)c->status);
+    for (int r = 0; r < 128; r += 8) {
+        fprintf(stderr, "[job-stop]   r%-3d", r);
+        for (int k = 0; k < 8; k++) fprintf(stderr, " %08X", c->gpr[r + k]._u32[0]);
+        fprintf(stderr, "\n");
+    }
+    ls_dump(c, "r81", c->gpr[81]._u32[0], 0x40);
+    ls_dump(c, "r33", c->gpr[33]._u32[0], 0x40);
+    ls_dump(c, "ctx", 0x3FBC0, 0x40);
+    ls_dump(c, "io ", 0x03C00, 0x400);
+    fflush(stderr);
+}

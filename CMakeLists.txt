@@ -219,7 +219,16 @@ bl_patch_upstream(runtime/spu/spurs_job.c
         "    /* SPURS_JOB_DESCDUMP=1: hexdump the guest job descriptor."
         "    { extern void bl_job_diag(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)@SEMI@
       bl_job_diag(job_ea, size_bin, dsz, io_ls, out_ls, s_ls, stack_top, n_dma, n_cache)@SEMI@ } /* Project Blacklist */
-    /* SPURS_JOB_DESCDUMP=1: hexdump the guest job descriptor.")
+    /* SPURS_JOB_DESCDUMP=1: hexdump the guest job descriptor."
+        "    memcpy(s_job_ls, ctx.ls, SPU_LS_SIZE)@SEMI@   /* keep the store readable */"
+        "    memcpy(s_job_ls, ctx.ls, SPU_LS_SIZE)@SEMI@   /* keep the store readable */
+    { extern void bl_job_post(const spu_context*, uint32_t)@SEMI@ bl_job_post(&ctx, size_bin)@SEMI@ } /* Project Blacklist */"
+        "    ctx.gpr[1]._u32[1] = (sp > stk_base) ? (sp - stk_base) : 0u@SEMI@"
+        "    /* Project Blacklist: the JOBCRT writes DEADBEEF stack guards in the 32 bytes BELOW
+     * sp - word1. With word1 = sp - stk_base they overwrote the end of the buffer under
+     * the stack (JobExtrudeAndCull's input list -> Edge assert line 480 -> no completion
+     * -> render thread stalls). Keep 64 bytes of the stack region for them. */
+    ctx.gpr[1]._u32[1] = (sp > stk_base + 64u) ? (sp - stk_base - 64u) : 0u@SEMI@")
 
 # SPU programs lifted by scripts/lift_spu.py into src/gen/spu (upstream
 # build_spu_workloads.py; sources.cmake lists the registered images and the
