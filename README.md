@@ -15,6 +15,12 @@ compiled natively for 64-bit Windows, with its own renderer in place of the RSX.
 
 </div>
 
+> [!IMPORTANT]
+> - Only download from the official [Forge](https://git.8gramlabs.com/8gramlabs/Project-Blacklist/releases),
+>   [GitLab](https://gitlab.com/octagram-labs-group/Project-Blacklist/-/releases) or [GitHub](https://github.com/760hdz-creator/Project-Blacklist/releases) release pages,
+>   or from recomp launcher sites like [RecompLauncher](https://recomplauncher.com) or [Quiver](https://github.com/tgeorgiadis/quiver). All of the source
+>   code is right here, so you're always welcome to check what it does or build it yourself.
+
 > No game code or data ships with this project. You need your own copy of
 > Splinter Cell: Blacklist for the PS3.
 
