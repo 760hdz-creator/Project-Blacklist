@@ -39,10 +39,28 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
   asset index (Blacklist.ass), audio, savedata autoload; offline NetCtl/sceNp/Trophy fine; dump never written.
   Run: scripts/install_hdd.py once, then
   BLACKLIST_USERDATA="G:/Project Blacklist/userdata" build/null/ProjectBlacklist.exe game/PS3_GAME/USRDIR/EBOOT.elf
-- Stall after init: HOTREAD spin on guest 0x66F0 in func_00BDE7E0. Suspects: unregistered cellSpursJq NIDs
-  (0x983BE7FC, JobQueuePort2Sync 0xFACB3CED, attr setters) faked CELL_OK; cellFiber 0x34A81091; cellSync 0xE1BC7ADD;
-  job chains rejected as malformed (commands 0x0000000800000012); 12x bctr to NULL on tid 6 (HAL_Thread).
-- NEXT: JobQueue/fiber HLE + SPU job registration (pulled forward from Milestone 4), then Milestone 3.
+- Stall work (2026-11-27, user chose "fix the stall first"):
+  - Firmware 4.93 (Sony official PUP) in tools/firmware, installed by tools/rpcs3 --installfw. Decrypted PRX in
+    tools/prx (libspurs_jq, libfiber, libsre). Decrypt with rpcs3 --decrypt "G:/.../x.sprx" (forward slashes;
+    files inside dev_flash fail, copy to tools/prx first). Nothing firmware-derived is committed.
+  - scripts/lift_prx.py: LLE libspurs_jq at 0x48100000 -> src/gen/prx/libspurs_jq (191 funcs, 66 exports),
+    loaded from src/compat/stubs.cpp ps3_load_prx_modules; runtime routes game JQ imports to it.
+  - src/compat/hle_shims.cpp: _cellSyncLFQueuePush/PopBody, cellFiberPpuContextSelf/cellFiberPpuSelf (NULL),
+    ContextInitialize/Run/Switch logged + CELL_FIBER_ERROR_AGAIN (real fiber contexts still TODO).
+  - scripts/lift_spu.py (+ spu_lifter_wrap.py: .word data no longer rejects an image): 9/20 SPU programs
+    registered in src/gen/spu (incl. 0004 taskset task, now dispatched). Not yet: 7 JOBCRT job images
+    (particles 0000/0001, cloth 0002, Edge zlib 0003, 0005, 0006, MP3 0012) fail "direct branch/call targets
+    lack generated function entries" (try --return-entries/--extra-funcs); 4 multi-PT_LOAD images 0008-0011.
+  - The game installs itself to /dev_hdd0 (progress dialog, copies _hdd.layout files, writes _hdd.layout last).
+    It writes EngineVersion.txt = 0x7FFFFFFF first ("incomplete") and should rewrite it at the end, but never
+    does; the next boot then shows LocID_CONF_Disc_Read_Error. scripts/install_hdd.py is NOT the fix: delete
+    userdata/dev_hdd0/game/BLUS31025/USRDIR/EngineVersion.txt to let the game reinstall.
+  - Root suspect: NULL object. func_00BDE7E0 spins on ldarx at (r30+r31+0x66F0)=0x66F0 (lwarx wait loop with
+    syscall 100), and tid 6 (first HAL_Thread, entry 0x01F63EF0) does "bctr to NULL" through OPDs in heap
+    (0x14C1CBCC, 0x5C). Job chains still "malformed" (commands 0x0000000800000012 = LWSYNC placeholders?).
+    cellHttpInitCookie (0x9638F766) still unresolved (harmless offline).
+- NEXT: find the guest PC of tid 6's NULL bctr (boot_main.cpp watchdog/guest-PC sampler, docs/DIAGNOSTICS.md),
+  find who should fill that OPD/object; lift the 7 job images; then Milestone 3.
 
 ## Known gaps (provisional: generated NID table vs imports, 261/380)
 Not in gen table: cellFiber (7), cellSpursJq (9), cellSpurs trace/join2, sys_net (26), cellHttp (11),

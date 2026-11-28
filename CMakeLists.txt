@@ -51,14 +51,17 @@ message(STATUS "Blacklist: ${RECOMP_SOURCE_COUNT} lifted source file(s), RSX=${B
 # The runtime as a subdirectory, so its link requirements come with the target.
 add_subdirectory("${PS3RECOMP_DIR}" "${CMAKE_BINARY_DIR}/ps3recomp_sdk" EXCLUDE_FROM_ALL)
 
-# SPU: lifted at configure time from the EBOOT's 20 embedded images (Milestone 4).
-option(PORT_ENABLE_SPU "Lift and register the EBOOT's embedded SPU images" OFF)
-set(PORT_SPU_INPUTS "" CACHE STRING "Decrypted ELFs to scan for SPU images (EBOOT.elf)")
+# SPU programs lifted by scripts/lift_spu.py into src/gen/spu (upstream
+# build_spu_workloads.py; sources.cmake lists the registered images and the
+# fingerprint table, which self-registers from a constructor).
 set(SPU_SOURCES "")
-if(PORT_ENABLE_SPU AND PORT_SPU_INPUTS)
-    include("${PS3RECOMP_DIR}/cmake/PS3RecompSPU.cmake")
-    ps3recomp_generate_spu("${CMAKE_CURRENT_BINARY_DIR}/generated_spu" ${PORT_SPU_INPUTS})
+set(SPU_GEN_LIST "${CMAKE_CURRENT_SOURCE_DIR}/src/gen/spu/sources.cmake")
+if(EXISTS "${SPU_GEN_LIST}")
+    include("${SPU_GEN_LIST}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SPU_GEN_LIST}")
     list(APPEND SPU_SOURCES ${SPU_GENERATED_SOURCES} "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c")
+    list(LENGTH SPU_GENERATED_SOURCES SPU_N)
+    message(STATUS "Blacklist: ${SPU_N} SPU source(s) from src/gen/spu")
 endif()
 
 set(PS3RECOMP_SCAFFOLD
@@ -86,11 +89,30 @@ set_source_files_properties("${PS3RECOMP_DIR}/runtime/ppu/ppu_fs.cpp" PROPERTIES
 set_source_files_properties("${PS3RECOMP_DIR}/runtime/syscalls/sys_fs.c"
     TARGET_DIRECTORY ps3recomp_runtime PROPERTIES COMPILE_OPTIONS "${FS_INJECT_FLAG}")
 
+# Firmware modules lifted by scripts/lift_prx.py (src/gen/prx/<name>/): each folder's
+# lifted TUs include their own <name>_recomp.h, so the include path is per source.
+set(PRX_SOURCES "")
+set(PRX_DEFINES "")
+file(GLOB PRX_MODULE_DIRS LIST_DIRECTORIES true "${CMAKE_CURRENT_SOURCE_DIR}/src/gen/prx/*")
+foreach(dir IN LISTS PRX_MODULE_DIRS)
+    if(IS_DIRECTORY "${dir}")
+        get_filename_component(mod "${dir}" NAME)
+        file(GLOB mod_src CONFIGURE_DEPENDS "${dir}/*.cpp")
+        set_source_files_properties(${mod_src} PROPERTIES INCLUDE_DIRECTORIES "${dir};${PS3RECOMP_DIR}/runtime")
+        list(APPEND PRX_SOURCES ${mod_src})
+        string(TOUPPER "${mod}" MOD_UPPER)
+        list(APPEND PRX_DEFINES "BLACKLIST_PRX_${MOD_UPPER}")
+        message(STATUS "Blacklist: firmware module ${mod} (LLE)")
+    endif()
+endforeach()
+
 add_executable(ProjectBlacklist
     ${COMPAT_SOURCES}
     ${PS3RECOMP_SCAFFOLD}
     ${RECOMP_SOURCES}
+    ${PRX_SOURCES}
     ${SPU_SOURCES})
+target_compile_definitions(ProjectBlacklist PRIVATE ${PRX_DEFINES})
 
 target_include_directories(ProjectBlacklist PRIVATE
     "${RECOMP_DIR}"
@@ -138,7 +160,7 @@ if(MSVC)
 else()
     list(APPEND GEN_FLAGS -w)
 endif()
-set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_OPTIONS "${GEN_FLAGS}")
+set_source_files_properties(${RECOMP_SOURCES} ${PRX_SOURCES} PROPERTIES COMPILE_OPTIONS "${GEN_FLAGS}")
 if(SPU_SOURCES)
     set_source_files_properties(${SPU_SOURCES} PROPERTIES
         INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"

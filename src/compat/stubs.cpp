@@ -26,8 +26,17 @@
  * answers those modules instead.
  * -----------------------------------------------------------------------*/
 
+/* Project Blacklist: firmware modules lifted by scripts/lift_prx.py (LLE). CMake
+ * defines BLACKLIST_PRX_<NAME> for each module present in src/gen/prx. */
+#ifdef BLACKLIST_PRX_LIBSPURS_JQ
+extern "C" int bl_prx_load_libspurs_jq(void);
+#endif
+
 extern "C" void ps3_load_prx_modules(void)
 {
+#ifdef BLACKLIST_PRX_LIBSPURS_JQ
+    bl_prx_load_libspurs_jq();
+#endif
 }
 
 /* ---------------------------------------------------------------------------
