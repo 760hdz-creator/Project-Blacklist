@@ -31,6 +31,23 @@
                                           (long long)be_jts, (long long)be_want) == (long long)be_want)
             now = 0x0000000800000012ull;
     }
+    /* BLACKLIST_DIAG_JOBDESC=1: print descriptors whose work area holds a
+     * command-buffer EA (IO 0..2 MB = EA 0x11000000..0x11200000) or IO offset,
+     * and the word there after the job: does a job own a self-JUMP hole? */
+    { static int s_dd = -1;
+      if (s_dd < 0) { const char* e = getenv("BLACKLIST_DIAG_JOBDESC"); s_dd = (e && *e == '1'); }
+      if (s_dd) {
+          const u32 d = (u32)(cmd & ~7ull);
+          static int s_n = 0;
+          for (u32 o = 0x30; o < 0x100 && s_n < 400; o += 4) {
+              const u32 v = vm_read32(d + o);
+              if (v >= 0x11000000u && v < 0x11200000u) {
+                  s_n++;
+                  printf("[jobdesc] job 0x%08X +0x%02X = 0x%08X -> word after job 0x%08X\n",
+                         d, o, v, vm_read32(v & ~3u));
+              }
+          }
+      } }
     /* Remember the job only while the slot still holds it: a slot that went back
      * to JTS gets new work, even if it is the same JOB word. */
     if (tracked) s_last[slot][off] = (now == cmd) ? cmd : 0;

@@ -132,8 +132,20 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
 - Intermittent stall (about 1 run in 3) before menu.umd: task 0 of taskset 0x0232C000 parks in
   WAIT_SIGNAL. Treat a run without "menu.umd" in the log as void.
 - Chain 2 (0x113AE300, 192-slot ring) never gets a job.
-- NEXT: why no draws reach the backend (jump-park holes 0x14000 apart: who should fill them; chain 2 idle?
-  per-job events from upstream jc_signal_done ~29k/150 s into q=1, check rc and the receiver).
+- BLACK FRAMES SOLVED (2026-11-27): Blacklist draws IMMEDIATE MODE only: BEGIN_END (0x1808) around
+  NV4097_INLINE_ARRAY (0x1818), zero DRAW_ARRAYS/DRAW_INDEX_ARRAY (RSX_LIVE_FEED_DBG=1, GCM_METHOD_HIST=20).
+  rsx_d3d12_backend drops inline arrays; only the live-draw engine (D3D12) and the register-file draw engine
+  (Vulkan + guest programs) take them. Upstream never initialises the live engine outside
+  runtime/ppu/tests/boot_main.cpp, so src/compat/main.cpp now wires it the same way (bl_rsx_init/present/pump,
+  opt-in RSX_LIVE_DRAW=1: null-backend window + rsx_live_draw_init + present of the current display buffer).
+- M3 REACHED (out/m3/ld2, LD_FRAME_DUMP): copyright/legal screen renders correctly (frame 180), then the
+  PRESS_START_BG.bik backdrop (SMI grid + logo) from ~frame 5000 on. "PRESS START" text not seen yet.
+  Run: BLACKLIST_USERDATA=... RSX_LIVE_DRAW=1 LD_FRAME_DUMP=out/m3/ldN LD_FRAME_DUMP_EVERY=30
+  .venv/Scripts/python scripts/run_secondary.py --timeout 180 --log out/m3/x.log -- build/d3d12/ProjectBlacklist.exe
+  game/PS3_GAME/USRDIR/EBOOT.elf   (CELLMARK_DUMP reads the legacy backbuffer: always black with the live engine.)
+- Job descriptors: +0x78 holds the job's command-buffer EA (BLACKLIST_DIAG_JOBDESC=1 prints them).
+- NEXT (needs a new milestone from the user): press-start text/UI overlay, input, menus; Vulkan target later
+  (draw engine needs guest programs + glslang).
   Run M3 test: BLACKLIST_USERDATA=... BLACKLIST_WINDOW=secondary CELLMARK_DUMP=60 CELLMARK_DUMP_MINDRAWS=1
   CELLMARK_DUMP_DIR=out/m3/frames build/d3d12/ProjectBlacklist.exe game/PS3_GAME/USRDIR/EBOOT.elf
   Tools: PS3_HLE_ARGS=<nid hex> logs one import's args; NIDs = sha1(name+6759659904250490566427499489741A)[:4] LE.

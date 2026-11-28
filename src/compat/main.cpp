@@ -154,9 +154,66 @@ extern "C" int  rsx_vulkan_backend_pump_messages(void);
 extern "C" int  rsx_d3d12_backend_init(uint32_t w, uint32_t h, const char* title);
 extern "C" void rsx_d3d12_backend_present(void);
 extern "C" int  rsx_d3d12_backend_pump_messages(void);
-#  define rsx_backend_init    rsx_d3d12_backend_init
-#  define rsx_backend_present rsx_d3d12_backend_present
-#  define rsx_backend_pump    rsx_d3d12_backend_pump_messages
+/* Project Blacklist: RSX_LIVE_DRAW=1 runs the live-draw engine (D3D12) instead
+ * of rsx_d3d12_backend, wired the way upstream runtime/ppu/tests/boot_main.cpp
+ * does it: the null backend opens the window, the engine owns its swap chain.
+ * Blacklist draws immediate mode (BEGIN_END around NV4097_INLINE_ARRAY 0x1818,
+ * no DRAW_ARRAYS/DRAW_INDEX_ARRAY at all), which only the live engine and the
+ * register-file draw engine handle; rsx_d3d12_backend drops every such draw. */
+extern "C" int   rsx_live_draw_enabled(void);
+extern "C" int   rsx_live_draw_init(void* hwnd, uint32_t w, uint32_t h,
+                                    const uint8_t* (*guest_ptr)(void*, uint32_t, uint32_t, uint32_t),
+                                    void* user);
+extern "C" void  rsx_live_draw_present(uint32_t buffer_id);
+extern "C" int   rsx_null_backend_init(uint32_t w, uint32_t h, const char* title);
+extern "C" int   rsx_null_backend_pump_messages(void);
+extern "C" void* rsx_null_backend_get_hwnd(void);
+extern "C" void  rsx_null_backend_suppress_present(int on);
+extern "C" uint32_t cellGcmResolveLocated(int local, uint32_t offset);
+extern "C" uint32_t cellGcmResolveIO(uint32_t offset);
+extern "C" uint32_t cellGcmGetCurrentDisplayBufferId(void);
+static int s_rsx_live = 0;
+/* (location, offset) -> host pointer for the engine: location 0 is RSX local
+ * VRAM, 1 is main memory through the IO table (as boot_main.cpp). */
+static const uint8_t* bl_live_guest_ptr(void*, uint32_t location, uint32_t offset, uint32_t min_bytes)
+{
+    if (!vm_base) return nullptr;
+    uint32_t ea;
+    if (location == 0) {
+        ea = cellGcmResolveLocated(1, offset);
+    } else {
+        ea = cellGcmResolveIO(offset);
+        if (!ea) ea = cellGcmResolveLocated(0, offset);
+    }
+    if (!ea || ea == 0xFFFFFFFFu || (uint64_t)ea + min_bytes > 0x100000000ull) return nullptr;
+    return (const uint8_t*)vm_base + ea;
+}
+static int bl_rsx_init(uint32_t w, uint32_t h, const char* title)
+{
+    if (rsx_live_draw_enabled()) {
+        if (rsx_null_backend_init(w, h, title) == 0 &&
+            rsx_live_draw_init(rsx_null_backend_get_hwnd(), w, h, bl_live_guest_ptr, nullptr) == 0) {
+            s_rsx_live = 1;
+            rsx_null_backend_suppress_present(1);
+            fprintf(stderr, "[rsx] live-draw engine up (D3D12); GDI present suppressed\n");
+            return 0;
+        }
+        fprintf(stderr, "[rsx] live-draw init FAILED -- falling back to the D3D12 backend\n");
+    }
+    return rsx_d3d12_backend_init(w, h, title);
+}
+static void bl_rsx_present(void)
+{
+    if (s_rsx_live) rsx_live_draw_present(cellGcmGetCurrentDisplayBufferId());
+    else rsx_d3d12_backend_present();
+}
+static int bl_rsx_pump(void)
+{
+    return s_rsx_live ? rsx_null_backend_pump_messages() : rsx_d3d12_backend_pump_messages();
+}
+#  define rsx_backend_init    bl_rsx_init
+#  define rsx_backend_present bl_rsx_present
+#  define rsx_backend_pump    bl_rsx_pump
 #  define RSX_BACKEND_NAME    "D3D12"
 #elif defined(__APPLE__)
 extern "C" int  rsx_metal_backend_init(uint32_t w, uint32_t h, const char* title);
