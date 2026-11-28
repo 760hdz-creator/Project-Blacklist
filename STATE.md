@@ -83,7 +83,26 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
 - Milestone 3 (approved 2026-11-27): title frame (intro video or press-start screen) on D3D12, window on the
   2nd monitor (BLACKLIST_WINDOW=secondary), verified by CELLMARK_DUMP frame dumps, never screen capture.
   Job-queue work (JQ kernel, Edge zlib 0003, 6 other job images) comes after M3.
-- NEXT: build -Rsx d3d12 (out/build_d3d12_1.log), boot it with CELLMARK_DUMP, check the SetFlipHandler re-arming.
+- M3 progress (2026-11-27): build/d3d12 builds (out/build_d3d12_1.log) and the device comes up (RTX, 1280x720,
+  2 display buffers). No frame is presented and CELLMARK_DUMP writes nothing. The game does flip:
+  _cellGcmSetFlipCommand (0x21397818, ctx 0x0F800000) is called, so flip markers get queued in the FIFO
+  (io 0 = EA 0x11000000). But the drain never reaches them: get parks on a self-JUMP (e.g. io 0x17C0,
+  w=0x200017C0; the offset moves between runs) that nothing patches, even with GCM_PARK_GRACE_MS=20000. After
+  the grace, cellGcmSys resyncs to put and drops everything in between (draws and flip markers, only
+  fences/labels are rescued). Upstream comment: Edge geometry SPU jobs fill command-buffer holes that are
+  reserved as self-JUMPs. So the frame needs SPU jobs that do not run:
+  - both SPURS job chains (RunJobChain once each, entry 0x112EA4A0 / 0x112EC4A0) hold only
+    0x0000000800000012 words (op 2 = LWSYNC, high word 8); the cellSpurs.c jc_execute walker gives up after
+    4096 idle commands ("malformed?") and is never re-run. Find the real meaning of that word (maybe the job
+    kernel waits on it until the PPU replaces it with a JOB) and when the game writes jobs into the chain.
+  - cellSpursJq jobs never reach the SPU dispatcher (see above).
+  Who writes the park word: not found with PPU_WWATCH (timing moves the park). Next try: watch the whole
+  chain array (PPU_WWATCH on 0x113C3280, LEN 0x1000) to see jobs being appended; SPU_DUMP_MISS=<dir>.
+- NEXT: make the job chain walker handle Blacklist's chains (wait on the LWSYNC pad / re-walk on append),
+  get the jobs dispatched (lift the job images they name), then re-test the park and CELLMARK_DUMP.
+  Run M3 test: BLACKLIST_USERDATA=... BLACKLIST_WINDOW=secondary CELLMARK_DUMP=60 CELLMARK_DUMP_MINDRAWS=1
+  CELLMARK_DUMP_DIR=out/m3/frames build/d3d12/ProjectBlacklist.exe game/PS3_GAME/USRDIR/EBOOT.elf
+  Tools: PS3_HLE_ARGS=<nid hex> logs one import's args; NIDs = sha1(name+6759659904250490566427499489741A)[:4] LE.
 
 ## Known gaps (provisional: generated NID table vs imports, 261/380)
 Not in gen table: cellFiber (7), cellSpursJq (9), cellSpurs trace/join2, sys_net (26), cellHttp (11),
