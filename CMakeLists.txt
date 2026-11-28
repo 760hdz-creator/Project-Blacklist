@@ -156,6 +156,41 @@ bl_patch_upstream(runtime/spu/spurs_policy.c
         "KBE32(0x1D4, 0xA00)@SEMI@                /* wklCurrentAddr lo32 = PM load base */"
         "{ extern uint8_t* vm_base@SEMI@ KBE32(0x1D4, (uint32_t)(pm_host - vm_base))@SEMI@ } /* Project Blacklist: wklCurrentAddr = PM EA */")
 
+# SPU -> PPU event flag (interrupt mailbox codes 128/192, flag id in the outbound
+# mailbox): spu_deliver_user_event dropped every code >= 128 from SPU code under
+# SPURS (no lv2 group), so the JobQueue policy module's sys_event_flag_set_bit
+# never reached the PPU and the first level load waited on flag 1 forever.
+bl_patch_upstream(runtime/syscalls/lv2_register.c
+    REPLACE
+        "if (!spu->spu_group_id && (code >= 128 || !spurs_port_queue(code & 63))) {"
+        "if (!spu->spu_group_id && ((code >= 128 && code != 128 && code != 192) || (code < 128 && !spurs_port_queue(code & 63)))) { /* Project Blacklist: event flags from SPURS */")
+
+# Diagnostics: the first blocking event-flag waits also print the waiter's guest stack.
+bl_patch_upstream(runtime/syscalls/sys_event.c
+    REPLACE
+        "fprintf(stderr,\"[evt] flag_wait flag=%u ACTIVE, pattern=0x%llX awaiting bits=0x%llX -> BLOCK\\n\", flag_id,(unsigned long long)f->pattern,(unsigned long long)bitpat)@SEMI@"
+        "fprintf(stderr,\"[evt] flag_wait flag=%u ACTIVE, pattern=0x%llX awaiting bits=0x%llX -> BLOCK\\n\", flag_id,(unsigned long long)f->pattern,(unsigned long long)bitpat)@SEMI@ { extern void ppu_dump_guest_stack(ppu_context*, const char*)@SEMI@ ppu_dump_guest_stack(ctx, \"flagwait\")@SEMI@ }")
+
+# SPURS kernel services from INTERPRETED policy-module code: the JobQueue module runs its
+# second half (DMA'd to LS 0x4A00) in the SPU interpreter, and its bisl to selectWorkload
+# (0x9D0) executed empty LS instead of the kernel service, so every run ended in a
+# branch-to-0 at 0x9D4 and the module never ran a job.
+bl_patch_upstream(runtime/spu/spu_interp.c
+    REPLACE
+        "if (ctx->pc == 0xA70u) {"
+        "/* Project Blacklist: SPURS kernel services (exitToKernel 0x9C0, selectWorkload 0x9D0) are
+         * intercepted by the resolver only@SEMI@ hand them back instead of interpreting empty LS. */
+        if (ctx->policy_mode && (ctx->pc == 0x9C0u || ctx->pc == 0x9D0u)) {
+            g_spu_interp_steps = steps@SEMI@ g_spu_interp_last_pc = ctx->pc@SEMI@ return ctx->pc@SEMI@
+        }
+        if (ctx->pc == 0xA70u) {")
+bl_patch_upstream(runtime/spu/spu_channels.c
+    REPLACE
+        "            spu_lifted_lookup(ctx, ctx->pc)) {"
+        "            (spu_lifted_lookup(ctx, ctx->pc) || (ctx->policy_mode &&
+             ((ctx->pc & SPU_LS_MASK) == SPURS_PM_EXIT_TO_KERNEL_LS ||
+              (ctx->pc & SPU_LS_MASK) == SPURS_PM_SELECT_WORKLOAD_LS)))) { /* Project Blacklist */")
+
 # SPU programs lifted by scripts/lift_spu.py into src/gen/spu (upstream
 # build_spu_workloads.py; sources.cmake lists the registered images and the
 # fingerprint table, which self-registers from a constructor).

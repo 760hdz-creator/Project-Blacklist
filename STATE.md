@@ -200,7 +200,19 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
   Result (out/m5/run4.log, ld4): no assert any more, loading passes CamAnims and Havok setup, but stays on
   "LOADING DATA": a thread blocks in "flag_wait flag=1 ... awaiting bits=0x2" (flag 1 created at SPU init,
   type 0x200) forever. NEXT: who waits (lr), who should set bit 0x2 (JQ PM event? SPURS handler?), and
-  whether the JQ PM ever fetches a job (spurs-pm DMA trace closes after 96 lines; g_barrier_sync_watch reopens). Open items: Run
+  whether the JQ PM ever fetches a job (spurs-pm DMA trace closes after 96 lines; g_barrier_sync_watch reopens).
+- More JQ fixes (2026-11-28, all CMakeLists bl_patch_upstream copies):
+  5. lv2_register.c spu_deliver_user_event dropped SPU->PPU event-flag codes 128/192 under SPURS: now delivered.
+  6. The PM's second half (LS 0x4A00..0x8500) runs in the SPU interpreter; its bisl to selectWorkload (0x9D0)
+     executed empty LS -> branch-to-0 at 0x9D4 on every run. spu_interp.c now returns at 0x9C0/0x9D0 in
+     policy mode and spu_channels.c rejoins the resolver there (kernel-service intercept).
+  7. sys_event.c: the first blocking flag waits print the waiter's guest stack ([GSTACK:flagwait]).
+  Result (out/m5/run8.log): no branch-to-0; the waiter on flag 1 bit 0x2 is tid 6 in LLE libspurs_jq
+  (lr 0x481030D8, jq 0x11390A00; chain func_0004A44C <- func_00FFFA10 <- func_001991CC <- func_00199258).
+  Right after, the JQ PM runs and issues "[mfc-list] ISSUE img=832307498 cmd=0x46 dest_lsa=0x3AB80 list
+  0x3EC30 size=0x0 (0 elems)": a GETL with an EMPTY list, so no job descriptor/binary arrives and nothing
+  sets flag 1. NEXT: why the list size is 0 (what the PM read from the queue at jq+0x000/0x910; compare with
+  what Port2PushJobListBody wrote), using the spudis.py-style decoder on the PM (LS = PRX 0x7200 + x - 0xA00). Open items: Run
   cause on exit is a guess (0); the 1-in-3 WAIT_SIGNAL stall; chain 2 never gets jobs; Vulkan target.
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches
   the main menu. Verify with LD_FRAME_DUMP frames. Vulkan target later (draw engine needs guest programs
