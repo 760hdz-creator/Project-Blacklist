@@ -83,6 +83,10 @@ function(bl_patch_upstream rel)
     string(REPLACE "\"../../" "\"${PS3RECOMP_DIR}/" txt "${txt}")
     file(WRITE "${out}.tmp" "${txt}")
     file(COPY_FILE "${out}.tmp" "${out}" ONLY_IF_DIFFERENT)
+    # Quoted includes of files next to the original ("sys_memory.h") must still resolve.
+    get_filename_component(updir "${up}" DIRECTORY)
+    set_property(SOURCE "${out}" DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" "${PS3RECOMP_DIR}"
+                 APPEND PROPERTY INCLUDE_DIRECTORIES "${updir}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${up}" ${P_DEPENDS})
     get_target_property(src ps3recomp_runtime SOURCES)
     get_target_property(dir ps3recomp_runtime SOURCE_DIR)
@@ -97,6 +101,13 @@ function(bl_patch_upstream rel)
             list(APPEND new "${s}")
         endif()
     endforeach()
+    if(NOT swapped AND "${up}" IN_LIST PS3RECOMP_SCAFFOLD)
+        # Scaffold files are compiled into the game target, not the runtime library.
+        list(TRANSFORM PS3RECOMP_SCAFFOLD REPLACE "^${up}$" "${out}")
+        set(PS3RECOMP_SCAFFOLD "${PS3RECOMP_SCAFFOLD}" PARENT_SCOPE)
+        message(STATUS "Blacklist: ${rel} (scaffold) built from a patched copy")
+        return()
+    endif()
     if(NOT swapped)
         message(FATAL_ERROR "${rel} patch: not in ps3recomp_runtime SOURCES")
     endif()
@@ -127,6 +138,24 @@ bl_patch_upstream(libs/video/cellGcmSys.c
         "const u32 rea = gcm_io2ea(off)@SEMI@"
         "const u32 rea = gcm_io2ea(0x0E000000u + off)@SEMI@  /* Project Blacklist: MAIN reports live at IO 0x0E000000 + offset */")
 
+# sys_memory_get_page_attribute: upstream reports access_right 0x8 (PPU thread only).
+# User memory on lv2 is also reachable by SPU threads (0x2), and libspurs_jq's
+# _cellSpursCreateJobQueueWithJobDescriptorPool rejects a queue without that bit
+# (CELL_SPURS_JOB_ERROR_INVAL). Report PPU | handler | SPU thread | raw SPU (0xF).
+bl_patch_upstream(runtime/syscalls/sys_memory.c
+    REPLACE
+        "write_be32(attr_out + 0x0C, 0x00000008)@SEMI@"
+        "write_be32(attr_out + 0x0C, 0x0000000F)@SEMI@ /* Project Blacklist: SPU access too */")
+
+# SpursKernelContext.wklCurrentAddr (LS 0x1D0, u64) is the running policy module's
+# main-memory EA (RPCS3: ctxt->wklCurrentAddr = wkl.addr), not its LS base. The
+# JobQueue policy module (libspurs_jq) DMAs the rest of its image from
+# wklCurrentAddr + 0x4000; with 0xA00 there it read EA 0x4A00 and never ran a job.
+bl_patch_upstream(runtime/spu/spurs_policy.c
+    REPLACE
+        "KBE32(0x1D4, 0xA00)@SEMI@                /* wklCurrentAddr lo32 = PM load base */"
+        "{ extern uint8_t* vm_base@SEMI@ KBE32(0x1D4, (uint32_t)(pm_host - vm_base))@SEMI@ } /* Project Blacklist: wklCurrentAddr = PM EA */")
+
 # SPU programs lifted by scripts/lift_spu.py into src/gen/spu (upstream
 # build_spu_workloads.py; sources.cmake lists the registered images and the
 # fingerprint table, which self-registers from a constructor).
@@ -155,6 +184,18 @@ set(PS3RECOMP_SCAFFOLD
     "${PS3RECOMP_DIR}/runtime/ppu/ppu_hle.cpp"
     "${PS3RECOMP_DIR}/runtime/ppu/ppu_fs.cpp"
     "${PS3RECOMP_DIR}/runtime/ppu/ppu_sysprx.cpp")
+
+# Real-PRX (LLE) imports: upstream's REENTRY_ISO runs the PRX function 0x1000 below
+# the caller's r1 and assumes every argument is in a register. Functions with more
+# than 8 arguments read the rest from the caller's parameter save area (r1+0x70..),
+# so they got stale stack: _cellSpursCreateJobQueueWithJobDescriptorPool read its
+# 9th argument as 0x001C0660 and failed with CELL_SPURS_JOB_ERROR_ALIGN, no job
+# queue was ever created, and the first level load hung on "LOADING DATA".
+# Copy the parameter save area (0x30..0x200) into the shifted frame.
+bl_patch_upstream(runtime/ppu/ppu_hle.cpp
+    REPLACE
+        "ctx->gpr[1]=(ctx->gpr[1]-0x1000)&~0xFull@SEMI@"
+        "ctx->gpr[1]=(ctx->gpr[1]-0x1000)&~0xFull@SEMI@ { extern uint8_t* vm_base@SEMI@ __builtin_memcpy(vm_base + (uint32_t)ctx->gpr[1] + 0x30, vm_base + (uint32_t)_sr1 + 0x30, 0x1D0)@SEMI@ } /* Project Blacklist: stack args */")
 
 file(GLOB COMPAT_SOURCES CONFIGURE_DEPENDS "${COMPAT_DIR}/*.cpp" "${COMPAT_DIR}/*.c")
 

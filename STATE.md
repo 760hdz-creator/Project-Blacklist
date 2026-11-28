@@ -178,7 +178,29 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
   g_trampoline_fn cleared across switches, warning if a context changes host thread: never seen so far).
   All 8 cellFiber import NIDs are now known (0x31252EC3 = _cellFiberPpuContextAttributeInitialize).
   LD_FRAME_DUMP needs its directory to exist (no frames otherwise, silently).
-- NEXT: Milestone 5 to be proposed (gameplay: first level loads and is controllable). Open items: Run
+- Milestone 5 (approved 2026-11-27): first level playable: past the cinematics, the mission loads, Sam
+  renders and the pad moves him. Verify with LD_FRAME_DUMP + PAD_SCRIPT.
+- M5 run1 (out/m5/run1.log, ld1, 600 s): intro cinematics play to the end (01_Intro.bik), level S_AFB_Global
+  streams during the video (last open: AnimationsBundle/.../Camera/CamAnims.bundle, line 715825), Havok starts
+  ("hkSpuUtil Helper" thread), then at line 716437: flag_wait on id 0x83F045E1 (garbage) -> ESRCH, NULL reads
+  at 0x7F64/0x0 from LLE libspurs_jq, and "SDK INTERNAL ASSERTION FAILURE: libspurs_jq ... job_queue_semaphore.cpp
+  line 164 _cellSpursJobQueueSemaphoreAcquire" + "Aborted.". Screen then stays on "LOADING DATA" forever.
+  Lead: the job queues (cellSpursJq) still never run jobs; make the JQ work (JQ SPU kernel or host HLE runner).
+- JQ FIXES (2026-11-27, BLACKLIST_DIAG_JQ=1 in diag_hooks.cpp logs the LLE JQ entry points):
+  1. _cellSpursCreateJobQueueWithJobDescriptorPool returned 0x80410A10 (ALIGN): upstream ppu_hle.cpp REENTRY_ISO
+     runs LLE exports 0x1000 below the caller's r1, so stack args (9th+) were garbage. CMakeLists patches a copy
+     of ppu_hle.cpp (scaffold) to copy the param save area 0x30..0x200. bl_patch_upstream now also handles
+     scaffold files and adds the original dir as include path.
+  2. Then 0x80410A02 (INVAL): sys_memory_get_page_attribute reported access_right 0x8; patched to 0xF (SPU bit).
+  3. Queue created, AddWorkload pm=0x48107200 (16 KB). PM lifted by scripts/lift_spujob.py (new PMS list,
+     bytes from tools/prx/libspurs_jq.prx +0x7200, LS 0xA00) -> src/gen/spujob/spupm_176499270D9C012A.
+  4. PM DMA'd its second half from EA 0x4A00: SpursKernelContext.wklCurrentAddr (LS 0x1D0) held 0xA00, not the
+     PM EA. Patched spurs_policy.c copy -> real EA (PM loads 0x3B00 from 0x4810B200). Self-modifying bits run
+     through the SPU interpreter ([spu-smc] lines).
+  Result (out/m5/run4.log, ld4): no assert any more, loading passes CamAnims and Havok setup, but stays on
+  "LOADING DATA": a thread blocks in "flag_wait flag=1 ... awaiting bits=0x2" (flag 1 created at SPU init,
+  type 0x200) forever. NEXT: who waits (lr), who should set bit 0x2 (JQ PM event? SPURS handler?), and
+  whether the JQ PM ever fetches a job (spurs-pm DMA trace closes after 96 lines; g_barrier_sync_watch reopens). Open items: Run
   cause on exit is a guess (0); the 1-in-3 WAIT_SIGNAL stall; chain 2 never gets jobs; Vulkan target.
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches
   the main menu. Verify with LD_FRAME_DUMP frames. Vulkan target later (draw engine needs guest programs

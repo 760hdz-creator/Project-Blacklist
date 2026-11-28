@@ -11,7 +11,10 @@ Two kinds, both registered with the runtime's workload registry:
    the EA and size from a "[cellSpurs] job[n] ... eaBinary=... size=..." line, or
    from a SPU_DUMP_MISS file name (spujob_<fp>_<size>.bin).
 
-2. Embedded SPU ELFs with more than one executable PT_LOAD (MULTI_PT_LOAD), which
+2. SPURS policy modules inside firmware PRXs (PMS), e.g. the JobQueue module of
+   libspurs_jq: loaded and entered at LS 0xA00, found by the FNV-1a-64 of the module.
+
+3. Embedded SPU ELFs with more than one executable PT_LOAD (MULTI_PT_LOAD), which
    upstream rejects. Offset, size, fingerprint and image id come from
    src/gen/spu/inventory.json, so run scripts/lift_spu.py first. All PT_LOADs are
    laid out into one flat LS image (BSS and gaps zero), lifted at the lowest vaddr
@@ -43,6 +46,15 @@ from wrap_spu_elf import wrap  # noqa: E402
 JOBS = [
     (0x01E6A880, 21216, 0x103A738E23E89EB5),   # chain 0x112C6700 job (JOBCRT Ver14)
 ]
+
+# SPURS policy modules carried inside firmware PRXs (tools/prx/<module>.prx, decrypted,
+# not committed): (module, offset in the PRX's address space, size, fingerprint).
+# The runtime loads a policy module at LS 0xA00 and enters it there
+# (runtime/spu/spurs_policy.c), and finds it by the FNV-1a-64 of all its bytes.
+PMS = [
+    ("libspurs_jq", 0x7200, 16384, 0x176499270D9C012A),   # JobQueue policy module (AddWorkload pm=0x48107200)
+]
+PM_LS = 0xA00
 
 # sha256 prefixes of embedded SPU ELFs with 2 executable PT_LOADs (main text at
 # 0x3000 plus a small one past the BSS). ed3d47861e41 (121252 B) is dispatched as
@@ -126,6 +138,16 @@ def main():
         name = f"spujob_{fp:016X}"
         srcs.append(lift(name, code, 0, 0))
         regs.append((name + "_", 0, 0x30000000 | (fp & 0x0FFFFFFF), [(fp, name)]))
+
+    for module, off, size, want_fp in PMS:
+        prx = open(os.path.join(ROOT, "tools", "prx", module + ".prx"), "rb").read()
+        code = read_ea(prx, off, size)
+        fp = fnv1a64(code)
+        if fp != want_fp:
+            sys.exit(f"[lift_spujob] {module}+0x{off:X}: fingerprint 0x{fp:016X}, expected 0x{want_fp:016X}")
+        name = f"spupm_{fp:016X}"
+        srcs.append(lift(name, code, PM_LS, PM_LS))
+        regs.append((name + "_", PM_LS, 0x31000000 | (fp & 0x00FFFFFF), [(fp, name)]))
 
     inv = {p["sha256"]: p for p in json.load(open(INVENTORY))["programs"]}
     for short in MULTI_PT_LOAD:
