@@ -124,6 +124,11 @@ bl_patch_upstream(libs/spurs/cellSpurs.c
     REPLACE
         "${_jts_a1}" "#include \"${JTS_DIR}/jc_jts_step.inc\"\n${_jts_a1}"
         "${_jts_a2}" "${_jts_a2}\n#include \"${JTS_DIR}/jc_jts_after_job.inc\""
+        # Log volume: per-signal / per-task prints only with PS3_VERBOSE (see ps3_log.h).
+        "printf(\"[cellSpurs] _SendSignal(taskset="
+        "if (ps3_log_verbose()) printf(\"[cellSpurs] _SendSignal(taskset="
+        "printf(\"[cellSpurs] CreateTask(id=%u, entry=%p"
+        "if (ps3_log_verbose()) printf(\"[cellSpurs] CreateTask(id=%u, entry=%p"
     DEPENDS "${JTS_DIR}/jc_jts_step.inc" "${JTS_DIR}/jc_jts_after_job.inc")
 
 # NV4097_GET_REPORT with CELL_GCM_CONTEXT_DMA_REPORT_LOCATION_MAIN (0xBAD68000):
@@ -174,7 +179,24 @@ bl_patch_upstream(runtime/syscalls/sys_event.c
         "/* Project Blacklist: an untimed wait longer than 20 s prints its waiter (16 at most) */
             if (!SleepConditionVariableCS(&f->cv, &f->lock, 20000)) { static volatile long _lw@SEMI@
                 if (_InterlockedIncrement(&_lw) <= 16) { fprintf(stderr, \"[evt] LONG flag_wait flag=%u pattern=0x%llX bits=0x%llX mode=%u\\n\", flag_id, (unsigned long long)f->pattern, (unsigned long long)bitpat, mode)@SEMI@
-                    extern void ppu_dump_guest_stack(ppu_context*, const char*)@SEMI@ ppu_dump_guest_stack(ctx, \"longwait\")@SEMI@ fflush(stderr)@SEMI@ } }")
+                    extern void ppu_dump_guest_stack(ppu_context*, const char*)@SEMI@ ppu_dump_guest_stack(ctx, \"longwait\")@SEMI@ fflush(stderr)@SEMI@ } }"
+        # Log volume: a full queue is routine in gameplay (~530K lines per 1200 s run).
+        "fprintf(stderr, \"[evt] port_send(port=%u): queue %d FULL -> EBUSY%c\","
+        "if (ps3_log_verbose()) fprintf(stderr, \"[evt] port_send(port=%u): queue %d FULL -> EBUSY%c\",")
+
+# Log volume: the per-task SPU workload prints (~470K lines per 1200 s run) only with
+# PS3_VERBOSE. All guest threads print through one FILE lock (see ps3_log.h).
+bl_patch_upstream(runtime/spu/spu_workload.c
+    REPLACE
+        "fprintf(stderr, \"[taskset] built SpursTasksetContext image=%d \""
+        "if (ps3_log_verbose()) fprintf(stderr, \"[taskset] built SpursTasksetContext image=%d \""
+        "fprintf(stderr, \"[spu_workload] async image=%d RETURNED rc=%d \""
+        "if (ps3_log_verbose()) fprintf(stderr, \"[spu_workload] async image=%d RETURNED rc=%d \""
+        # (the fprintf spans a CRLF line break, so gate the format string instead)
+        "\"[spu_workload] dispatch HIT (async) fp="
+        "ps3_log_verbose() ? \"[spu_workload] dispatch HIT (async) fp="
+        "-> spawning thread\\n\","
+        "-> spawning thread\\n\" : \"\",")
 
 # SPURS kernel services from INTERPRETED policy-module code: the JobQueue module runs its
 # second half (DMA'd to LS 0x4A00) in the SPU interpreter, and its bisl to selectWorkload

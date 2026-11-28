@@ -360,7 +360,18 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     GCM_PARK_GRACE_MS=10000 unless the environment sets it. Not built yet (exe locked by fb_run44).
     Side effect: a park the title really abandons now freezes the FIFO once for 10 s. Fallback if that
     bites: make the resync rescue walk (cellGcmSys.c ~1954) step past CALLs instead of stopping there,
-    so label releases after a CALL are not lost.
+    so label releases after a CALL are not lost. (Built into build/d3d12 by session B; fb_run45 tests it.)
+  - fb_run44 "static scene" = LIVE GAMEPLAY tutorial: full-res crop of ld_fb_run44/frame_018960.ppm shows
+    "X CLIMB" + "PRESS L3 TO CROUCH / REDUCING YOUR VISIBILITY AND SOUND". The tutorial likely gates
+    movement on L3 (PAD_SCRIPT 0x0002). 320x180 PNGs are too small for HUD text: crop the PPM.
+    session B's fb_run46 taps L3 every 5 s from the prompt, then CROSS, then stick forward.
+  - LOG VOLUME (2026-11-28, fps/stutter lane): fb_run44 printed 10M lines in 1200 s. Upstream PS3_VERBOSE
+    (runtime/ps3_log.h) gates most of them, but unset + redirected stderr = verbose ON, i.e. every
+    run_secondary run. All guest threads share one stderr FILE lock (ps3_log.h: can starve threads for
+    seconds). CMakeLists now also gates cellSpurs _SendSignal/CreateTask, sys_event "queue FULL -> EBUSY"
+    and spu_workload async dispatch/RETURNED/"[taskset] built". PS3_VERBOSE=0 = quiet; PAD_SCRIPT,
+    [cellPad], [live-draw] frame N, watchdog and LONG flag_wait lines stay. NEXT: fps with PS3_VERBOSE=0
+    vs fb_run44 (~8 fps); the user's stutter report came from a redirected (verbose) run.
   - USER REPORT 2026-11-28: the cutscene STUTTERS (seen live on the 2nd monitor). Suspects: log spam
     (~1.6M stderr lines/run), PPM dumps, interpreted SPU code. Check with a clean run (no diag env) after the stall.
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches
