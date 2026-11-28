@@ -19,7 +19,10 @@ Splinter Cell: Blacklist (PS3, BLUS31025 v01.00, FW 4.46) static recomp with ps3
   exit(3) if not all 6 handlers wrapped. cellFsRename (generic table) is not covered.
 - edat_cache.cpp: SDATA/EDAT decrypt cache in <userdata>/dev_hdd1/edat_cache (upstream wrote <file>.dec in the dump).
 - blacklist_paths.cpp start hook: cellGame_init_from_paramsfo (else title id BLES00000).
-- test_window.cpp: BLACKLIST_WINDOW=hide (null default)|secondary|normal.
+- test_window.cpp: BLACKLIST_WINDOW=hide (null default)|secondary|normal, applied to every top-level window
+  of the process (it used to see only the null backend's HWND, so D3D12 windows stayed on the primary).
+  ALWAYS launch windowed runs with scripts/run_secondary.py [--timeout S] [--log F] -- <exe> <args>:
+  it sets STARTUPINFO position so the window is created on the second monitor (user rule).
 - The game needs the HDD install (_hdd.layout, 1,659 files, 8.7 GB) at /dev_hdd0/game/BLUS31025/USRDIR, else
   "LocID_CONF_Disc_Read_Error". scripts/install_hdd.py copies it (never links).
 
@@ -116,8 +119,21 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
   = JUMP 0x35A40, words 0xFEED0000 around it). Two SPU TASK images now dispatch and miss:
   fp 0xC1759183E2FF7448 95636 B (inventory spu_e33837bb.., "branch targets lack entries") and
   fp 0x646B84FA37C37BB6 121252 B (spu_ed3d4786.., multi PT_LOAD), dumped in out/m3/miss2.
-- NEXT: lift those two task images (try --return-entries/--extra-funcs; multi-PT_LOAD support), then
-  look at the unmapped-JUMP resyncs and why frames are black (draw count per frame, clear color).
+- SPU: 20/20 programs lifted (spu_lifter_wrap.py: out-of-code direct targets -> external_targets, .word
+  TODO marker renamed; lift_spujob.py: 4 two-exec-PT_LOAD ELFs flattened). No dispatch misses. JTS ring
+  slots are reset to JTS by the job itself (seen when the job returns), walker restore is opt-in.
+- GET_REPORT FIX: with report DMA MAIN (0xBAD68000) the offset is relative to IO 0x0E000000 (game maps
+  ea 0x10000000 -> io 0x0E000000, 1 MB). Upstream wrote reports at io 0x27110/0x27120 = live command
+  buffer -> "unmapped-JUMP" resyncs on {timestamp,value,0} records. Patched via bl_patch_upstream()
+  (CMakeLists.txt: generic anchor-replace patched copies of upstream files; ';' as @SEMI@).
+  After it (out/m3/rep1.log): no unmapped-JUMP resyncs, but "FIFO resync (jump-park)" at io
+  0xCF010/0xE2710/0xF6790/0x10A660/0x11E4C0 (0x14000 apart), and still NO draw_arrays/draw_indexed reach
+  the backend: the 60 dumped frames hold only clears (clears count as draws for CELLMARK_DUMP_MINDRAWS).
+- Intermittent stall (about 1 run in 3) before menu.umd: task 0 of taskset 0x0232C000 parks in
+  WAIT_SIGNAL. Treat a run without "menu.umd" in the log as void.
+- Chain 2 (0x113AE300, 192-slot ring) never gets a job.
+- NEXT: why no draws reach the backend (jump-park holes 0x14000 apart: who should fill them; chain 2 idle?
+  per-job events from upstream jc_signal_done ~29k/150 s into q=1, check rc and the receiver).
   Run M3 test: BLACKLIST_USERDATA=... BLACKLIST_WINDOW=secondary CELLMARK_DUMP=60 CELLMARK_DUMP_MINDRAWS=1
   CELLMARK_DUMP_DIR=out/m3/frames build/d3d12/ProjectBlacklist.exe game/PS3_GAME/USRDIR/EBOOT.elf
   Tools: PS3_HLE_ARGS=<nid hex> logs one import's args; NIDs = sha1(name+6759659904250490566427499489741A)[:4] LE.
