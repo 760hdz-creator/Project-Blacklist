@@ -62,26 +62,14 @@ static void lfq_pop_body(ppu_context* c)
     ret(c, r);
 }
 
-/* CellFiberPpuContext* cellFiberPpuContextSelf(void): NULL when not on a fiber.
- * It takes NO argument. This shim used to treat r3 as an out-pointer and store 0
- * through it; r3 is whatever the caller last had there, and func_0018E260 calls
- * it with the freshly created "MyLevel" object in r3, so the store zeroed that
- * object's vtable pointer: NULL calls on tid 6 every frame and no press-start
- * menu (found with PPU_WWATCH on the heap band, out/m4/diag2.log). */
-static void fiber_context_self(ppu_context* c) { c->gpr[3] = 0; }
+/* cellFiberPpuContextSelf and the rest of the context API live in fiber_context.cpp.
+ * Note: ContextSelf takes NO argument. An earlier shim treated r3 as an out-pointer
+ * and stored 0 through it; func_0018E260 calls it with the freshly created
+ * "MyLevel" object in r3, so the store zeroed that object's vtable pointer: NULL
+ * calls on tid 6 every frame and no press-start menu (out/m4/diag2.log). */
 
-/* CellFiberPpu* cellFiberPpuSelf(void): NULL when not on a fiber. */
+/* CellFiberPpu* cellFiberPpuSelf(void): NULL when not on a scheduler fiber. */
 static void fiber_self(ppu_context* c) { c->gpr[3] = 0; }
-
-static void unimplemented_fiber(ppu_context* c, const char* name)
-{
-    static unsigned n = 0;
-    if (n++ < 16) printf("[hle-shim] %s called: fiber contexts not implemented yet\n", name);
-    ret(c, 0x80760001u);   /* CELL_FIBER_ERROR_AGAIN */
-}
-static void fiber_ctx_init(ppu_context* c) { unimplemented_fiber(c, "cellFiberPpuContextInitialize"); }
-static void fiber_ctx_run(ppu_context* c) { unimplemented_fiber(c, "cellFiberPpuContextRun"); }
-static void fiber_ctx_switch(ppu_context* c) { unimplemented_fiber(c, "cellFiberPpuContextSwitch"); }
 
 /* cellSpursJoinTask2(CellSpursTaskset2* taskset, CellSpursTaskId id, s32* exitCode)
  *
@@ -131,11 +119,7 @@ static void shims_start(const char*)
     ps3_hle_register_ctx(0x1EBCF459u, "cellSpursDestroyTaskset2", spurs_destroy_taskset2);
     ps3_hle_register_ctx(0xBA5961CAu, "_cellSyncLFQueuePushBody", lfq_push_body);
     ps3_hle_register_ctx(0xE1BC7ADDu, "_cellSyncLFQueuePopBody", lfq_pop_body);
-    ps3_hle_register_ctx(0x34A81091u, "cellFiberPpuContextSelf", fiber_context_self);
     ps3_hle_register_ctx(0x5D9A7034u, "cellFiberPpuSelf", fiber_self);
-    ps3_hle_register_ctx(0x72086315u, "cellFiberPpuContextInitialize", fiber_ctx_init);
-    ps3_hle_register_ctx(0xABA1C563u, "cellFiberPpuContextRun", fiber_ctx_run);
-    ps3_hle_register_ctx(0xD0066B17u, "cellFiberPpuContextSwitch", fiber_ctx_switch);
 }
 
 namespace {

@@ -169,6 +169,17 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
   PAD_SCRIPT="8:0x0008,14:0x0008,20:0x0008,28:0x4000,36:0x4000" .venv/Scripts/python scripts/run_secondary.py
   --timeout 240 --log out/m4/padN.log -- build/d3d12/ProjectBlacklist.exe game/PS3_GAME/USRDIR/EBOOT.elf
   Frames are PPM; convert with the inline ppm2png snippet (no PIL in .venv).
+- M4 REACHED (2026-11-27, out/m4/pad7.log + ld7): START -> "Please wait / Saving" -> SELECT DIFFICULTY menu ->
+  CROSS picks NORMAL -> prologue cinematics play (frames ~3000-9700). Root cause of the post-START black screen
+  and the r3=0x000297D8 NULL bctrs: cellFiber PPU CONTEXTS were faked (AGAIN). The game's loader coroutines
+  (wrapper func_00196A58: Run from thread, Switch between contexts, ReturnToThread(0), sentinel 0x87654321 =
+  "the thread") never ran. src/compat/fiber_context.cpp implements Initialize/Finalize/Run/Switch/
+  ReturnToThread/Self/_AttributeInitialize on Win32 fibers (16 MB host stack reserve, own ppu_context each,
+  g_trampoline_fn cleared across switches, warning if a context changes host thread: never seen so far).
+  All 8 cellFiber import NIDs are now known (0x31252EC3 = _cellFiberPpuContextAttributeInitialize).
+  LD_FRAME_DUMP needs its directory to exist (no frames otherwise, silently).
+- NEXT: Milestone 5 to be proposed (gameplay: first level loads and is controllable). Open items: Run
+  cause on exit is a guess (0); the 1-in-3 WAIT_SIGNAL stall; chain 2 never gets jobs; Vulkan target.
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches
   the main menu. Verify with LD_FRAME_DUMP frames. Vulkan target later (draw engine needs guest programs
   + glslang).
