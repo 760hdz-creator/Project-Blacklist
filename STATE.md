@@ -98,8 +98,26 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
   - cellSpursJq jobs never reach the SPU dispatcher (see above).
   Who writes the park word: not found with PPU_WWATCH (timing moves the park). Next try: watch the whole
   chain array (PPU_WWATCH on 0x113C3280, LEN 0x1000) to see jobs being appended; SPU_DUMP_MISS=<dir>.
-- NEXT: make the job chain walker handle Blacklist's chains (wait on the LWSYNC pad / re-walk on append),
-  get the jobs dispatched (lift the job images they name), then re-test the park and CELLMARK_DUMP.
+- JTS FIXED (2026-11-27): 0x0000000800000012 is CELL_SPURS_JOB_COMMAND_JTS (jump-to-self = LWSYNC | 8<<32),
+  not LWSYNC. func_00197934 allocates one 0x2680 buffer, fills 0x4D0 JTS words, and writes
+  NEXT->buf at buf+0x1FE0 (chain 1 = ring of 1020 slots) and NEXT->buf+0x2000 at buf+0x2600 (chain 2 =
+  ring of 192 slots at buf+0x2000). Each chain is Run once. Producer: func_00BED1D8 -> func_00BF52E0
+  (lock-free slot + 0x100 descriptor alloc) -> func_00BF5468 stdcx.-swaps `JOB desc` into the slot.
+  The walker now stays on a JTS slot and polls it (src/compat/spurs_jts/jc_jts_step.inc). cellSpurs.c is
+  built from a patched COPY (CMakeLists.txt inserts 2 #includes at anchors, build/<rsx>/patched/cellSpurs.c);
+  configure fails if an anchor is missing. jc_jts_after_job.inc logs "slot N re-runs JOB" if a consumed
+  slot is not reset to JTS before the ring wraps; BLACKLIST_JTS_RESTORE=1 writes JTS back after each job
+  (not needed so far: no re-run seen yet, but wrap not reached in 150 s either).
+- scripts/lift_spujob.py: raw JOBCRT job binaries (not ELF) by EBOOT EA -> src/gen/spujob (wrap at LS 0,
+  lift, register by FNV of the raw bytes). First image: 0x01E6A880, 21216 B, fp 0x103A738E23E89EB5
+  (chain 1 job, 212 funcs). Add more in its JOBS list.
+- Result (out/m3/jts2.log): chain 1 jobs run (~4600 in 150 s, rc=0), the GCM park is gone, CELLMARK_DUMP
+  writes 60 frames (out/m3/frames2) but ALL BLACK. 3 "FIFO resync (unmapped-JUMP)" (e.g. io 0x27110 w=0x00035A41
+  = JUMP 0x35A40, words 0xFEED0000 around it). Two SPU TASK images now dispatch and miss:
+  fp 0xC1759183E2FF7448 95636 B (inventory spu_e33837bb.., "branch targets lack entries") and
+  fp 0x646B84FA37C37BB6 121252 B (spu_ed3d4786.., multi PT_LOAD), dumped in out/m3/miss2.
+- NEXT: lift those two task images (try --return-entries/--extra-funcs; multi-PT_LOAD support), then
+  look at the unmapped-JUMP resyncs and why frames are black (draw count per frame, clear color).
   Run M3 test: BLACKLIST_USERDATA=... BLACKLIST_WINDOW=secondary CELLMARK_DUMP=60 CELLMARK_DUMP_MINDRAWS=1
   CELLMARK_DUMP_DIR=out/m3/frames build/d3d12/ProjectBlacklist.exe game/PS3_GAME/USRDIR/EBOOT.elf
   Tools: PS3_HLE_ARGS=<nid hex> logs one import's args; NIDs = sha1(name+6759659904250490566427499489741A)[:4] LE.

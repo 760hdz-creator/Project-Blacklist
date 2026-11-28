@@ -109,6 +109,16 @@ if(EXISTS "${SPU_GEN_LIST}")
     message(STATUS "Blacklist: ${SPU_N} SPU source(s) from src/gen/spu")
 endif()
 
+# Raw SPURS job binaries lifted by scripts/lift_spujob.py into src/gen/spujob.
+set(SPUJOB_GEN_LIST "${CMAKE_CURRENT_SOURCE_DIR}/src/gen/spujob/sources.cmake")
+if(EXISTS "${SPUJOB_GEN_LIST}")
+    include("${SPUJOB_GEN_LIST}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SPUJOB_GEN_LIST}")
+    list(APPEND SPU_SOURCES ${SPUJOB_GENERATED_SOURCES})
+    list(LENGTH SPUJOB_GENERATED_SOURCES SPUJOB_N)
+    message(STATUS "Blacklist: ${SPUJOB_N} SPU job source(s) from src/gen/spujob")
+endif()
+
 set(PS3RECOMP_SCAFFOLD
     "${PS3RECOMP_DIR}/runtime/ppu/ppu_loader.cpp"
     "${PS3RECOMP_DIR}/runtime/ppu/ppu_hle.cpp"
