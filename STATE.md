@@ -212,7 +212,15 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
   Right after, the JQ PM runs and issues "[mfc-list] ISSUE img=832307498 cmd=0x46 dest_lsa=0x3AB80 list
   0x3EC30 size=0x0 (0 elems)": a GETL with an EMPTY list, so no job descriptor/binary arrives and nothing
   sets flag 1. NEXT: why the list size is 0 (what the PM read from the queue at jq+0x000/0x910; compare with
-  what Port2PushJobListBody wrote), using the spudis.py-style decoder on the PM (LS = PRX 0x7200 + x - 0xA00). Open items: Run
+  what Port2PushJobListBody wrote), using the spudis.py-style decoder on the PM (LS = PRX 0x7200 + x - 0xA00).
+  run9 (SPU_INTERP_STATS=20 SPURS_PM_TRACE=1): during the wait the JQ PM SPINS in the interpreter, 28M steps/s,
+  pages 0x8400/0x8000 (entries 0x4C6C x697k, 0x5F54 x348k, 0x83B4 x348k per 20 s). 0x83B4.. is a DMA issue
+  (wrch 16-21: LSA/EAH/EAL/Size/Tag/Cmd, sizes 0x400/0x100, then tag-update + rdch 24 wait); 0x5F54 is the
+  return from selectWorkload (poll -> "continue"). So it loops poll -> fetch -> nothing -> poll. Suspects:
+  (a) our selectWorkload answer (r3=0 "continue", and it copies the instance's first line to LS 0x100) is not
+  what the JQ PM expects; (b) the queue state it fetches (jq+0x000 0x70 B, jq+0x910 0x10 B) says empty because
+  the push side (LLE Port2PushJobListBody) wrote somewhere else or used an atomic the PM never sees.
+  Also: lifting the 2nd half (0x4A00-0x8500, PRX 0xB200) as a verified overlay would stop interpreting it. Open items: Run
   cause on exit is a guess (0); the 1-in-3 WAIT_SIGNAL stall; chain 2 never gets jobs; Vulkan target.
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches
   the main menu. Verify with LD_FRAME_DUMP frames. Vulkan target later (draw engine needs guest programs
