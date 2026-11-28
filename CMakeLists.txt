@@ -216,6 +216,13 @@ bl_patch_upstream(runtime/spu/spu_channels.c
 # Diagnostics: BLACKLIST_DIAG_JOBSIZE=<bytes> dumps a job's LS layout + descriptor (src/compat/job_diag.c).
 bl_patch_upstream(runtime/spu/spurs_job.c
     REPLACE
+        "    if (!entry || !job_ea) return -1@SEMI@"
+        "    if (!entry || !job_ea) return -1@SEMI@
+    { extern void bl_job_prof_mark(int)@SEMI@ bl_job_prof_mark(0)@SEMI@ } /* Project Blacklist: BLACKLIST_JOBPROF */"
+        "    spu_run_with_halt(entry, &ctx)@SEMI@"
+        "    { extern void bl_job_prof_mark(int)@SEMI@ bl_job_prof_mark(1)@SEMI@ } /* Project Blacklist */
+    spu_run_with_halt(entry, &ctx)@SEMI@
+    { extern void bl_job_prof_mark(int)@SEMI@ bl_job_prof_mark(2)@SEMI@ } /* Project Blacklist */"
         "    uint32_t size_out = g32(job_ea + JH_SIZE_OUT)@SEMI@"
         "    uint32_t size_out = g32(job_ea + JH_SIZE_OUT)@SEMI@
     /* Project Blacklist: CELL_SPURS_JOB_TYPE_MEMORY_CHECK (jobType byte 0x02). The JOBCRT

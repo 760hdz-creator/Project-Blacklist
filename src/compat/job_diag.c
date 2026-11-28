@@ -71,6 +71,7 @@ static void ls_dump(const spu_context* c, const char* tag, uint32_t a, uint32_t 
 
 void bl_job_post(const spu_context* c, uint32_t size_bin)
 {
+    { extern void bl_job_prof_done(uint32_t); bl_job_prof_done(size_bin); }
     static long want = -1;
     static int shown = 0;
     if (want < 0) { const char* e = getenv("BLACKLIST_DIAG_JOBSTOP"); want = e ? atol(e) : 0; }
@@ -96,3 +97,63 @@ void bl_job_post(const spu_context* c, uint32_t size_bin)
     fflush(stderr);
 }
 
+
+/*
+ * BLACKLIST_JOBPROF=1: per job-binary size, count and average host time of staging
+ * (entry -> spu_run_with_halt), running, and the post-run copy; plus how many host
+ * threads ran jobs. Printed every 10 s. Gameplay ran ~410 jobs/s (~2.4 ms each, run41).
+ */
+#include <windows.h>
+
+static __declspec(thread) LARGE_INTEGER s_pt[3];
+static int s_prof = -1;
+static LARGE_INTEGER s_pf, s_plast;
+static struct { volatile LONG size; volatile LONG64 n, stage, run, post; } s_pr[16];
+static volatile LONG s_ptid[64];
+
+void bl_job_prof_mark(int i)
+{
+    if (s_prof < 0) { s_prof = getenv("BLACKLIST_JOBPROF") != NULL; QueryPerformanceFrequency(&s_pf); }
+    if (s_prof) QueryPerformanceCounter(&s_pt[i]);
+}
+
+void bl_job_prof_done(uint32_t size_bin)
+{
+    if (s_prof <= 0) return;
+    LARGE_INTEGER t3; QueryPerformanceCounter(&t3);
+    int k;
+    for (k = 0; k < 16; k++) {
+        LONG cur = s_pr[k].size;
+        if (cur == (LONG)size_bin) break;
+        if (cur == 0 && InterlockedCompareExchange(&s_pr[k].size, (LONG)size_bin, 0) == 0) break;
+        if (s_pr[k].size == (LONG)size_bin) break;
+    }
+    if (k < 16) {
+        InterlockedIncrement64(&s_pr[k].n);
+        InterlockedAdd64(&s_pr[k].stage, s_pt[1].QuadPart - s_pt[0].QuadPart);
+        InterlockedAdd64(&s_pr[k].run,   s_pt[2].QuadPart - s_pt[1].QuadPart);
+        InterlockedAdd64(&s_pr[k].post,  t3.QuadPart - s_pt[2].QuadPart);
+    }
+    LONG me = (LONG)GetCurrentThreadId();
+    for (int i = 0; i < 64; i++) {
+        if (s_ptid[i] == me) break;
+        if (s_ptid[i] == 0 && InterlockedCompareExchange(&s_ptid[i], me, 0) == 0) break;
+    }
+    LONGLONG last = s_plast.QuadPart;
+    if (!last) { InterlockedCompareExchange64(&s_plast.QuadPart, t3.QuadPart, 0); return; }
+    if (t3.QuadPart - last < s_pf.QuadPart * 10) return;
+    if (InterlockedCompareExchange64(&s_plast.QuadPart, t3.QuadPart, last) != last) return;
+    int nt = 0; for (int i = 0; i < 64; i++) if (s_ptid[i]) nt++;
+    double us = 1e6 / (double)s_pf.QuadPart, secs = (double)(t3.QuadPart - last) / (double)s_pf.QuadPart;
+    fprintf(stderr, "[jobprof] %.1f s, %d job threads so far\n", secs, nt);
+    for (k = 0; k < 16 && s_pr[k].size; k++) {
+        LONG64 n = InterlockedExchange64(&s_pr[k].n, 0);
+        LONG64 a = InterlockedExchange64(&s_pr[k].stage, 0), b = InterlockedExchange64(&s_pr[k].run, 0),
+               c = InterlockedExchange64(&s_pr[k].post, 0);
+        if (!n) continue;
+        fprintf(stderr, "[jobprof]   bin %6ld: %7lld jobs (%6.0f/s)  stage %7.1f us  run %8.1f us  post %6.1f us  busy %5.1f%%\n",
+                (long)s_pr[k].size, n, n / secs, a * us / n, b * us / n, c * us / n,
+                100.0 * (double)(a + b + c) * us / 1e6 / secs);
+    }
+    fflush(stderr);
+}
