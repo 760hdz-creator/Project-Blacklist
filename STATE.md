@@ -55,7 +55,8 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     It writes EngineVersion.txt = 0x7FFFFFFF first ("incomplete") and should rewrite it at the end, but never
     does; the next boot then shows LocID_CONF_Disc_Read_Error. scripts/install_hdd.py is NOT the fix: delete
     userdata/dev_hdd0/game/BLUS31025/USRDIR/EngineVersion.txt to let the game reinstall.
-  - Root suspect: NULL object. func_00BDE7E0 spins on ldarx at (r30+r31+0x66F0)=0x66F0 (lwarx wait loop with
+    RESOLVED by the zlib fix below: the install now completes and writes the real version.
+  - (RESOLVED, see "Stall FIXED") Root suspect: NULL object. func_00BDE7E0 spins on ldarx at (r30+r31+0x66F0)=0x66F0 (lwarx wait loop with
     syscall 100), and tid 6 (first HAL_Thread, entry 0x01F63EF0) does "bctr to NULL" through OPDs in heap
     (0x14C1CBCC, 0x5C). Job chains still "malformed" (commands 0x0000000800000012 = LWSYNC placeholders?).
     cellHttpInitCookie (0x9638F766) still unresolved (harmless offline).
@@ -69,6 +70,16 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
   (SC6_Logo_Finish.bik is absent from the dump: open FAIL, check), RSX FIFO runs.
   Tools that found it: PPU_WWATCH=<ea> PPU_WWATCH_LEN PPU_WWATCH_MAX=0, PS3_FSLOG=1, ppu_register_function
   to wrap an indirect-call target. guest-fn=0x481000xx in [ww] lines is a profiler alias, not a real call.
+  Only func_001906FC reads 0x01FF75A8 (all lifted code checked).
+  Correction: the job never reached the SPU dispatcher (no "[spurs-job] dispatch" or MISS line in any boot).
+  The SPU branch pushes through cellSpursJq and then calls cellSpursJobQueuePort2Sync (NID 0xFACB3CED, LLE
+  libspurs_jq 0xFDCC), which returns at once. So job-queue jobs do not run at all (the JQ SPU kernel inside
+  libspurs_jq is probably not lifted/scheduled), not only image 0003. SPU_DUMP_MISS=<dir> dumps missed images.
+  Resolved by this fix (old leads, absent from boot20): the 0x66F0 ldarx spin in func_00BDE7E0, the NULL bctr
+  through OPDs 0x14C1CBCC/0x5C, the EngineVersion.txt 0x7FFFFFFF problem.
+  Still open: "chain ...: 4096 commands with no job run -- malformed?" (2 job chains) and write_spu_mb
+  "thread not found" for the same 2 chain EAs; SetFlipHandler/SetFlipMode/SetVBlankHandler are called again
+  about 2300 times during the install and 23-46 times after (re-armed display init? check on D3D12).
 - NEXT: define Milestone 3 with the user (proposal: first frames on D3D12, verified by CELLMARK_DUMP, not
   screen capture); build -Rsx d3d12; lift Edge zlib job 0003 (and the other 6 job images) so the SPU path
   can come back.
