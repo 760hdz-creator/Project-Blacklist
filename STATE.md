@@ -372,6 +372,24 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     and spu_workload async dispatch/RETURNED/"[taskset] built". PS3_VERBOSE=0 = quiet; PAD_SCRIPT,
     [cellPad], [live-draw] frame N, watchdog and LONG flag_wait lines stay. NEXT: fps with PS3_VERBOSE=0
     vs fb_run44 (~8 fps); the user's stutter report came from a redirected (verbose) run.
+  - EARLY STALL (fb_run45, frames stop at 1760 near press-start, ~15-20 s after the first pad poll; the
+    20 s PAD_SCRIPT press never fired): render tid 11 is blocked in HLE sys_lwmutex_lock on lwmutex
+    0x1AC72F58, taken in func_013FE114 (+0x40 -> func_001C0FE4) after a lookup (func_013AF0B0). tid 6
+    (the thread that runs the cellFiber loader contexts) has func_013FE114+0x128 lower in its stack,
+    but its thread ppu_context only shows a parked frame (func_0131998C -> func_0004A510 wait). Theory:
+    a FIBER context holds the lwmutex (owner = tid 6, fibers share the thread id) and is suspended, or
+    it waits for tid 11. Diag added (uncommitted, not built): patched ppu_sysprx.cpp copy records the
+    lwmutex each blocked thread waits on (bl_lwm_wait), BLACKLIST_WATCHDOG now prints "blocked on
+    lwmutex X: owner tid N, recursion R" and every fiber-ctx (state, lr, sp, guest stack "fiberctx").
+    The upstream [LWM-BLOCK] line also shows the owner, but it is capped at the first 40 blocks.
+  - [session B] fb_run46 (PS3_VERBOSE=0, L3 every 20 s from 500 s + CROSS 10 s after each, stick fwd
+    500-1180 s): log 12.9 MB (was ~600 MB); frames 14400 @600, 16768 @900, 19040 @1180 (~8 fps late,
+    same as verbose fb_run44, so logging is not the gameplay fps limit). L3 WORKS: the "PRESS L3 TO
+    CROUCH" prompt is gone, only "X CLIMB" stays. From frame ~13920 the view moves (horizon drifts down
+    = camera pitches up, waypoint marker 956,16 -> 900,224) but the waypoint distance stays "5 M": Sam
+    does not walk. Pad layout is right (cellPad.h: RX/RY at 4/5, LX/LY at 6/7; press mode copies digital
+    to pressure). Suspects: repeated L3 toggles crouch back, CROSS taps interrupt, or Sam faces the
+    climbable obstacle. NEXT fb_run47: one L3 at 580 s, no CROSS, stick fwd 600-1180 s; check "5 M".
   - USER REPORT 2026-11-28: the cutscene STUTTERS (seen live on the 2nd monitor). Suspects: log spam
     (~1.6M stderr lines/run), PPM dumps, interpreted SPU code. Check with a clean run (no diag env) after the stall.
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches

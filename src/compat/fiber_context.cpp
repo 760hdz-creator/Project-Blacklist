@@ -258,6 +258,24 @@ static void ctx_return_to_thread(ppu_context* c)
     ret(c, CELL_OK);
 }
 
+/* Watchdog (watchdog.cpp): every guest context with its state and guest stack. The
+ * PPU thread that runs a context shows only its own parked frame in the thread
+ * report, so a context that is suspended while it holds a lock is visible only here. */
+extern "C" void ppu_dump_guest_stack(ppu_context*, const char*);
+extern "C" void bl_fiber_report(void)
+{
+    static const char* const names[] = { "new", "suspended", "running", "exited" };
+    AcquireSRWLockShared(&s_lock);
+    for (GuestCtx* g = s_ctxs; g; g = g->next) {
+        fprintf(stderr, "[WATCHDOG]   fiber-ctx 0x%08X %s guest-tid %u host-tid %lu lr=0x%08X sp=0x%08X\n",
+                g->ea, names[g->state & 3], (unsigned)g->ctx.thread_id, g->host_tid,
+                (uint32_t)g->ctx.lr, (uint32_t)g->ctx.gpr[1]);
+        if (g->state == C_SUSPENDED || g->state == C_RUNNING)
+            ppu_dump_guest_stack(&g->ctx, "fiberctx");
+    }
+    ReleaseSRWLockShared(&s_lock);
+}
+
 /* CellFiberPpuContext* cellFiberPpuContextSelf(void): takes NO argument (see hle_shims.cpp). */
 static void ctx_self(ppu_context* c) { c->gpr[3] = t_cur ? t_cur->ea : 0; }
 

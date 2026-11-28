@@ -313,6 +313,24 @@ bl_patch_upstream(runtime/ppu/ppu_hle.cpp
         "ctx->gpr[1]=(ctx->gpr[1]-0x1000)&~0xFull@SEMI@"
         "ctx->gpr[1]=(ctx->gpr[1]-0x1000)&~0xFull@SEMI@ { extern uint8_t* vm_base@SEMI@ __builtin_memcpy(vm_base + (uint32_t)ctx->gpr[1] + 0x30, vm_base + (uint32_t)_sr1 + 0x30, 0x1D0)@SEMI@ } /* Project Blacklist: stack args */")
 
+# Diagnostics for the early lwmutex deadlock (fb_run45): a thread that blocks in
+# sys_lwmutex_lock records the lwmutex in bl_lwm_wait[tid] (src/compat/watchdog.cpp)
+# while it waits, so BLACKLIST_WATCHDOG can print the guest owner and recursion count.
+bl_patch_upstream(runtime/ppu/ppu_sysprx.cpp
+    REPLACE
+        "static void sys_lwmutex_lock(ppu_context* ctx)"
+        "extern \"C\" volatile uint32_t bl_lwm_wait[64]@SEMI@  /* Project Blacklist: watchdog diag */
+static int bl_lwm_acquire(struct LwmSlot* sl, uint64_t timeout_us, uint64_t tid, uint32_t lwm)
+{
+    bl_lwm_wait[tid & 63] = lwm@SEMI@
+    const int r = lwm_acquire(sl, timeout_us)@SEMI@
+    bl_lwm_wait[tid & 63] = 0@SEMI@
+    return r@SEMI@
+}
+static void sys_lwmutex_lock(ppu_context* ctx)"
+        "if (!lwm_acquire(sl0, timeout_us))"
+        "if (!bl_lwm_acquire(sl0, timeout_us, ctx->thread_id, lwm))")
+
 file(GLOB COMPAT_SOURCES CONFIGURE_DEPENDS "${COMPAT_DIR}/*.cpp" "${COMPAT_DIR}/*.c")
 
 # Read-only disc mounts and the EDAT cache location (src/compat/fs_guard.cpp,
