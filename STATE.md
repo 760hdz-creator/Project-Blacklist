@@ -59,8 +59,19 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     syscall 100), and tid 6 (first HAL_Thread, entry 0x01F63EF0) does "bctr to NULL" through OPDs in heap
     (0x14C1CBCC, 0x5C). Job chains still "malformed" (commands 0x0000000800000012 = LWSYNC placeholders?).
     cellHttpInitCookie (0x9638F766) still unresolved (harmless offline).
-- NEXT: find the guest PC of tid 6's NULL bctr (boot_main.cpp watchdog/guest-PC sampler, docs/DIAGNOSTICS.md),
-  find who should fill that OPD/object; lift the 7 job images; then Milestone 3.
+- Stall FIXED (2026-11-27): root cause was EPCK (.umd) zlib. The codec's Uncompress (0x001906FC) pushes an
+  Edge zlib job through cellSpursJq when the static byte 0x01FF75A8 is 1 (shipped value); that job image (0003)
+  is not lifted, so it "completes" without output. Garbage block table -> flag bit 1 -> NULL codec slot
+  (archive +0x4C) -> HAL_Thread NULL bctr in func_00192A08. src/compat/game_patches.cpp clears the byte at start
+  (PPU inflate, game code); BLACKLIST_ZLIB_SPU=1 keeps it. BLACKLIST_DIAG_ZLIB=1 (diag_hooks.cpp) logs
+  Uncompress calls. With the fix: 0 NULL calls/reads, the HDD install reaches 100% and writes EngineVersion.txt
+  (the old "never rewrites it" bug was the same cause), trophies validate, intro Bink videos open
+  (SC6_Logo_Finish.bik is absent from the dump: open FAIL, check), RSX FIFO runs.
+  Tools that found it: PPU_WWATCH=<ea> PPU_WWATCH_LEN PPU_WWATCH_MAX=0, PS3_FSLOG=1, ppu_register_function
+  to wrap an indirect-call target. guest-fn=0x481000xx in [ww] lines is a profiler alias, not a real call.
+- NEXT: define Milestone 3 with the user (proposal: first frames on D3D12, verified by CELLMARK_DUMP, not
+  screen capture); build -Rsx d3d12; lift Edge zlib job 0003 (and the other 6 job images) so the SPU path
+  can come back.
 
 ## Known gaps (provisional: generated NID table vs imports, 261/380)
 Not in gen table: cellFiber (7), cellSpursJq (9), cellSpurs trace/join2, sys_net (26), cellHttp (11),
