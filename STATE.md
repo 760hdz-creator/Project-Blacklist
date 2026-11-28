@@ -222,6 +222,22 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
   the push side (LLE Port2PushJobListBody) wrote somewhere else or used an atomic the PM never sees.
   Also: lifting the 2nd half (0x4A00-0x8500, PRX 0xB200) as a verified overlay would stop interpreting it. Open items: Run
   cause on exit is a guess (0); the 1-in-3 WAIT_SIGNAL stall; chain 2 never gets jobs; Vulkan target.
+- JQ JOBS RUN (2026-11-28, commit 55a370e):
+  8. The poll -> fetch spin was not the queue: selectWorkload called from INTERPRETED code set pc = link
+     (0x5F54) but the interpreter had already returned, so every PM run ended there and restarted at 0xA00.
+     spu_interp.c copy sets bl_svc_from_interp; the spu_channels.c select intercept then resumes the
+     interpreter (spu_smc_microstep). The PM now stays resident on SPUs 0-4 and polls (~440K polls/s/lane).
+  9. The lane that fetched a job (desc 0x100 B GETF, binary EA 0x1E7AE00 0x7E40 B to LS 0x7C00, empty input
+     list = sizeDmaList 0, fine) hung: lifted func 0x49C8 ended at the 16 KB image end (0x4A00) and returned
+     with stale pc -> drain re-entered 0x49C8 forever ("drain-resume ... lifted entry 0x049C8").
+     lift_spujob.py PMS now lifts LS 0xA00..0x6600 (5th field lift size; fp still over 16 KB). LS 0x8000..0x8490
+     (init code, under the job load area 0x7C00..) stays interpreted. NOTE: PRX file offset = vaddr + 0x100.
+  Result (out/m5/run14.log): flag 1 waits are satisfied repeatedly, the load continues, the prologue Bink
+  cinematic plays (ld14 frames to ~12360), then near-black frames until the 420 s timeout. New: null-call
+  near lr 0x00197428 (tid 43, func_000DC398 bctr to NULL, r12 opd 0x3) and unresolved indirect calls to
+  0x1C2/0x3C from the same lr: check. Job binary 0x1E7AE00 runs interpreted (lift it at base 0x7C00 later).
+  BLACKLIST_PM_LSDUMP=<dir>: src/compat/pm_lsdump.c snapshots every PM context's LS+regs every 30 s.
+  PM disassembly: scratchpad-style script over tools/prx/libspurs_jq.prx, LS x = file 0x7300 + x - 0xA00.
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches
   the main menu. Verify with LD_FRAME_DUMP frames. Vulkan target later (draw engine needs guest programs
   + glslang).

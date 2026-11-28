@@ -47,6 +47,13 @@ JOBS = [
     (0x01E6A880, 21216, 0x103A738E23E89EB5),   # chain 0x112C6700 job (JOBCRT Ver14)
 ]
 
+# Job binaries that are not in the EBOOT (streamed from game data at run time): captured
+# with SPU_DUMP_MISS=<dir> (spujob_<fp>_<size>.bin) and kept in tools/spujobs/ (game-derived,
+# ignored by git). (file name in tools/spujobs, fingerprint)
+JOB_FILES = [
+    ("spujob_343F840C4887F4E4_70688.bin", 0x343F840C4887F4E4),   # chain 1 job from gameplay start (not in EBOOT)
+]
+
 # SPURS policy modules carried inside firmware PRXs (tools/prx/<module>.prx, decrypted,
 # not committed): (module, offset in the PRX's address space, size, fingerprint, lift size).
 # The runtime loads a policy module at LS 0xA00 and enters it there
@@ -143,6 +150,19 @@ def main():
         fp = fnv1a64(code)
         if fp != want_fp:
             sys.exit(f"[lift_spujob] 0x{ea:08X}: fingerprint 0x{fp:016X}, expected 0x{want_fp:016X}")
+        name = f"spujob_{fp:016X}"
+        srcs.append(lift(name, code, 0, 0))
+        regs.append((name + "_", 0, 0x30000000 | (fp & 0x0FFFFFFF), [(fp, name)]))
+
+    for fname, want_fp in JOB_FILES:
+        path = os.path.join(ROOT, "tools", "spujobs", fname)
+        if not os.path.isfile(path):
+            print(f"[lift_spujob] SKIP {fname}: not in tools/spujobs (capture it with SPU_DUMP_MISS)")
+            continue
+        code = open(path, "rb").read()
+        fp = fnv1a64(code)
+        if fp != want_fp:
+            sys.exit(f"[lift_spujob] {fname}: fingerprint 0x{fp:016X}, expected 0x{want_fp:016X}")
         name = f"spujob_{fp:016X}"
         srcs.append(lift(name, code, 0, 0))
         regs.append((name + "_", 0, 0x30000000 | (fp & 0x0FFFFFFF), [(fp, name)]))

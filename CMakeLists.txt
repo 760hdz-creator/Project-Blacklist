@@ -169,7 +169,12 @@ bl_patch_upstream(runtime/syscalls/lv2_register.c
 bl_patch_upstream(runtime/syscalls/sys_event.c
     REPLACE
         "fprintf(stderr,\"[evt] flag_wait flag=%u ACTIVE, pattern=0x%llX awaiting bits=0x%llX -> BLOCK\\n\", flag_id,(unsigned long long)f->pattern,(unsigned long long)bitpat)@SEMI@"
-        "fprintf(stderr,\"[evt] flag_wait flag=%u ACTIVE, pattern=0x%llX awaiting bits=0x%llX -> BLOCK\\n\", flag_id,(unsigned long long)f->pattern,(unsigned long long)bitpat)@SEMI@ { extern void ppu_dump_guest_stack(ppu_context*, const char*)@SEMI@ ppu_dump_guest_stack(ctx, \"flagwait\")@SEMI@ }")
+        "fprintf(stderr,\"[evt] flag_wait flag=%u ACTIVE, pattern=0x%llX awaiting bits=0x%llX -> BLOCK\\n\", flag_id,(unsigned long long)f->pattern,(unsigned long long)bitpat)@SEMI@ { extern void ppu_dump_guest_stack(ppu_context*, const char*)@SEMI@ ppu_dump_guest_stack(ctx, \"flagwait\")@SEMI@ }"
+        "SleepConditionVariableCS(&f->cv, &f->lock, INFINITE)@SEMI@"
+        "/* Project Blacklist: an untimed wait longer than 20 s prints its waiter (16 at most) */
+            if (!SleepConditionVariableCS(&f->cv, &f->lock, 20000)) { static volatile long _lw@SEMI@
+                if (_InterlockedIncrement(&_lw) <= 16) { fprintf(stderr, \"[evt] LONG flag_wait flag=%u pattern=0x%llX bits=0x%llX mode=%u\\n\", flag_id, (unsigned long long)f->pattern, (unsigned long long)bitpat, mode)@SEMI@
+                    extern void ppu_dump_guest_stack(ppu_context*, const char*)@SEMI@ ppu_dump_guest_stack(ctx, \"longwait\")@SEMI@ fflush(stderr)@SEMI@ } }")
 
 # SPURS kernel services from INTERPRETED policy-module code: the JobQueue module runs its
 # second half (DMA'd to LS 0x4A00) in the SPU interpreter, and its bisl to selectWorkload
