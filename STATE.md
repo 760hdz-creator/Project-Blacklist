@@ -80,9 +80,10 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
   Still open: "chain ...: 4096 commands with no job run -- malformed?" (2 job chains) and write_spu_mb
   "thread not found" for the same 2 chain EAs; SetFlipHandler/SetFlipMode/SetVBlankHandler are called again
   about 2300 times during the install and 23-46 times after (re-armed display init? check on D3D12).
-- NEXT: define Milestone 3 with the user (proposal: first frames on D3D12, verified by CELLMARK_DUMP, not
-  screen capture); build -Rsx d3d12; lift Edge zlib job 0003 (and the other 6 job images) so the SPU path
-  can come back.
+- Milestone 3 (approved 2026-11-27): title frame (intro video or press-start screen) on D3D12, window on the
+  2nd monitor (BLACKLIST_WINDOW=secondary), verified by CELLMARK_DUMP frame dumps, never screen capture.
+  Job-queue work (JQ kernel, Edge zlib 0003, 6 other job images) comes after M3.
+- NEXT: build -Rsx d3d12 (out/build_d3d12_1.log), boot it with CELLMARK_DUMP, check the SetFlipHandler re-arming.
 
 ## Known gaps (provisional: generated NID table vs imports, 261/380)
 Not in gen table: cellFiber (7), cellSpursJq (9), cellSpurs trace/join2, sys_net (26), cellHttp (11),
