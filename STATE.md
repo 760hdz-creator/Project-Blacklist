@@ -157,6 +157,18 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
 - Pad input: PAD_SCRIPT="<sec>:<mask>,..." times count from the FIRST cellPadGetData poll; START=0x0008,
   CROSS=0x4000 (DIGITAL1 low byte, DIGITAL2 in bits 8-15). PAD_FILE=<path> for closed loop. "[cellPad] GetData
   polling begins" marks the first poll (it never printed while MyLevel was broken).
+- M4 NEXT (2026-11-27, out/m4/pad5.log): START is accepted (PAD_SCRIPT t=8s). Right after it the screen goes
+  mostly black with a small element every ~6 s (frames 1470-2850 in out/m4/ld5; a loading/saving icon?), and
+  tid 6 calls through a garbage object: r3=0x000297D8 (an EBOOT code address) at lr 0x00F8F040/0x00F8F020 in
+  func_00F8EF9C, chain func_00FFEF00+0x98 <- func_01005A60 <- func_010030A0 <- func_002A5F10 <- func_003B1F18
+  <- func_003CCB48 <- func_003CD1A8 (same menu-level object code as before). func_00FFEF00 walks a list at
+  [r4] calling func_00F92460 and reading +0x2C; find where the 0x297D8 "object" comes from (check our other
+  shims and faked CELL_OK imports first: the last bug was a shim writing through r3). CROSS presses at 28/36 s
+  never logged: check whether polling stops after START.
+  Test: BLACKLIST_USERDATA=... RSX_LIVE_DRAW=1 LD_FRAME_DUMP=out/m4/ldN LD_FRAME_DUMP_EVERY=30
+  PAD_SCRIPT="8:0x0008,14:0x0008,20:0x0008,28:0x4000,36:0x4000" .venv/Scripts/python scripts/run_secondary.py
+  --timeout 240 --log out/m4/padN.log -- build/d3d12/ProjectBlacklist.exe game/PS3_GAME/USRDIR/EBOOT.elf
+  Frames are PPM; convert with the inline ppm2png snippet (no PIL in .venv).
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches
   the main menu. Verify with LD_FRAME_DUMP frames. Vulkan target later (draw engine needs guest programs
   + glslang).
