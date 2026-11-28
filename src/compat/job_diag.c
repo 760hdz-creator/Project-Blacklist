@@ -32,5 +32,15 @@ void bl_job_diag(uint32_t job_ea, uint32_t size_bin, uint32_t dsz, uint32_t io_l
         for (uint32_t k = 0; k < 32; k += 4) fprintf(stderr, " %08X", be32(job_ea + o + k));
         fprintf(stderr, "\n");
     }
+    /* Input DMA list (8 B entries at +0x30): dump each element's guest bytes. */
+    for (uint32_t i = 0; i < n_dma && i < 8; i++) {
+        uint32_t sz = be32(job_ea + 0x30 + i * 8) & 0x7FFF, ea = be32(job_ea + 0x34 + i * 8);
+        fprintf(stderr, "[job-diag]  in%u ea=0x%08X size=0x%X\n", i, ea, sz);
+        for (uint32_t o = 0; o < sz && o < 0x400; o += 32) {
+            fprintf(stderr, "[job-diag]   in%u+%03X:", i, o);
+            for (uint32_t k = 0; k < 32 && o + k < sz; k += 4) fprintf(stderr, " %08X", be32(ea + o + k));
+            fprintf(stderr, "\n");
+        }
+    }
     fflush(stderr);
 }

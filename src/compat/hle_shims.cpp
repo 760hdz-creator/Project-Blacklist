@@ -110,6 +110,44 @@ static void spurs_join_task2(ppu_context* c)
     ret(c, CELL_OK);
 }
 
+/* cellSpursTryJoinTask2(CellSpursTaskset2* taskset, CellSpursTaskId id, s32* exitCode)
+ *
+ * Also unregistered upstream and faked as CELL_OK: tid 6 polls task 0 of taskset
+ * 0x11379C00 with it right before the post-cinematic task burst (run22) and was
+ * told the task had already finished. Same state as JoinTask2, without waiting:
+ * CELL_SPURS_TASK_ERROR_BUSY while the task's enabled bit is still set. */
+static void spurs_try_join_task2(ppu_context* c)
+{
+    const uint32_t ts = (uint32_t)c->gpr[3], id = (uint32_t)c->gpr[4], out = (uint32_t)c->gpr[5];
+    if (!ts || (ts & 0x7Fu) || id >= 128) { ret(c, 0x80410902u); return; }
+    const uint8_t m = (uint8_t)(0x80u >> (id & 7));
+    static unsigned n = 0;
+    if (vm_base[ts + 0x30 + id / 8] & m) {
+        if (n++ < 16) printf("[hle-shim] cellSpursTryJoinTask2(ts=0x%08X id=%u) -> BUSY\n", ts, id);
+        ret(c, 0x8041090Au);   /* CELL_SPURS_TASK_ERROR_BUSY */
+        return;
+    }
+    uint8_t* e = vm_base + ts + 0x1980 + 16u * id;
+    uint32_t code = ((uint32_t)e[8] << 24) | ((uint32_t)e[9] << 16) | ((uint32_t)e[10] << 8) | e[11];
+    if ((e[15] & 0xF) == 2) e[15] = (uint8_t)((e[15] & 0xF0) | 4);
+    if (out) vm_write32(out, code);
+    if (n++ < 16) printf("[hle-shim] cellSpursTryJoinTask2(ts=0x%08X id=%u) -> exit 0x%08X\n", ts, id, code);
+    ret(c, CELL_OK);
+}
+
+/* cellSpursSendWorkloadSignal(CellSpurs* spurs, CellSpursWorkloadId wid): set the
+ * workload's bit in wklSignal1 (+0x70, be16, wid 0 = MSB) or wklSignal2 (+0x78) for
+ * wid 16..31. Called once by LLE libspurs_jq (wid 0) and was faked before. */
+static void spurs_send_workload_signal(ppu_context* c)
+{
+    const uint32_t sp = (uint32_t)c->gpr[3], wid = (uint32_t)c->gpr[4];
+    if (!sp || (sp & 0x7Fu)) { ret(c, 0x80410711u); return; }   /* CELL_SPURS_POLICY_MODULE_ERROR_NULL_POINTER */
+    if (wid >= 32) { ret(c, 0x80410702u); return; }             /* ..._INVAL */
+    const uint32_t w = wid & 15, off = (wid < 16 ? 0x70u : 0x78u) + w / 8;
+    _InterlockedOr8((volatile char*)(vm_base + sp + off), (char)(0x80u >> (w & 7)));
+    ret(c, CELL_OK);
+}
+
 /* cellSpursDestroyTaskset2(CellSpursTaskset2*): nothing for the host to free. */
 static void spurs_destroy_taskset2(ppu_context* c) { ret(c, CELL_OK); }
 
@@ -117,6 +155,8 @@ static void shims_start(const char*)
 {
     ps3_hle_register_ctx(0xA7A94892u, "cellSpursJoinTask2", spurs_join_task2);
     ps3_hle_register_ctx(0x1EBCF459u, "cellSpursDestroyTaskset2", spurs_destroy_taskset2);
+    ps3_hle_register_ctx(0x838FA4F0u, "cellSpursTryJoinTask2", spurs_try_join_task2);
+    ps3_hle_register_ctx(0x1D2BCA4Bu, "cellSpursSendWorkloadSignal", spurs_send_workload_signal);
     ps3_hle_register_ctx(0xBA5961CAu, "_cellSyncLFQueuePushBody", lfq_push_body);
     ps3_hle_register_ctx(0xE1BC7ADDu, "_cellSyncLFQueuePopBody", lfq_pop_body);
     ps3_hle_register_ctx(0x5D9A7034u, "cellFiberPpuSelf", fiber_self);

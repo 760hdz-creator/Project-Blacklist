@@ -265,6 +265,19 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
   PAD_SCRIPT="8:0x0008,14:0x0008,20:0x0008,28:0x4000,36:0x4000" SPU_DUMP_MISS=out/m5/missN
   .venv/Scripts/python scripts/run_secondary.py --timeout 900 --log out/m5/runN.log -- build/d3d12/ProjectBlacklist.exe
   game/PS3_GAME/USRDIR/EBOOT.elf     (mkdir the ld/miss dirs first; frames are PPM, mean brightness check).
+- 2026-11-28 runs 22-24:
+  - (a) A525 descriptor (run22/23): 3 input DMA elements (0x60, 0x60, 0x330/0x340), all EAs 16-aligned, inout
+    0x3F0, stack 0x2000. So the loader packing is NOT the cause. Check at 0x2194: r88 = desc+0x54 (0xD0),
+    r81 = LS pointer #2 of the input-buffer pointer array built by 0x2060 (= in2), *(in2) + 0xD0 must be
+    16-aligned. in2 = list of object EAs (0x80/0x200-aligned) -> run20's assert means a bad/stale list entry
+    (race with the PPU producer). No assert in runs 22/23. job_diag.c now also dumps the input elements.
+  - (c) run22: 589 task contexts; taskset 0x11379C00 gets a burst of ~213 tasks (entries 0x1EF8380 = image
+    317482287, 0x1F1D180 = 293873639) right after an UNRESOLVED (faked CELL_OK) cellSpursTryJoinTask2
+    (NID 0x838FA4F0, ts 0x11379C00 id 0, lr 0x00199400). Now a real shim (BUSY while enabled bit set).
+    Also shimmed cellSpursSendWorkloadSignal (0x1D2BCA4B, from LLE JQ, wid 0). Remaining faked NIDs:
+    cellHttpInitCookie, sceNpBasicSetPresenceDetails2 (harmless). The semaphore wait (fn 0x4664 in
+    src/gen/spujob/spuelf_2ec652f9b6f3) is a GETLLAR/PUTLLC decrement of a u16 count, waits on the
+    lock-line-lost event while 0. NID resolver: scratch nid2.py idea = hash every identifier in tools/rpcs3/*.exe.
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches
   the main menu. Verify with LD_FRAME_DUMP frames. Vulkan target later (draw engine needs guest programs
   + glslang).
