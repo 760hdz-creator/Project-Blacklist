@@ -383,11 +383,54 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     lwmutex X: owner tid N, recursion R" and every fiber-ctx (state, lr, sp, guest stack "fiberctx").
     The upstream [LWM-BLOCK] line also shows the owner, but it is capped at the first 40 blocks.
     Built + committed 4c1696a; smoke run out/m5/cc_run1.log prints 4 suspended fiber contexts (tid 6).
+    tid 6's parked frame func_0004A510 -> func_00049D30 is a lock wrapper (calls stubs func_019D5818 =
+    sys_lwmutex_lock, 019D5C78 = trylock, 019D5850 = unlock). g_hle_inflight[6] is shared by the thread
+    and its fiber contexts, so "not in HLE" for tid 6 proves nothing. Likely AB-BA: tid 11 holds lock A
+    and waits on 0x1AC72F58, tid 6 (or one of its fibers) holds 0x1AC72F58 and waits on A.
   - GAMEPLAY FPS (~8): NOT logging (fb_run46 with PS3_VERBOSE=0: 12.9 MB log, same ~8 fps). Jobs are
     ~22% of one thread (session B). New: BLACKLIST_PROF="<from>,<to>" (src/compat/profiler.cpp +
     patched ppu_loader.cpp accessor bl_ppu_contexts) samples every guest thread ~1/ms and prints per
-    thread the share of "HLE <name>" vs "lr <addr>". Not built yet. NEXT: run with
-    BLACKLIST_PROF=650,750 during gameplay and see which thread limits the frame rate.
+    thread the share of "HLE <name>" vs "lr <addr>".
+    cc_run2 (620-740 s gameplay, out/m5/cc_run2.log [PROF]): render tid 11 is 85% idle (lr 0x001973C8 =
+    indirect call = event_queue_receive wait) + 7.6% label-252 wait -> NOT the limit. Main thread tid 6:
+    75% inside cellFiberPpuContextRun (lr 0x001988B8, stub func_019D2788 = NID 0xABA1C563), 7.6% LLE
+    libspurs_jq (0x481030D8), 6.6% ContextSwitch, 2% cellSpursJoinTask2. Busy: tid 16 (0x0014FA38 ->
+    func_0014A904 + sys_time_get_system_time, timer/spin?), tid 19 (0x00EAEE4C), tid 22 (0x00F63808,
+    8% _cellSpursSendSignal). A constant "lr X 100%" = blocked in a syscall (only HLE imports show as HLE).
+    profiler.cpp now samples the RUNNING fiber ctx (bl_fiber_running_ctx in fiber_context.cpp) and keys
+    on lr + 2 saved return addresses. NEXT: rerun the profile and find what the fibers spend time on.
+    tid 16's hot loop (func_0014F9B0): poll func_0014F88C(r27) until != 0xFFFF, with a timeout from
+    func_0014A904 (clock) -> a busy-poll that burns one host core, probably not the frame limit.
+    fb_run49 fiber profile (BLACKLIST_PROF=650,750): tid 6 time is spread over fiber code
+    (0x00198A40/0x001989BC < 0x0022286C < 0x00E43B80), LLE libspurs_jq waits (0x481030D8 / 0x481046A4,
+    ~20%) and ContextSwitch (~9%): the main thread mostly WAITS for JobQueue jobs.
+  - JQ JOB OVERLAY (2026-11-28): the JobQueue PM loads job binaries itself at LS 0x7C00, outside its
+    lifted image, so they ran INTERPRETED. lift_spujob.py OVERLAYS lifts them at the load LSA and
+    registers spu_overlay_register_verified_region(src EA, 0x7C00, size, img 0x32xxxxxx, bytes): a GET
+    from the source EA makes it resident, the first dispatch byte-compares it once (mismatch ->
+    interpreter, safe). First: 0x01E7AE00 (0x7E40 B, fp 0xEA6CB0CF5B05F21A, 515 funcs, 0 unsupported).
+    Test cc_run3 (SPU_INTERP_STATS=120 + PROF 620-740) vs fb_run49. Other JQ job binaries: find with
+    SPU_INTERP_STATS / BLACKLIST_DIAG_JQ and add to OVERLAYS.
+    cc_run3 (overlay 0x1E7AE00 only): no gain (5-6 fps late). SPU_INTERP_STATS: still 11-24M steps/s,
+    hot pages of the PM image 0x319C012A at LS 0x8000/0xD800/0x14C00-0x16000 (OTHER job binaries) and
+    interpreter entries PM 0x502C (66803 calls / 120 s, missed by --auto-functions) + overlay
+    0xA7A0/0xA918/0x9A5C/0xA9FC. Now: EXTRA_LIFT_ARGS (--return-entries + those entries) and ALL 6 "bin2"
+    JOBCRT Ver14 binaries of the EBOOT as overlays (bin2 at +0x20, sizeBinary at +0x40): 0x1E4F780
+    0x178F0, 0x1E67200 0x34D0, 0x1E6FC80 0xB040, 0x1E7AE00 0x7E40, 0x1E9CF80 0x1FC0, 0x1E9F080 0x146C0;
+    ~4000 functions, 0 unsupported. BLACKLIST_JQ_OVERLAY=0 = A/B off. lift_spujob.py now generates into
+    src/gen/spujob.new and swaps (session B's fb_run50 build linked a half-regenerated tree; that run died
+    at 47 s: "stuck calling 0x72B73162" from tid 6 lr 0x012F1CC4; fb_run51 on the same exe did not).
+    fb_run52 (6 overlays + PM split at 0x502C + --return-entries): interpreter load ~0 (was 11-24M
+    steps/s) BUT "[spu-depth] img=832307498 pc=0x0D198 host_depth=2000 -- lifted call recursion, halting
+    the SPU" (log line 40142; loop 0x5000 -> 0x231C -> 0x5A50 -> job 0x1B6D4 -> 0xB044 -> 0x8468) and
+    the game stalled at frame 11968. RULE: no function splits in images whose code loops across the
+    split (fall-through to a split becomes a nested host call). EXTRA_LIFT_ARGS is empty again; the
+    6 overlays stay. NEXT: cc_run4 (overlays on, no splits): recursion? fps? Then BLACKLIST_JQ_OVERLAY=0 A/B.
+  - TOOLS (2026-11-28): scripts/run_report.py <log> [--frames DIR] = one-page run summary (fps per
+    watchdog mark, stalls, resyncs, lwmutex/fiber state, pad, busy [PROF] threads, live-draw drops,
+    render-target sizes, last-frame brightness whole/lower half). scripts/shader_extract.py = AOT
+    shaders step 1: splits the decrypted .sdat archives (CGB records: +8 u16 ucode size, +0xA type,
+    ucode at +0x20) into out/shaders (677 VP + 2148 FP, 2139 unique FP).
   - [session B] fb_run46 (PS3_VERBOSE=0, L3 every 20 s from 500 s + CROSS 10 s after each, stick fwd
     500-1180 s): log 12.9 MB (was ~600 MB); frames 14400 @600, 16768 @900, 19040 @1180 (~8 fps late,
     same as verbose fb_run44, so logging is not the gameplay fps limit). L3 WORKS: the "PRESS L3 TO
@@ -404,14 +447,51 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     sky, clouds, horizon silhouettes, HUD and prompts draw. Next lead: what draws the world geometry
     (live-draw stats show drop{prim=8 surface=105}, textures decodefail=3; RSX_LIVE_FEED_DBG /
     GCM_METHOD_HIST on a gameplay frame).
+  - [session B] RENDER-TARGET TABLE (fb_run47-51): live-draw MAX_SURFACES 64 never frees slots and filled
+    before gameplay ("[surfsz] surface table full (64)", drop{surface} 447K of 1.3M groups). 256 and 1024
+    filled too: the game renders into a VRAM ring at new offsets each frame (980 distinct keys by fb_run49:
+    211x 64x64, 117x 1376x1, 115x 256x1, 83x 128x128, ...; w/h are the real SURFACE_CLIP values, 1-row
+    targets are reduction chains). Fix (CMakeLists rsx_live_draw.c block): 1024 slots + LRU reuse of a slot
+    idle >= 2 frames (slots 0-2 = display buffers kept), "[surfsz] evict slot ..." logs. fb_run51:
+    drop{surface}=0, BUT the lower half is still black (~2.5): the world draws now run, their output does
+    not reach the screen. fb_run52: LD_SURF_DUMP=out/m5/surf_fb_run52 at frame 15500 (every live surface
+    + non-black count) to see which target holds the world and where it is lost.
+    fb_run50 aborted at 47 s ("FATAL: stuck calling 0x72B73162", tid 6): a build linked while
+    src/gen/spujob was being regenerated (mixed tree); lift_spujob.py now swaps a finished .new dir in.
   - USER REPORT 2026-11-28: the cutscene STUTTERS (seen live on the 2nd monitor). Suspects: log spam
     (~1.6M stderr lines/run), PPM dumps, interpreted SPU code. Check with a clean run (no diag env) after the stall.
+  - [session D] SYMBOLS (commit e46a493): scripts/symbolize.py, docs/SYMBOLS.md. `symbolize.py build` (~6 s)
+    writes out/symbols/symbols.json (game-derived, ignored); `symbolize.py LOG` rewrites func_X+0xNN, lr=/addr/cia
+    and PROF "< 0x" links to name+off (lr looked up at addr-4); --keep-addr, --coverage. Sources: imports,
+    save/restore helpers, UE3 native tables (UObject::execX), SNC RTTI vtables (Class::vfN), lv2 sc wrappers
+    (strong); unique/file strings, UE3 IMPLEMENT_CLASS chain -> 2,779 class vtables (C::vfN, C::C,
+    C::InternalConstructor) (medium); shared strings, TU locality (<key>:sub_X, 97% leave-one-out), other
+    code-built vtables (vt[label]::vfN), wrapper/caller/callee/fnptr propagation, inline-sc bodies (weak).
+    62,799/108,319 named (58.0%: strong 2,814, medium 28,859, weak 31,126). Hot coverage: cc_run2 575/970
+    (59.3%: strong 36, medium 195, weak 344), PROF leaf lr 39/51; fb_run49 620/1049 (59.1%), leaf 32/39.
+    The code builds string addresses with lis+addic. func_00BDE7E0/00BDE8B8 spin with sc 141 =
+    sys_timer_usleep (not 100). Slot -> UE3 method names (ue3_method): natives C::execFoo with one
+    this-vcall (22 slots, e.g. AActor SetLocation=82 SetRotation=83 SetBase=80), ProcessEvent = slot 2
+    (event thunks), FName map (FName::FName 001C6270, 1,491 globals) -> 25 eventX thunks + 14 event-wrapper
+    slots; 78 functions. Game natives have no names in the EBOOT (index-registered): a fuller slot map
+    needs the UnrealScript packages. Gaps: ~40% of hot frames (string-less helpers), UObject not matched
+    (shows as UField+::vfN), LLE jq.
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches
   the main menu. Verify with LD_FRAME_DUMP frames. Vulkan target later (draw engine needs guest programs
   + glslang).
   Run M3 test: BLACKLIST_USERDATA=... BLACKLIST_WINDOW=secondary CELLMARK_DUMP=60 CELLMARK_DUMP_MINDRAWS=1
   CELLMARK_DUMP_DIR=out/m3/frames build/d3d12/ProjectBlacklist.exe game/PS3_GAME/USRDIR/EBOOT.elf
   Tools: PS3_HLE_ARGS=<nid hex> logs one import's args; NIDs = sha1(name+6759659904250490566427499489741A)[:4] LE.
+- [session C] AOT shaders step 2 (2026-11-28): tools/bl_shader_precompile (own CMakeLists, build/tools, links
+  upstream rsx_vp/fp_decompiler.c as-is, D3DCompile -> rsx_live_draw disk-cache v2 format). Doc:
+  docs/AOT_SHADERS_PRECOMPILE.md. Result: 677/677 VP + 2139/2139 FP translate and compile (0 failures);
+  117/138 files of scratch/rsx_shader_cache_v2 reproduced byte-identical (HLSL + DXBC): offline == runtime.
+  State the microcode lacks, found by sweep: FP cube_mask is bound state (unit 9 cube, 0x200, under programs
+  that never sample it), VP branch bits (417/677 VPs, e.g. 0x1FEB), vtex unit 0 bound without TXL; CGB FP
+  +0x1B&0x0E = depth export (59/59), 32-bit export clear in every hit (0x40 seen on 2 unmatched fills). Unmatched 21: 13 PS = archive program but the
+  running game's microcode differs (empty cc if-blocks and some inline constants gone: runtime patching of
+  static branches?), 6 PS + 2 VS have no archive program. Next: a dev dump of FP microcode on cache miss to
+  model the patch; PSO manifest to pick variants. Run: build/tools/bl_shader_precompile.exe (out/shader_precompile).
 
 ## Known gaps (provisional: generated NID table vs imports, 261/380)
 Not in gen table: cellFiber (7), cellSpursJq (9), cellSpurs trace/join2, sys_net (26), cellHttp (11),

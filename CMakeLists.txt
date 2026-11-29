@@ -143,6 +143,50 @@ bl_patch_upstream(libs/video/cellGcmSys.c
         "const u32 rea = gcm_io2ea(off)@SEMI@"
         "const u32 rea = gcm_io2ea(0x0E000000u + off)@SEMI@  /* Project Blacklist: MAIN reports live at IO 0x0E000000 + offset */")
 
+# Live draw engine: render-target table. Slots are never freed, and Blacklist burns them
+# on several bloom/luminance downsample chains (512x256 .. 512x1). By gameplay the table
+# is full ("[surfsz] surface table full (64); dropping ..."), so every draw into a target
+# created later is dropped (drop{surface} = 447K of 1.3M groups in fb_run47): the world
+# and Sam stay black below the horizon. The game renders 1-row reduction chains and
+# 64x64/128x128 targets into a VRAM ring at new offsets every frame (980 distinct keys
+# by fb_run49), so no size holds: 1024 slots plus LRU reuse of a slot idle >= 2 frames.
+bl_patch_upstream(libs/video/rsx_live_draw.c
+    REPLACE
+        "#define MAX_SURFACES     64"
+        "#define MAX_SURFACES     1024  /* Project Blacklist: was 64, table filled before gameplay (256 too) */"
+        "      if (PS3_LOG_FIRST(new_logs, 24))"
+        "      if (PS3_LOG_FIRST(new_logs, 64))   /* Project Blacklist: was 24 */"
+        "static u32 surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,"
+        "/* Project Blacklist: frame each render-target slot was last bound, for LRU reuse
+ * when the table is full (see the eviction in surface_get). */
+static u32 bl_surf_last_use[MAX_SURFACES]@SEMI@
+static u32 bl_surf_evictions@SEMI@
+static u32 surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,"
+        "g.surfaces[i].fmt == want_fmt)"
+        "g.surfaces[i].fmt == want_fmt && (bl_surf_last_use[i] = g_ld_frames, 1))"
+        "(unsigned)MAX_SURFACES, location, offset, want_w, want_h)@SEMI@"
+        "(unsigned)MAX_SURFACES, location, offset, want_w, want_h)@SEMI@
+        /* Project Blacklist: reuse the least recently bound slot that no draw of this
+         * or the previous frame used (its resource is retired after the fence, as in
+         * the redeclare path below), like the texture cache, instead of dropping every
+         * draw into a new target. Slots 0-2 are the display buffers. */
+        {   u32 v = 3u@SEMI@
+            for (u32 i = 4u@SEMI@ i < g.n_surfaces@SEMI@ i++)
+                if (bl_surf_last_use[i] < bl_surf_last_use[v]) v = i@SEMI@
+            if (v < g.n_surfaces && g_ld_frames - bl_surf_last_use[v] >= 2u) {
+                if (++bl_surf_evictions <= 16u || !(bl_surf_evictions & (bl_surf_evictions - 1u)))
+                    fprintf(stderr, \"[surfsz] evict slot %u (%u:0x%X %ux%u, idle %u frames) for %u:0x%X %ux%u, eviction %u\\n\",
+                            v, g.surfaces[v].location, g.surfaces[v].offset, g.surfaces[v].w, g.surfaces[v].h,
+                            g_ld_frames - bl_surf_last_use[v], location, offset, want_w, want_h, bl_surf_evictions)@SEMI@
+                slot = v@SEMI@
+                goto bl_surf_have_slot@SEMI@
+            }
+        }"
+        "slot = g.n_surfaces@SEMI@"
+        "slot = g.n_surfaces@SEMI@
+bl_surf_have_slot:
+    bl_surf_last_use[slot] = g_ld_frames@SEMI@")
+
 # sys_memory_get_page_attribute: upstream reports access_right 0x8 (PPU thread only).
 # User memory on lv2 is also reachable by SPU threads (0x2), and libspurs_jq's
 # _cellSpursCreateJobQueueWithJobDescriptorPool rejects a queue without that bit
@@ -312,6 +356,18 @@ bl_patch_upstream(runtime/ppu/ppu_hle.cpp
     REPLACE
         "ctx->gpr[1]=(ctx->gpr[1]-0x1000)&~0xFull@SEMI@"
         "ctx->gpr[1]=(ctx->gpr[1]-0x1000)&~0xFull@SEMI@ { extern uint8_t* vm_base@SEMI@ __builtin_memcpy(vm_base + (uint32_t)ctx->gpr[1] + 0x30, vm_base + (uint32_t)_sr1 + 0x30, 0x1D0)@SEMI@ } /* Project Blacklist: stack args */")
+
+# Sampling profiler (src/compat/profiler.cpp, BLACKLIST_PROF): read access to the
+# registered guest thread contexts.
+bl_patch_upstream(runtime/ppu/ppu_loader.cpp
+    REPLACE
+        "extern \"C\" void ppu_report_guest_lrs(void)"
+        "extern \"C\" long bl_ppu_contexts(ppu_context*** out)   /* Project Blacklist: profiler */
+{
+    *out = g_resv_ctxs@SEMI@
+    return __atomic_load_n(&g_resv_ctx_n, __ATOMIC_ACQUIRE)@SEMI@
+}
+extern \"C\" void ppu_report_guest_lrs(void)")
 
 # Diagnostics for the early lwmutex deadlock (fb_run45): a thread that blocks in
 # sys_lwmutex_lock records the lwmutex in bl_lwm_wait[tid] (src/compat/watchdog.cpp)

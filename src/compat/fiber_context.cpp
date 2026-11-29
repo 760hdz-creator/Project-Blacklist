@@ -276,6 +276,19 @@ extern "C" void bl_fiber_report(void)
     ReleaseSRWLockShared(&s_lock);
 }
 
+/* Profiler (profiler.cpp): the context running on guest thread `tid` right now, or
+ * NULL. A thread inside cellFiberPpuContextRun executes in that context, whose
+ * ppu_context is not one of the registered thread contexts. */
+extern "C" ppu_context* bl_fiber_running_ctx(uint32_t tid)
+{
+    ppu_context* r = nullptr;
+    AcquireSRWLockShared(&s_lock);
+    for (GuestCtx* g = s_ctxs; g; g = g->next)
+        if (g->state == C_RUNNING && (uint32_t)g->ctx.thread_id == tid) { r = &g->ctx; break; }
+    ReleaseSRWLockShared(&s_lock);
+    return r;
+}
+
 /* CellFiberPpuContext* cellFiberPpuContextSelf(void): takes NO argument (see hle_shims.cpp). */
 static void ctx_self(ppu_context* c) { c->gpr[3] = t_cur ? t_cur->ea : 0; }
 
