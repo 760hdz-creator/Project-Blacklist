@@ -995,6 +995,7 @@ class Builder:
         classes = {}  # vtable -> class name
         ctor_class = {}  # function that stores the vtable -> class
         ctor_of = {}
+        regs = {}     # registration function -> (class name, descriptor targets)
         for fa, cs in self.consts.items():
             names = []
             for v in cs:
@@ -1008,11 +1009,16 @@ class Builder:
                     names.append(st)
             if len(names) != 1:
                 continue
-            cname = names[0]
+            tg = {self.opd_target(c) for c in cs if 0x10000 <= c < 0x80000000} - {None}
+            regs[fa] = (names[0], tg)
+        # A descriptor several registrations take (UClass construction, Super::StaticClass
+        # thunks) is not any one class's InternalConstructor.
+        shared = collections.Counter(t for _, tg in regs.values() for t in tg)
+        reg_class = {fa: cn for fa, (cn, _) in regs.items()}
+        for fa, (cname, tg) in regs.items():
             best = None
-            for c in cs:
-                t = self.opd_target(c) if 0x10000 <= c < 0x80000000 else None
-                if t is None or self.ninsn.get(t, 999) > 64:
+            for t in tg:
+                if shared[t] > 2 or self.ninsn.get(t, 999) > 64:
                     continue
                 cands = [(self.vtable_len(v), v, t) for v in self.vtables_in(t)]
                 for c2 in self.calls.get(t, ()):
@@ -1035,6 +1041,51 @@ class Builder:
             if ctor != ic:
                 put_over(ctor, f"{cname}::{cname}", "medium", "ue3_class",
                          f"stores vtable {vt:#x} ({n} slots), called from {cname}::InternalConstructor")
+        # registration superclass: a small descriptor target (Super::StaticClass thunk) that
+        # calls another class's registration function
+        reg_super = {}
+        for fa, (cname, tg) in regs.items():
+            sup = {reg_class[c] for t in tg if self.ninsn.get(t, 999) <= 24
+                   for c in self.calls.get(t, ()) if c in reg_class and c != fa}
+            sup.discard(cname)
+            if len(sup) == 1:
+                reg_super[cname] = next(iter(sup))
+        # abstract classes (UObject, UField, ...) pass no constructor of their own: the
+        # constructor of a matched subclass calls theirs, which stores their vtable.
+        for _ in range(8):
+            added = 0
+            for cname, (ctor, ic) in list(ctor_of.items()):
+                sup = reg_super.get(cname)
+                if not sup or sup in ctor_of:
+                    continue
+                for f in (ctor, ic):
+                    cands = []
+                    for c2 in self.calls.get(f, ()):
+                        if c2 in ctor_class:
+                            continue
+                        for v in self.vtables_in(c2):
+                            if v not in classes and self.vtable_len(v) >= 20:
+                                cands.append((self.vtable_len(v), v, c2))
+                    if len(cands) == 1:
+                        n, vt, c2 = cands[0]
+                        classes[vt] = sup
+                        ctor_class[c2] = sup
+                        ctor_of[sup] = (c2, c2)
+                        put_over(c2, f"{sup}::{sup}", "medium", "ue3_class",
+                                 f"stores vtable {vt:#x} ({n} slots); called from the constructor of "
+                                 f"{cname}, whose registration names superclass {sup}")
+                        # abstract classes inherit the base InternalConstructor: a descriptor
+                        # several registrations share, whose small target only calls this ctor
+                        for t, k in shared.items():
+                            if k > 2 and self.ninsn.get(t, 999) <= 24 and set(self.calls.get(t, ())) == {c2}:
+                                put_over(t, f"{sup}::InternalConstructor", "medium", "ue3_class",
+                                         f"descriptor taken by {k} class registrations (inherited by "
+                                         f"abstract classes); only calls {sup}::{sup} ({c2:08X})")
+                        added += 1
+                        break
+            if not added:
+                break
+        print(f"[sym] UE3 registrations {len(regs)}, superclass links {len(reg_super)}", file=sys.stderr)
         # parent class: the derived constructor calls the base constructor
         parent = {}
         for cname, (ctor, ic) in ctor_of.items():
@@ -1043,6 +1094,9 @@ class Builder:
                     pc = ctor_class.get(c2)
                     if pc and pc != cname:
                         parent.setdefault(cname, pc)
+        for cname, sup in reg_super.items():
+            if cname in ctor_of and sup in ctor_of:
+                parent[cname] = sup
 
         def depth(c):
             d = 0

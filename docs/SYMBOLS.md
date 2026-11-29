@@ -45,7 +45,7 @@ A weaker source never replaces a stronger one.
 | medium | `string_funcname` | unique string with `Class::Method(` text |
 | medium | `string_file` | references a source-file path: `<file>:<hint>` (hint = unique identifier-like string, else the address) |
 | medium | `string_unique` | references a text string no other function references: `s:<text>` |
-| medium | `ue3_class` | UE3 `IMPLEMENT_CLASS`: a function that references `"UClassName"`/`"AClassName"` and takes the descriptor of a small function (InternalConstructor) that, directly or through its callee (the constructor), builds a vtable address: `C::GetPrivateStaticClass`, `C::InternalConstructor`, `C::C` |
+| medium | `ue3_class` | UE3 `IMPLEMENT_CLASS`: a function that references `"UClassName"`/`"AClassName"` and takes the descriptor of a small function (InternalConstructor) that, directly or through its callee (the constructor), builds a vtable address: `C::GetPrivateStaticClass`, `C::InternalConstructor`, `C::C`. A descriptor more than 2 registrations take is skipped as a constructor candidate. Superclass = the class whose registration function a small `Super::StaticClass` thunk among the descriptors calls (269 links); it overrides the ctor-call parent guess. Abstract classes inherit the base InternalConstructor: their vtable comes from the base ctor that a matched subclass ctor calls (UObject: ctor 001CCA54, 25-slot vtable 0x1bcf528, shared InternalConstructor 013A0AB4) |
 | medium | `ue3_vtable` | slot of a UE3 class vtable: `C::vfN`. A function belongs to the smallest vtable that holds it; on equal sizes, to the class that is an ancestor of the others (parent = class whose constructor the derived constructor calls). Functions used at several slot indices (folded stubs) are skipped |
 | weak | `syscall_body` | larger function with inline `sc` (SDK inline syscalls): `uses_lv2:sys_a+sys_b`, applied after strings |
 | medium | `ue3_method` | method name for a UE3 vtable slot: a native `C::execFoo` that makes exactly one virtual call on `this` (r3 at entry), at slot k, names slot k `Foo` for C, its ancestors and descendants (`C::SetLocation`); slots two natives name differently are skipped (shared helpers such as CallFunction). A native with no virtual call and one specific direct callee names that callee `C::Foo` |
@@ -90,8 +90,9 @@ Address constants are tracked per function through `lis`/`addis`/`addi`/`addic`/
 
 ## Known gaps
 - About 40% of hot functions remain unnamed: string-less helpers with several unnamed callers.
-- UObject itself (and some bases such as UEngine) is not matched by the registration pattern, so
-  UObject-level virtuals show up as `UField+::vfN`.
+- UObject is matched (before: its vtable was claimed by UField through the shared descriptor). Other
+  abstract bases (UField, UEngine) still have no vtable of their own; `UObject+::vfN` = size tie
+  below UObject.
 - Slot -> method names come only from binary evidence: 22 slots from the named natives, ProcessEvent,
   and 14 event-wrapper slots (78 functions renamed). Only 325 natives carry names (UObject, AActor,
   UCanvas, APlayerController, ...); game-class natives are registered by index without names, so a
