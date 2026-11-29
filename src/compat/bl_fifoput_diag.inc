@@ -1,4 +1,5 @@
-/* Project Blacklist diag: BLACKLIST_DIAG_FIFOPUT=1 counts NV4097 draw methods in SPU PUTs.
+/* Project Blacklist diag: BLACKLIST_DIAG_FIFOPUT=1 counts NV4097 draw methods in SPU PUTs;
+ * BLACKLIST_DIAG_GETLOG=<image>[:<min_lsa>] logs one image's GETs (see bl_gl_init below).
  *
  * Question it answers (STATE.md "[session D] MISSING NEAR GEOMETRY"): the Edge geometry jobs
  * write their draw commands into reserved FIFO holes with MFC PUT/PUTL. Do they PUT any draws?
@@ -9,8 +10,8 @@
  * bl_fifoput_note(ctx, v) runs before every MFC_Cmd reaches the DMA engine. The LS source bytes
  * do not change by executing the command, so scanning before execution is exact.
  *
- * BLACKLIST_DIAG_FIFOPUT=1                      on, FIFO window 0x10000000 + 1 MB (the game's
- *                                               MapEaIoAddress ea=0x10000000 io=0x0E000000)
+ * BLACKLIST_DIAG_FIFOPUT=1                      on, window = the GCM IO window EA 0x11000000 +
+ *                                               0xB700000 (_cellGcmInitBody ioAddr/ioSize)
  * BLACKLIST_DIAG_FIFOPUT=<ea>:<size>[,<ea>:<size>...]   other windows (hex)
  * Once per second: per SPU image id, PUTs and bytes into the windows and draw methods found
  * there (0x1808 BEGIN_END with a non-zero argument, 0x1810 DRAW_ARRAYS, 0x1814 DRAW_INDEX_ARRAY,
@@ -66,7 +67,9 @@ static void bl_fp_init(void)
             if (!*q) break;
         }
     }
-    if (!bl_fp_nwin) { bl_fp_win_lo[0] = 0x10000000u; bl_fp_win_hi[0] = 0x10100000u; bl_fp_nwin = 1; }
+    /* default: the game's GCM IO window (_cellGcmInitBody ioAddr=0x11000000 ioSize=0xB700000);
+     * 0x10000000 + 1 MB is only the report area (MapEaIoAddress), fd_run1 used it by mistake */
+    if (!bl_fp_nwin) { bl_fp_win_lo[0] = 0x11000000u; bl_fp_win_hi[0] = 0x1C700000u; bl_fp_nwin = 1; }
     for (int i = 0; i < bl_fp_nwin; i++)
         fprintf(stderr, "[fifoput] window %d: EA 0x%08X..0x%08X\n", i, bl_fp_win_lo[i], bl_fp_win_hi[i]);
     bl_fp_last_ms = bl_fp_now_ms();
@@ -161,9 +164,75 @@ static void bl_fp_put(spu_context* ctx, uint32_t ea, uint32_t lsa, uint32_t size
     }
 }
 
+/* BLACKLIST_DIAG_GETLOG=<image_id>[:<min_lsa hex>] (session A's overlay work): print every GET
+ * (GET/GETB/GETF, GETL/GETLB/GETLF list elements walked) of that SPU image into LS >= min_lsa
+ * (default 0x8000), deduplicated by (ea, lsa, size), at most 256 lines:
+ *   [getlog] img=<id> ea=0x.. lsa=0x.. size=0x.. fnv=<fnv1a64 of the guest bytes at ea> */
+extern uint8_t* vm_base;
+static int bl_gl_on = -1, bl_gl_img;
+static uint32_t bl_gl_min = 0x8000u;
+static volatile int bl_gl_lines;
+static volatile uint64_t bl_gl_seen[4096];
+
+static void bl_gl_init(void)
+{
+    const char* e = getenv("BLACKLIST_DIAG_GETLOG");
+    bl_gl_on = 0;
+    if (!e || !*e || !strcmp(e, "0")) return;
+    char* q;
+    bl_gl_img = (int)strtol(e, &q, 10);
+    if (*q == ':') bl_gl_min = (uint32_t)strtoul(q + 1, NULL, 16);
+    fprintf(stderr, "[getlog] image %d, LS >= 0x%X, first 256 distinct GETs\n", bl_gl_img, bl_gl_min);
+    bl_gl_on = 1;
+}
+
+static void bl_gl_get(spu_context* ctx, uint32_t ea, uint32_t lsa, uint32_t size)
+{
+    lsa &= SPU_LS_MASK;
+    if (!size || lsa < bl_gl_min || bl_gl_lines >= 256) return;
+    uint64_t key = 1469598103934665603ull;
+    const uint32_t k3[3] = { ea, lsa, size };
+    for (int i = 0; i < 12; i++) { key ^= ((const uint8_t*)k3)[i]; key *= 1099511628211ull; }
+    if (!key) key = 1;
+    for (uint32_t i = 0, h = (uint32_t)key & 4095u; i < 4096u; i++, h = (h + 1u) & 4095u) {
+        const uint64_t cur = bl_gl_seen[h];
+        if (cur == key) return;                                  /* already printed */
+        if (cur == 0) {
+            if (!__sync_bool_compare_and_swap(&bl_gl_seen[h], 0, key)) { i--; continue; }
+            uint64_t f = 1469598103934665603ull;
+            const uint8_t* m = vm_base + ea;
+            for (uint32_t b = 0; b < size; b++) { f ^= m[b]; f *= 1099511628211ull; }
+            if (__sync_add_and_fetch(&bl_gl_lines, 1) <= 256)
+                fprintf(stderr, "[getlog] img=%d ea=0x%08X lsa=0x%05X size=0x%X fnv=%016llX\n",
+                        ctx->image_id, ea, lsa, size, (unsigned long long)f);
+            return;
+        }
+    }
+}
+
+static void bl_getlog_note(spu_context* ctx, uint32_t op)
+{
+    if (ctx->image_id != bl_gl_img) return;
+    if (op == MFC_GET_CMD || op == MFC_GETB_CMD || op == MFC_GETF_CMD) {
+        bl_gl_get(ctx, ctx->mfc_eal, ctx->mfc_lsa, ctx->mfc_size);
+    } else if (op == MFC_GETL_CMD || op == MFC_GETLB_CMD || op == MFC_GETLF_CMD) {
+        uint32_t lsa = ctx->mfc_lsa, list = ctx->mfc_eal & SPU_LS_MASK;
+        for (uint32_t i = 0; i < ctx->mfc_size / 8u && i < 2048u; i++) {
+            const uint8_t* e = ctx->ls + ((list + i * 8u) & SPU_LS_MASK);
+            const uint32_t sz = (((uint32_t)e[2] << 8) | e[3]) & 0x7FFFu;
+            const uint32_t eal = ((uint32_t)e[4] << 24) | ((uint32_t)e[5] << 16) | ((uint32_t)e[6] << 8) | e[7];
+            bl_gl_get(ctx, eal, lsa, sz);
+            lsa += sz;
+            if (sz >= 16u) lsa = (lsa + 15u) & ~15u;
+        }
+    }
+}
+
 static void bl_fifoput_note(spu_context* ctx, uint32_t cmd)
 {
+    if (bl_gl_on < 0) bl_gl_init();
     if (bl_fp_on < 0) bl_fp_init();
+    if (bl_gl_on) bl_getlog_note(ctx, cmd & 0xFFu);
     if (!bl_fp_on) return;
     const uint32_t op = cmd & 0xFFu;
     if (op == MFC_PUT_CMD || op == MFC_PUTB_CMD || op == MFC_PUTF_CMD) {
