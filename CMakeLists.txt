@@ -150,6 +150,7 @@ bl_patch_upstream(libs/video/cellGcmSys.c
 # and Sam stay black below the horizon. The game renders 1-row reduction chains and
 # 64x64/128x128 targets into a VRAM ring at new offsets every frame (980 distinct keys
 # by fb_run49), so no size holds: 1024 slots plus LRU reuse of a slot idle >= 2 frames.
+set(LD_COMPAT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/compat/live_draw")
 bl_patch_upstream(libs/video/rsx_live_draw.c
     REPLACE
         "#define MAX_SURFACES     64"
@@ -185,7 +186,55 @@ static u32 surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,"
         "slot = g.n_surfaces@SEMI@"
         "slot = g.n_surfaces@SEMI@
 bl_surf_have_slot:
-    bl_surf_last_use[slot] = g_ld_frames@SEMI@")
+    bl_surf_last_use[slot] = g_ld_frames@SEMI@"
+        # Format-reinterpreting aliases (src/compat/live_draw/bl_alias_reinterp.inc): the lighting
+        # pass samples the A8R8G8B8 G-buffer plane as Y16_X16_FLOAT (depth); upstream bound raw RGBA8.
+        "#define SRV_CPU_HEAP_SLOTS (SRV_SURF_WIN_BASE + MAX_SURFACES * LD_SWIN_PER)"
+        "#define SRV_CPU_HEAP_SLOTS (SRV_SURF_WIN_BASE + MAX_SURFACES * LD_SWIN_PER + 32u)  /* Project Blacklist: + BL_REINTERP_SLOTS */"
+        "static u32 ld_surface_texel_bytes(DXGI_FORMAT format)"
+        "#include \"${LD_COMPAT_DIR}/bl_alias_reinterp.inc\"
+static u32 ld_surface_texel_bytes(DXGI_FORMAT format)"
+        "{   /* a smaller texture reads the surface's top-left samples, texel for sample */"
+        "{   /* Project Blacklist: same-size alias with another texel format -> converted copy */
+                const int ri = bl_alias_reinterp((u32)sampled, &t)@SEMI@
+                if (ri >= 0) { slots[u] = (u32)ri@SEMI@ g_ld_bind_surf++@SEMI@ continue@SEMI@ }
+            }
+            {   /* a smaller texture reads the surface's top-left samples, texel for sample */"
+        # LD_DRAW_DUMP also dumps MRT planes B..D (src/compat/live_draw/bl_draw_dump_mrt.inc).
+        "          ld_dump_surface_ppm(path, &g.surfaces[target])@SEMI@
+      }
+      idx++@SEMI@ }"
+        "          ld_dump_surface_ppm(path, &g.surfaces[target])@SEMI@
+#include \"${LD_COMPAT_DIR}/bl_draw_dump_mrt.inc\"
+      }
+      idx++@SEMI@ }"
+        # Zeta (depth) table reuse past BLACKLIST_ZETA_CAP entries (src/compat/live_draw/bl_zeta_reuse.inc):
+        # the game binds depth at a new VRAM offset every few frames; upstream allocated ~11 MB per key
+        # (1024 keys, ~11 GB, hitch clusters) and then fell back to the shared depth.
+        "static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)"
+        "#include \"${LD_COMPAT_DIR}/bl_zeta_reuse.inc\"
+#include \"${LD_COMPAT_DIR}/bl_pso_timing.inc\"
+static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)"
+        "if (z->location == location && z->offset == offset) {"
+        "if (z->location == location && z->offset == offset) { bl_z_last_use[i] = g_ld_frames@SEMI@"
+        "if (g.n_zdepths >= MAX_SURFACES) {"
+        "{ const u32 bl_zr = bl_zeta_reuse(location, offset, want_w, want_h, rt_w, rt_h)@SEMI@ if (bl_zr) return bl_zr@SEMI@ }
+        bl_z_last_use[g.n_zdepths < MAX_SURFACES ? g.n_zdepths : 0u] = g_ld_frames@SEMI@
+        if (g.n_zdepths >= MAX_SURFACES) {"
+        "fprintf(stderr, \"[zetatrack] live cache full@SEMI@ shared fallback\\n\")@SEMI@"
+        "{ static u32 bl_zfull@SEMI@ if (++bl_zfull <= 4u || !(bl_zfull & (bl_zfull - 1u))) fprintf(stderr, \"[zetatrack] live cache full@SEMI@ shared fallback (x%u)\\n\", bl_zfull)@SEMI@ }"
+        # PSO manifest capture (src/compat/live_draw/bl_pso_manifest.inc): one JSON line per PSO cache
+        # miss when BLACKLIST_PSO_MANIFEST=<path> is set; no effect otherwise.
+        "    g.psos[g.n_psos].key = key@SEMI@"
+        "#include \"${LD_COMPAT_DIR}/bl_pso_manifest.inc\"
+    g.psos[g.n_psos].key = key@SEMI@"
+        # PSO creation timing (src/compat/live_draw/bl_pso_timing.inc, "[pso-time]" lines): the
+        # first argument evaluates bl_pso_t_begin() before the call, bl_pso_t_end() follows it.
+        "        g.dev, &pd, &IID_ID3D12PipelineState, (void**)&pso)@SEMI@"
+        "        (bl_pso_t_begin(), g.dev), &pd, &IID_ID3D12PipelineState, (void**)&pso)@SEMI@ bl_pso_t_end()@SEMI@"
+    DEPENDS "${LD_COMPAT_DIR}/bl_alias_reinterp.inc" "${LD_COMPAT_DIR}/bl_draw_dump_mrt.inc"
+            "${LD_COMPAT_DIR}/bl_zeta_reuse.inc" "${LD_COMPAT_DIR}/bl_pso_manifest.inc"
+            "${LD_COMPAT_DIR}/bl_pso_timing.inc")
 
 # sys_memory_get_page_attribute: upstream reports access_right 0x8 (PPU thread only).
 # User memory on lv2 is also reachable by SPU threads (0x2), and libspurs_jq's
@@ -277,7 +326,15 @@ bl_patch_upstream(runtime/spu/spu_channels.c
         "            spu_lifted_lookup(ctx, ctx->pc)) {"
         "            (spu_lifted_lookup(ctx, ctx->pc) || (ctx->policy_mode &&
              ((ctx->pc & SPU_LS_MASK) == SPURS_PM_EXIT_TO_KERNEL_LS ||
-              (ctx->pc & SPU_LS_MASK) == SPURS_PM_SELECT_WORKLOAD_LS)))) { /* Project Blacklist */")
+              (ctx->pc & SPU_LS_MASK) == SPURS_PM_SELECT_WORKLOAD_LS)))) { /* Project Blacklist */"
+        # FIFO-PUT diag (src/compat/bl_fifoput_diag.inc): BLACKLIST_DIAG_FIFOPUT=1 counts draw methods the SPU PUTs into the FIFO.
+        "void spu_mfc_release(spu_context* ctx)"
+        "#include \"${CMAKE_CURRENT_SOURCE_DIR}/src/compat/bl_fifoput_diag.inc\"
+void spu_mfc_release(spu_context* ctx)"
+        "        mfc_channel_write(mfc_for(ctx), ctx, channel, v)@SEMI@"
+        "        if (channel == MFC_Cmd) bl_fifoput_note(ctx, v)@SEMI@ /* Project Blacklist diag */
+        mfc_channel_write(mfc_for(ctx), ctx, channel, v)@SEMI@"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/compat/bl_fifoput_diag.inc")
 
 # Diagnostics: BLACKLIST_DIAG_JOBSIZE=<bytes> dumps a job's LS layout + descriptor (src/compat/job_diag.c).
 bl_patch_upstream(runtime/spu/spurs_job.c

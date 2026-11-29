@@ -387,6 +387,22 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     sys_lwmutex_lock, 019D5C78 = trylock, 019D5850 = unlock). g_hle_inflight[6] is shared by the thread
     and its fiber contexts, so "not in HLE" for tid 6 proves nothing. Likely AB-BA: tid 11 holds lock A
     and waits on 0x1AC72F58, tid 6 (or one of its fibers) holds 0x1AC72F58 and waits on A.
+    [session E] CORRECTION (Codex review of fb_run45 + scripts/waitgraph.py): AB-BA is NOT supported. tid 6 is
+    blocked in event_queue_receive(q=52, timeout 0) since log line 499466 (lr 0x00C5EC14, syscall 130 at
+    ppu_recomp_030.cpp ~69532; watchdog r3=0x34 r5=0). It holds the 0x1AC72F58 critical section while doing so
+    (func_013FE114 locks the lookup mutex around its callbacks, ppu_recomp_059.cpp ~90601-90705), so tid 11 waits
+    on tid 6, and tid 6 waits on queue 52 = port 51 (created at log ~488893, its FIRST wait), which nothing ever
+    sends to. The 0131998C -> 0004A510 frames were stale stack words, not the live wait. Our fiber/lwmutex code
+    already keeps the thread id across contexts and recurses for the same thread (fiber_context.cpp:112,
+    ppu_sysprx.cpp:262/306/329), so it is not a fiber-ownership bug. NEXT: find the producer of port 51 (who
+    creates/connects it, what should send: SPU thread, SPURS, sysutil, timer?) with EVT_PUSHLOG=<q> and the
+    watchdog. Separate semantic gaps (not causal here): lwmutex recursion ignores SYS_SYNC_RECURSIVE (should be
+    EDEADLK when not recursive), unlock does not check the owner (ppu_sysprx.cpp:344-354); JoinTask2 shim
+    returns OK after 30 s even if still enabled (hle_shims.cpp:95-110).
+    TOOL: .venv/Scripts/python scripts/waitgraph.py <run.log> [--at SECONDS] prints every blocked thread at the
+    last watchdog snapshot (HLE call, lwmutex + owner, queue + ports + sends since the wait, stack chain) and
+    findings NO-PRODUCER (first wait, never sent to), LWM-CYCLE/SELF/OWNER-WAITS, UNLOGGED-PRODUCER, idle workers.
+    fb_run45 -> tid 6 q52 port 51 in 0.6 s; healthy fb_run46/47 -> no findings. Needs PS3_VERBOSE=1 for port_send.
   - GAMEPLAY FPS (~8): NOT logging (fb_run46 with PS3_VERBOSE=0: 12.9 MB log, same ~8 fps). Jobs are
     ~22% of one thread (session B). New: BLACKLIST_PROF="<from>,<to>" (src/compat/profiler.cpp +
     patched ppu_loader.cpp accessor bl_ppu_contexts) samples every guest thread ~1/ms and prints per
@@ -477,11 +493,118 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     (texture offset 0x0CFBxxxx at 1137x640 vs the surfaces keyed per offset+size; "surface window"/alias
     logic, LD_TEXSRC_DBG / LD_ALIAS_DBG / RSX_DRAW_CSV with RSX_DRAW_CSV_FROM=<frame>). Also depth: the
     lighting may sample the zeta (self_zeta_read / zdepth snapshot) -- check zeta for these passes.
-    Overlapping keys (same memory, offsets 0x1400 apart) are a red flag: a texture read at one offset will
-    not see pixels written through a surface keyed at another offset.
+    (Overlap worry CLEARED by fb_run54, see below.)
+  - [session B] fb_run54 (RSX_DRAW_CSV from frame 15500 = out/m5/fb_run54.csv, RSX_TARGET_TRACE, LD_DRAW_DUMP
+    every 4 draws in out/m5/dd_fb_run54; launcher scratch/fb_run54.sh):
+    * The 0x0CFBxxxx targets are NOT aliases: all have pitch 49152 (0xC000) and sit side by side in one wide
+      buffer (F16 1137 px = 9096 B < 0x2400; RGBA8 1137 px = 4548 B < 0x1400). Exact offset+size lookup is right.
+    * Frame layout (~205 draws): depth prepass 297-306 (zeta 0xEDB0000 pitch 5120, cmask 0), G-buffer MRT pass
+      307-335 (ct=0x1F: A=CFB2400 RGBA8, B=CFB4C00, C=CFB7400, D=CFB8800; A cleared to argb 0x00007BD0), lighting
+      336/337 into CFB0000 (F16) sampling 0:CFB2400 fmt 0xBF, 1:CFB4C00, 2:CFB7400, 3:CFB8800, 15:CFB3800 (A5);
+      later passes (356-392) sample CFB2400 as 0xBF too.
+    * BUG: 0xBF = LINEAR | Y16_X16_FLOAT, but CFB2400 is an A8R8G8B8 target. Upstream's alias-hit path never
+      compares formats and binds the RGBA8 SRV. The clear 0x7BD0 as fp16 = 64000.0 = far-plane view depth, so
+      the lighting reconstructs positions from garbage depth: sky ok, black below the horizon.
+      FIX (compiled as an object, not linked/tested yet): src/compat/live_draw/bl_alias_reinterp.inc, #included via
+      the rsx_live_draw.c bl_patch_upstream block. Same-size alias with RGBA8 surface + tex Y16X16_FLOAT / X32_FLOAT
+      -> a conversion pass (rebuild the BE word A<<24|R<<16|G<<8|B; X = LOW half, as PK2H and RPCS3's swapped R16G16 upload; if the
+      lower half is still wrong, try the other order first) into an R16G16/R32 copy, cached
+      per surface+mode, redone on swin_wgen change. LD_ALIAS_FMT=0 = off. Logs "[alias-fmt] tex ... -> ...".
+      TEST: fb_run55 = fb_run54.sh renamed to 55; check "[alias-fmt]" lines and the lower half of frames >= 15500.
+    * SECOND GAP: after the MRT pass MRT0 (CFB2400) holds only far horizon objects; the near world (railings,
+      vehicles) is in MRT3 (slot 150). Either MRT0 writes are lost (FP packs colour0 PK2H-style and the
+      translator writes the float into RGBA8 UNORM?) or D is stale. Next: read draw 310's FP HLSL; extend
+      LD_DRAW_DUMP to dump mrt[1..3] too.
+    * Guest-memory decode of Y16X16_FLOAT (texture_srv_slot path) falls to the raw-bytes default: also wrong, unused here.
+  - [session B] fb_run55 (alias-fmt fix linked, LD_HLSL_DUMP=out/m5/hlsl_fb_run55): one pair, "[alias-fmt] tex
+    0:0x0CFB2400 fmt=0xBF 1137x640 pitch=49152 on surface[26] RGBA8 -> R16G16_FLOAT X=low". Frame 15120 lower half
+    4.1 -> 6.4: the grass now lights (magenta tint: check albedo/MRT1 decode), ground/structure still dark. Run was
+    slower and ended at frame 15360 (no CSV, no surf dump). G-buffer FP (hlsl_04b96f1ca5666c2b.ps.txt) writes
+    t0 = up4ub(pk2h(h3.zw)).zyxw -> host RGBA = (ylo, xhi, xlo, yhi) -> word A<<24|R<<16|G<<8|B = y<<16 | x, so
+    X = LOW half is confirmed (keep the default; LD_ALIAS_FMT_SWAP stays only as an A/B switch).
+    Open: why near geometry leaves MRT0 at the clear value. Added src/compat/live_draw/bl_draw_dump_mrt.inc
+    (LD_DRAW_DUMP also writes ..._mrtN.ppm for planes B..D). Not built yet. NEXT fb_run56 (scratch/fb_run56.sh):
+    build, then CSV from 15000, surf dump 15001, timeout 800; compare MRT0 vs MRT3 per draw 307-335.
+    Watch for asfloat(pk2h) denormals: when y = 0 the packed word is a float denormal and may be flushed to 0
+    by the GPU (D3D allows denorm flush) -> MRT0 = 0, not the clear value.
+  - [session B] fb_run56 (bl_draw_dump_mrt.inc built): low system memory (3.1/31 GB free, Claude Code reaped the
+    wrapper shell; game + runner survived), only frame 13861 in 800 s, so no CSV/dumps (FROM was 15000). Frame
+    13440 (gameplay) shows lit fence, grass and rocks below the horizon: the alias-fmt fix works for those.
+    Session A owns the zeta-table LRU (bl_zeta_reuse.inc; the table filled at frame ~19400 with ~7 GB of depth
+    resources). NEXT fb_run57 (scratch/fb_run57.sh: CSV from 13500, surf dump 13501) after session A's ft_run3.
+  - [session B] fb_run57 RESULT (zeta reuse on, 16800 frames in 820 s once session C's precompile stopped;
+    out/m5/fb_run57.csv from 13500, dd_fb_run57 with _mrtN planes): the G-buffer pass has only 24 draws per frame
+    (~17K verts, frames 13501/15001/16001), all of them run: distant props, grass, a rock. The near railings,
+    fence and terrain are NEVER SUBMITTED in gameplay frames. MRT3 (0x0CFB8800) is identical before and after the
+    G-buffer pass and is never cleared: its railings are stale pixels from an earlier scene, not this frame.
+    So the renderer side is done for now (the alias-fmt fix lights everything that is drawn); the remaining
+    black is MISSING DRAWS from the game side (visibility / SPU culling / Edge geometry not producing draws).
+    Draws/frame over the run: median 181, max 244. NEXT lead (game side): find who builds the static-mesh draw
+    list (UE3 scene rendering on PS3: SPU visibility/occlusion jobs, Edge geometry; check which job images
+    run per frame vs the 7 unlifted ones and the "NULL list entries" note b) above).
   - USER REPORT 2026-11-28: the cutscene STUTTERS (seen live on the 2nd monitor). Suspects: log spam
     (~1.6M stderr lines/run), PPM dumps, interpreted SPU code. Check with a clean run (no diag env) after the stall.
-  - [session D] SYMBOLS (commit e46a493): scripts/symbolize.py, docs/SYMBOLS.md. `symbolize.py build` (~6 s)
+  - [session A] FRAME PACING (2026-11-28): src/compat/frametime.cpp, BLACKLIST_FRAMETIME="from,to" polls
+    rsx_live_draw_get_frames every 0.5 ms (QPC) and prints an interval histogram (vblank-multiple buckets),
+    p50/p90/p99/max, bucket-change rate and the 24 worst hitches with time + frame. ft_run1 (clean: PS3_VERBOSE=0,
+    no dumps, 30-690 s): 40.0 fps avg, p50 26.6 / p90 40.1 / p99 64.7 ms; <8 ms 23%, 20-29 ms 26%, 29-38 ms 28%;
+    interval changes bucket on 87% of frames. One 20 s dip (3-4 fps, frames 17877-17953, t=450-470 s) appeared
+    only in ft_run1: CPU contention from session B's concurrent compile (gone in ft_run2).
+    ft_run2 (+ PS3RECOMP_GCM_FLIP_PACING=adaptive, upstream, env only): 44.3 fps avg, p99 54.7 ms, max 0.4 s
+    (was 1.4 s) -> keep adaptive in the clean-run recipe. The bucket split did NOT change (90%), so the 60 Hz
+    beat is not the cause. The game window is on the 143 Hz display (x=-3400, driven by the AMD iGPU) while
+    the D3D12 device is the RTX 4080: Present(1,0) waits for 143 Hz vsync (~7 ms steps), so the <8 ms bucket is
+    one refresh, and the "(N vbl)" labels in frametime.cpp assume 60 Hz. Cross-adapter present still unmeasured.
+    REAL STUTTER = hitch clusters (130-400 ms): 309.5 s, 312.9-314.3 s (9 hitches), 334.8-336.4 s, 357, 366 s.
+  - [session A] ZETA TABLE (2026-11-28): NOT the hitch cause (see ft_run3), but a real leak. From frame 12544 (cinematic) the game
+    binds depth at a new VRAM offset every few frames; upstream zdepth_get allocated a D32S8X24 + R32F snapshot
+    (~11 MB at 1280x720) per key, 1024 keys by frame 19424 (~11 GB on the 16 GB card), then "live cache full;
+    shared fallback" (381K log lines, wrong depth for every new key). Fix: src/compat/live_draw/bl_zeta_reuse.inc
+    (CMakeLists rsx_live_draw.c block, 4 REPLACE pairs): past BLACKLIST_ZETA_CAP (default 64, 0 = off) a new key
+    takes over the least recently bound entry idle >= 2 frames and large enough, keeping its D3D resource/DSV/SRV
+    (no allocation), dropping had_write/snapshot_valid/cleared; entry #0 never reused; "[zetatrack] reuse" logs
+    first 16 + powers of two; "cache full" print rate-limited. Built 10:30 PM.
+    ft_run3 (ft_run2 env + BLACKLIST_PSO_MANIFEST=out/pso_manifest/ft_run3.jsonl): zeta 64 allocs, 23 reuses,
+    0 "cache full", log 80K lines (was 462K); fps 44.2, p99 52.9 ms. BUT the hitch clusters are unchanged and
+    land at the same times every run (309.8 s 389 ms, 313.3-314.7 s 8x ~145 ms, 354-367 s, 506 s, 657 s): they
+    match PSO miss bursts in the manifest (90 misses at frames 12600-12700, 34 at 14850-14900, 36 at 15400).
+    Shader disk cache mostly hits (vs 40/42, ps 65/73), so the suspect is CreateGraphicsPipelineState.
+    src/compat/live_draw/bl_pso_timing.inc ("[pso-time]" per create >= 20 ms + totals every 64).
+    ft_run4: PSO creation is NOT it: 320 creates, total 59 ms, max 2 ms (driver cache warm). Hitches persist
+    (311.2 s 739 ms, then ~130-150 ms on every other frame in clusters: frames 12680-12696, 14934-14939,
+    23348-23356, 24011-24018), times drift a few s between runs. During them tid 6 (main) is in blocking
+    flag waits from the JobQueue sync path (lr 0x481030D8 libspurs_jq, func_001991CC/func_00199258 =
+    cellSpursJq caller), i.e. waiting on SPU jobs. NEXT: BLACKLIST_PROF over a cluster window (309-317 s)
+    + SPU_INTERP_STATS to see whether an interpreted (unlifted) JQ job image runs during the hitch.
+    Remaining clean-run log spam: SetFlipMode/Handler/VBlankHandler (63K,
+    cellGcmSys printf), [taskset] start task (6K), GSTACK:flagwait dumps (1148, our sys_event.c patch).
+    Slot rule with session B: say "taking it", wait for the ack, then launch (a crossed launch ran two games once).
+  - [session D] MISSING NEAR GEOMETRY, offline pass (2026-11-28, for session B's fb_run57 lead). Ruled out:
+    a) GET_REPORT type 2/3 at 0x27110/0x27120 = SDK zcull tuning: 00BE10B8 reads both via
+       cellGcmGetReportDataLocation, stores a ratio at renderer+0x66C0/0x66C4 and calls the zcull-limit setter
+       00E0B434. Cannot hide geometry.
+    b) GET_REPORT type 1 (ZPASS) users are NOT world occlusion queries: 00BA43A8 = GPU profiler section begin
+       (names "ComputeMixedTransparancyOverlap", "RenderTransparent", "LightingPass.DrawGeomNode"), plus frame
+       timing (00BE1404, 3-report ring) and init (00BDCAC4). The query GetData 00BE6194 returns
+       report(end) - report(begin); upstream writes 0xFFFF for every ZPASS report, so every section counts 0
+       pixels. Consumer 012900F8 stores the count (obj+0x3FC / obj+0x38) or sets byte [obj+0xD2] = (count != 0).
+       Side effect only (e.g. mixed-transparency overlap may be skipped). Cheap fix if wanted (cellGcmSys.c
+       patch, session A's CMake): return a counter that rises by e.g. 0x1000 per type-1 report, so
+       end - begin > 0.
+    c) spurs_job.c input packing: every input element in the JobExtrudeAndCull dumps (run22-32) is 16-byte
+       aligned with a 16-multiple size, so dropping the EA low 4 bits changes nothing there.
+    d) note b) func_013E2134 = Havok phantom ray-cast (TtOptimizedPhantomRayCast), physics, not rendering.
+    Map: world geometry = profiler section "LightingPass.DrawGeomNode" (01240DA8); visibility pass sections
+    "VisibilityPass.OccluderProps/DepthProps/OverlayProps" (01288150, called from 01233BF8); l3d
+    CellVisibility (0125ADDC) / ZoneVisibility (0125B760) objects from frame function 012336C0, set up in
+    Main.cpp:LeadSpursJobChain (00BF1858). The 71x40 stencil-only pass is probably VisibilityPass.OccluderProps;
+    no CPU readback of it found (and live-draw never writes surfaces back to guest memory).
+    Best lead: the Edge geometry job (bin 70688 = streamed 343F840C, JobEdgeGeom) runs ~680/s (fb_run44
+    jobprof), i.e. ~34 per frame at fb_run57's 20 fps, while the G-buffer pass has 20 draws. Edge jobs write
+    their draws into reserved FIFO holes, so most Edge jobs may emit nothing (all triangles culled, or bad
+    input). Runtime check for B: after each 70688 job, count draw methods (0x1808/0x1810/0x1814/0x181C) in
+    the hole it filled, or in RSX_DRAW_CSV tag draws whose FIFO address lies in an SPU-written hole.
+  - [session D] SYMBOLS (latest commit 983f1c8): scripts/symbolize.py, docs/SYMBOLS.md. `symbolize.py build` (~6 s)
     writes out/symbols/symbols.json (game-derived, ignored); `symbolize.py LOG` rewrites func_X+0xNN, lr=/addr/cia
     and PROF "< 0x" links to name+off (lr looked up at addr-4); --keep-addr, --coverage. Sources: imports,
     save/restore helpers, UE3 native tables (UObject::execX), SNC RTTI vtables (Class::vfN), lv2 sc wrappers
@@ -495,8 +618,12 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     this-vcall (22 slots, e.g. AActor SetLocation=82 SetRotation=83 SetBase=80), ProcessEvent = slot 2
     (event thunks), FName map (FName::FName 001C6270, 1,491 globals) -> 25 eventX thunks + 14 event-wrapper
     slots; 78 functions. Game natives have no names in the EBOOT (index-registered): a fuller slot map
-    needs the UnrealScript packages. Gaps: ~40% of hot frames (string-less helpers), UObject not matched
-    (shows as UField+::vfN), LLE jq.
+    needs the UnrealScript packages. 983f1c8: LLE libspurs_jq named (62/63 export NIDs, stubs, SDK assert
+    names); hot jq frame lr=0x481030D8 = eventflag_reserveBit+0xc0 (from JobQueueSemaphoreAcquire); 6,124 lifter
+    fragments merged (now 60,888/102,383 = 59.5%; hot cc_run2 577/966, fb_run49 624/1045 = 59.7%). Gaps: ~40% of hot frames (string-less helpers). UObject now matched (ctor 001CCA54, vtable
+    0x1bcf528, 013A0AB4 = UObject::InternalConstructor shared by abstract classes; 1,056 UField names were UObject's).
+    Script packages: Blacklist.umd = EPCK (zlib) with 95 UE2 v102/lic116 packages, tables parse, object data
+    not located; only ~1,100 script functions, low payoff (format notes in docs/SYMBOLS.md). Session D work is done.
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches
   the main menu. Verify with LD_FRAME_DUMP frames. Vulkan target later (draw engine needs guest programs
   + glslang).
@@ -509,15 +636,56 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
   117/138 files of scratch/rsx_shader_cache_v2 reproduced byte-identical (HLSL + DXBC): offline == runtime.
   State the microcode lacks, found by sweep: FP cube_mask is bound state (unit 9 cube, 0x200, under programs
   that never sample it), VP branch bits (417/677 VPs, e.g. 0x1FEB), vtex unit 0 bound without TXL; CGB FP
-  +0x1B&0x0E = depth export (59/59), 32-bit export clear in every hit (0x40 seen on 2 unmatched fills). Unmatched 21: 13 PS = archive program but the
-  running game's microcode differs (empty cc if-blocks and some inline constants gone: runtime patching of
-  static branches?), 6 PS + 2 VS have no archive program. Next: a dev dump of FP microcode on cache miss to
-  model the patch; PSO manifest to pick variants. Run: build/tools/bl_shader_precompile.exe (out/shader_precompile).
+  +0x1B&0x0E = depth export (59/59), 32-bit export clear in every hit (0x40 seen on 2 unmatched fills).
+  Second run: the game folds static FP branches (IFE: drops the IFE and the arm not taken). The tool models
+  this (fold T/F/keep per IFE, relocates branch addresses) and reproduces 136/140 ref files byte-identical
+  (VS 60/62, PS 76/78; 18 PS hits need a fold). Third run: the last 4 are shaders built into EBOOT.elf
+  (a bare CGB record + Cg binaries, clear shaders near file offset 0x1AB1D08); the tool scans the ELF
+  (--elf) and now reproduces 140/140 byte-identical (VS 62/62, PS 78/78). Commit 3bb44bb: FP fold uses session
+  D's bool rule (docs/AOT_SHADER_STATE.md), --ship N (rule-only sets; S4 = 139/140, ~781 MB), --manifest F (PSO
+  manifest from BLACKLIST_PSO_MANIFEST, capture by session D). ft_run3 manifest: VS 350/350 exact; FP needs the
+  "fp_struct" field (game patches uniforms into FP inline constants), in after A's next relink. A: ft_run3 hitches
+  line up with PSO miss bursts, so next is AOT step 4 (create manifest PSOs up front / ID3D12PipelineLibrary).
+  Run: build/tools/bl_shader_precompile.exe [--manifest out/pso_manifest/<run>.jsonl] (--threads 4 max).
+
+- [session E] FRAME INSPECTOR (2026-11-28, commit da7b599): scripts/frame_inspect.py, offline (no game run or
+  rebuild). Input RSX_DRAW_CSV (+ optional LD_DRAW_DUMP / LD_SURF_DUMP / LD_HLSL_DUMP dirs). For one frame: passes,
+  producer -> consumer per texture read (newest covering write; row band + clip width, so side-by-side targets in
+  one wide buffer stay apart), and findings FMT (texture format class != format the RT was rendered with),
+  ZFMT (depth sampled as colour), STALE (RT/depth read before any write this frame), LOOP (samples what it writes,
+  incl. zeta), MASK. Skips non-execute rows, depth write needs dtest&&dwrite, counts stencil writes, trusts only
+  gpu=1 blits. --html = self-contained page (thumbnails = target BEFORE the draw). ~1.5 s per frame.
+  Self-test scripts/test_frame_inspect.py (synthetic rows). Reviewed by Codex + Gemini.
+  On fb_run54 it finds the 0xBF-on-RGBA8 bug unaided (frame 15501 d337-d392) and shows d336 is NOT a G-buffer
+  reader (fullscreen quad with stale units); lighting reads start at d337. Also: shadow/zeta passes read depth as
+  A8R8G8B8 (ZFMT d219.., d355); d387 reads 0x0CB30000 (F32x4) before any write in the frame (STALE, likely
+  temporal history such as eye adaptation, probably by design).
+  ZETA-AS-COLOUR CONFIRMED in source (not yet A/B-tested); full design in docs/ZETA_AS_COLOR.md (commit 3d9a5e2):
+  d219/d355 rebuild depth from RGB (weights 255/256, 255/65536, 255/2^24 from the shipped microcode), d274 reads
+  stencil (.b); the backend gives them a colour alias or guest VRAM, never the zeta; the R32 snapshot has no stencil.
+  Original lead: rsx_live_draw.c ~7741-7787 binds a host zeta snapshot only when the texture
+  format is DEPTH24_D8 (0x90). Depth read with a colour format (0x85/0xA5 = A8R8G8B8, the usual RSX way to get raw
+  D24S8 bits) falls through to texture_srv_slot = guest VRAM decode, where host-rendered depth never lands. So the
+  shadow-map reads (zeta 0x05308980 / 0x0543DD80 / 0x0D376000 sampled as ARGB8, frame 15501 d219-d274) and the
+  scene-depth read (0x0EDB0000 as ARGB8, d355) likely get garbage/clear data: fits "ground/structure still dark".
+  Fix idea (same shape as bl_alias_reinterp.inc): zeta hit + ARGB8 format -> pass that packs D24S8 into
+  ARGB8 bytes (check byte order against the shader's decode), cached per zeta + write generation.
+  Run: .venv/Scripts/python scripts/frame_inspect.py out/m5/fb_run54.csv --frame 15501 [--findings-only]
+  [--draw-dump DIR --surf-dump DIR --hlsl DIR --html out/m5/x.html]; --list-frames lists frames.
+  scripts/frame_diff.py A.csv B.csv [--frame-a N --frame-b M]: A/B diff of one frame (fix on/off runs or two
+  frames). Aligns draws by PSO+prim+targets+texture addresses (difflib), lists only-in-A/B draws, changed state/
+  targets/textures/formats (const_hash only with --consts), and findings present on one side only. 15500 vs 15501:
+  the STALE read alternates 0x0CB20000/0x0CB30000 = ping-pong history buffer, so that STALE is by design.
 
 ## Known gaps (provisional: generated NID table vs imports, 261/380)
 Not in gen table: cellFiber (7), cellSpursJq (9), cellSpurs trace/join2, sys_net (26), cellHttp (11),
 cellSysutilAvconfExt (8), _cellGcmInitBody, _cellGcmFunc15. sysPrxForUser/cellFs are partly registered by the
 scaffold instead, so confirm with boot logs.
+- [session D] 2026-11-28: all 380 imports now have names (symbolize.py hashes candidate names from rpcs3.exe +
+  ps3recomp + src/compat; 119 were missing from ppu_hle_nids.cpp). Runtime "[hle] UNRESOLVED NID" in current logs
+  (ft_run2, fb_run55): only 0x9638F766 cellHttpInitCookie and 0x5E849303 sceNpBasicSetPresenceDetails2 (offline,
+  harmless). Older runs 21-23 also hit 0x1D2BCA4B cellSpursSendWorkloadSignal (now shimmed in hle_shims.cpp) and
+  0x838FA4F0 cellSpursTryJoinTask2 (faked CELL_OK; not seen since).
 
 ## Decisions
 - 2026-11-27: bring-up on D3D12 (only Windows backend that runs games upstream); Vulkan stays the target after boot.
