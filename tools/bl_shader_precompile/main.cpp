@@ -2,8 +2,10 @@
 //
 //   bl_shader_precompile [--corpus out/shaders] [--out out/shader_precompile]
 //                        [--ref scratch/rsx_shader_cache_v2] [--threads N] [--no-compile]
+//                        [--elf game/PS3_GAME/USRDIR/EBOOT.elf]
 //
-// Reads the microcode corpus written by scripts/shader_extract.py, translates
+// Reads the microcode corpus written by scripts/shader_extract.py (plus the
+// shaders built into the executable, see --elf), translates
 // every program to HLSL with upstream's own decompilers (linked as-is from
 // external/ps3recomp/libs/video), and compiles it with D3DCompile into the
 // D3D12 shader disk-cache format of rsx_live_draw.c (shader_disk_cache_*,
@@ -480,6 +482,7 @@ std::string json_escape(const std::string& s) {
 
 int main(int argc, char** argv) {
     fs::path corpus = "out/shaders", out = "out/shader_precompile", ref = "scratch/rsx_shader_cache_v2";
+    fs::path elf = "game/PS3_GAME/USRDIR/EBOOT.elf";  // --elf "" to skip
     unsigned threads = std::max(1u, std::thread::hardware_concurrency());
     bool compile = true;
     for (int i = 1; i < argc; i++) {
@@ -490,7 +493,8 @@ int main(int argc, char** argv) {
         else if (a == "--ref") ref = next();
         else if (a == "--threads") threads = (unsigned)std::max(1, atoi(next().c_str()));
         else if (a == "--no-compile") compile = false;
-        else { fprintf(stderr, "usage: %s [--corpus D] [--out D] [--ref D] [--threads N] [--no-compile]\n", argv[0]); return 2; }
+        else if (a == "--elf") elf = next();
+        else { fprintf(stderr, "usage: %s [--corpus D] [--out D] [--ref D] [--elf F] [--threads N] [--no-compile]\n", argv[0]); return 2; }
     }
     if (fs::exists(ref) && fs::exists(out) && fs::equivalent(ref, out)) {
         fprintf(stderr, "--out must not be the --ref cache directory\n");
@@ -539,6 +543,46 @@ int main(int argc, char** argv) {
         }
     }
     if (progs.empty()) { fprintf(stderr, "no .ucode files under %s\n", corpus.string().c_str()); return 1; }
+
+    // Shaders built into the executable (docs/AOT_SHADERS_PRECOMPILE.md, "ELF
+    // shaders"): bare CGB records, and Cg binaries (CgBinaryProgram: profile
+    // 7003 sce_vp_rsx / 7004 sce_fp_rsx, revision 6, ucode size at +0x18 and
+    // ucode offset at +0x1C from the header). Ids are elf_<file offset>.
+    int elf_added = 0;
+    if (!elf.empty() && fs::exists(elf)) {
+        const auto d = read_file(elf);
+        auto be32 = [&](size_t o) { return (uint32_t)d[o] << 24 | (uint32_t)d[o + 1] << 16 | (uint32_t)d[o + 2] << 8 | d[o + 3]; };
+        std::set<std::vector<uint8_t>> known;
+        for (auto& p : progs) known.insert(p.ucode);
+        auto add = [&](char stage, size_t at, size_t uo, size_t us) {
+            if (us == 0 || us % 16 || uo + us > d.size()) return;
+            Program p;
+            p.stage = stage;
+            char id[32];
+            snprintf(id, sizeof id, "elf_%08zX", at);
+            p.id = id;
+            p.ucode.assign(d.begin() + uo, d.begin() + uo + us);
+            if (!known.insert(p.ucode).second) return;
+            p.cgb.assign(0x20, 0);  // no CGB header: base guesses (ctrl 0) apply
+            p.cgb[8] = (uint8_t)(us >> 8), p.cgb[9] = (uint8_t)us;
+            p.cgb.insert(p.cgb.end(), p.ucode.begin(), p.ucode.end());
+            progs.push_back(std::move(p));
+            elf_added++;
+        };
+        for (size_t o = 0; o + 0x20 <= d.size(); o += 4) {
+            if (!memcmp(&d[o], "CGB\0", 4)) {
+                const uint32_t us = (uint32_t)d[o + 8] << 8 | d[o + 9];
+                add(d[o + 0x0A] == 1 ? 'P' : 'V', o, o + 0x20, us);
+            } else {
+                const uint32_t prof = be32(o);
+                if ((prof == 7003 || prof == 7004) && be32(o + 4) == 6) {
+                    const uint32_t total = be32(o + 8), us = be32(o + 0x18), uo = be32(o + 0x1C);
+                    if (total <= 0x10000 && uo + us <= total) add(prof == 7004 ? 'P' : 'V', o, o + uo, us);
+                }
+            }
+        }
+    }
+    fprintf(stderr, "elf: %d extra programs from %s\n", elf_added, elf.empty() ? "(none)" : elf.string().c_str());
 
     // Decompile (single thread: branch base/bits are decompiler globals).
     for (auto& p : progs) (p.stage == 'V' ? build_vp : build_fp)(p);

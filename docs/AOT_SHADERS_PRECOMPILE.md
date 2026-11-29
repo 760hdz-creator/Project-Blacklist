@@ -11,6 +11,7 @@ cmake -S tools/bl_shader_precompile -B build/tools -G Ninja -DCMAKE_BUILD_TYPE=R
 cmake --build build/tools
 build\tools\bl_shader_precompile.exe [--corpus out/shaders] [--out out/shader_precompile]
                                      [--ref scratch/rsx_shader_cache_v2] [--threads N] [--no-compile]
+                                     [--elf game/PS3_GAME/USRDIR/EBOOT.elf]
 ```
 
 Run cmake from a vcvars64 environment. The tool has its own CMakeLists, so the root
@@ -146,10 +147,32 @@ By then `scratch/rsx_shader_cache_v2` held 140 files. With the fold:
 - The 4 still unmatched files:
   - `P_01605E492B986C1D`, `P_17ABA29CBEB683F9`: one-instruction constant fills
     (`r0 = fp_constants[0]`, 32-bit export, SHADER_CONTROL 0x40). No archive FP is
-    this program, so the game probably builds it in code (the ELF, not the `.sdat`
-    archives). It could be added to the corpus by hand.
-  - `V_8BB0C7FC5819D8B2`, `V_CA8EBEF1AE629F8E`: no archive VP; same probable cause.
+    this program.
+  - `V_8BB0C7FC5819D8B2`, `V_CA8EBEF1AE629F8E`: no archive VP.
+  - All four are in the ELF; see the third result.
 - Run time grew from 90 s to 200 s, for 2,896 cache files.
+
+## Third result: ELF shaders, 140/140 (2026-11-28)
+
+The 4 files above come from shaders built into `EBOOT.elf`, not the `.sdat`
+archives. The tool now scans the ELF (`--elf`, default
+`game/PS3_GAME/USRDIR/EBOOT.elf`; `--elf ""` skips it) for two record kinds:
+- Bare CGB records (`CGB\0`, the same 0x20-byte header as the archives): one FP at
+  file offset 0x1AB17EC (MOV r0 = constant 1.0 swizzled `.xxxx`): `P_17ABA29CBEB683F9`.
+- Cg binaries (`CgBinaryProgram`: profile 7003 `sce_vp_rsx` or 7004 `sce_fp_rsx`,
+  revision 6, ucode size at +0x18, ucode offset at +0x1C from the header): three
+  programs near 0x1AB1D08. The FP at 0x1AB1FB0 is a clear shader (uniform
+  `vClearColor`, `.xyzw`): `P_01605E492B986C1D`. The 2-instruction VP at 0x1AB1D08
+  gives both missing VS: `V_8BB0C7FC5819D8B2` (vtex 0) and `V_CA8EBEF1AE629F8E`
+  (vtex 0x1). The third (FP at 0x1AB1E7C) has no ref hit yet.
+
+Microcode that equals a corpus program is skipped. The ELF programs get ids
+`elf_<file offset>` and a zero CGB header, so their base guess is ctrl 0x00. Both
+ELF FP hits need ctrl 0x40 (32-bit export), which the sweep covers.
+
+Result: 140 of 140 ref files are reproduced (VS 62/62, PS 78/78), and all 140 are
+byte-identical whole files, checked by file hash. 678 VPs and 2,142 FPs decompile and
+compile with 0 failures. Every shader the game has run so far can now be built offline.
 
 ## Not done yet
 
