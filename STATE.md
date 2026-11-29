@@ -47,6 +47,36 @@ Splinter Cell: Blacklist (PS3, BLUS31025 v01.00, FW 4.46) static recomp with ps3
   for CONFIRMED/REFUTED per claim. Claude then settles disagreements on real data (fpref, dis_ppu.py, run
   logs). Expect some wrong "refuted" verdicts from truncated context or naming quibbles; always check.
 
+## B handoff (2026-11-29, terminal B wrap-up, ~5:30 PM)
+- Done and pushed: 01c32f6 near world renders (live-draw POINTS + synchronous guest writeback of the GPU
+  visibility target, src/compat/live_draw/bl_points_vis.inc, default ON, BLACKLIST_POINTS=0 off,
+  BLACKLIST_POINTS_LOG=1 logs [points-wb]); 14f066d BLACKLIST_STREAM_BUDGET=1 (.asstrm thrash off, use it in
+  every run); 108c60c / bfed8fc diag_hooks (BLACKLIST_DIAG_STREAM, DIAG_ZLIB_FROM, [diag-postload]) and the
+  [prim-drop] log. Verified at runtime: visibility words come back with fl & 0xE0 == 0xE0 (E0/EF/F0).
+- RUNNING DETACHED (survives /clear): scratch/handoff_driver.sh (pid of bash 38120), exe = HEAD 739c591 build.
+  1. boots b2..b10 for terminal A's lin_guard (scratch/boots_lin.sh 10 2, 660 s each, default env), per-boot
+     line in out/m5/boots_lin/summary.txt (rc, last frame, abort, [lin-guard], READ THROUGH DELETED, waited,
+     cleared stale, shared-slot, WAIT_SIGNAL count); logs out/m5/boots_lin/bN.log. b1 (stopped by hand at frame
+     15008, gameplay reached): 0 aborts, 0 [lin-guard] lines. ETA ~7:15 PM.
+  2. then terminal C's FP bisect: fpab_7, fpab_3, fpab_cap (BL_FP_FIX unset, out/m5/fpab_cap/{draw.csv,hlsl,draw}
+     from frame 14400), fpab_1; frame dumps in out/m5/fpab_N. ETA ~8:20 PM. Progress: out/m5/handoff_driver.log.
+  Do NOT launch another game run or relink build/d3d12 until out/m5/handoff_driver.log says "all done"
+  (the exe is locked and runs would contend). To stop it: Stop-Process the bash pid and ProjectBlacklist.exe.
+- Open (renderer lane, in priority order): (1) FP decompiler black sandbag walls with fixes ON (terminal C
+  bisect above; OFF = stripes); (2) FP32 render targets + float texture decode (fmt 0xBB 1x1/3x3 exposure
+  targets, FP16 decoded via RGBA8 clamps > 1.0; see RENDERER QUEUE below); (3) deferred visibility readback:
+  copy at the label wait (00BDE8B8) instead of one GPU flush per POINTS draw (~20% of gameplay fps: 9-10 -> 7.5);
+  (4) real D3D12 occlusion queries for ZPASS (0x1D84 / 0x17C8 / GET_REPORT type 1; terminal A's relative counter
+  f04947e is the interim, sky sprites gone); (5) FP16 512x1 LOCAL POINTS light pass is drawn but not written
+  back; (6) general renderer cost ~1 ms/draw (gameplay ~10 fps).
+- Standard gameplay run (fb_run83 recipe, 15-20 min):
+  BLACKLIST_USERDATA="G:/Project Blacklist/userdata" BLACKLIST_WINDOW=secondary RSX_LIVE_DRAW=1 PS3_VERBOSE=0
+  BLACKLIST_JQ_OVERLAY=0 BLACKLIST_STREAM_BUDGET=1 LD_FRAME_DUMP=out/m5/ld_X LD_FRAME_DUMP_EVERY=240
+  PAD_SCRIPT="8:0x0008,14:0x0008,20:0x0008,28:0x4000,36:0x4000,200:0x0008,203:0x4000"
+  .venv/Scripts/python scripts/run_secondary.py --timeout 900 --log out/m5/X.log -- build/d3d12/ProjectBlacklist.exe
+  game/PS3_GAME/USRDIR/EBOOT.elf   (mkdir the dump dir first; gameplay starts ~frame 12000-13000).
+  Review: scripts/run_report.py LOG --frames DIR; scripts/ppm_sheet.py sheet DIR -o x.png --first 12960.
+
 ## Layout
 - `game` -> junction to the dump folder holding PS3_GAME (ignored). Decrypted `game/PS3_GAME/USRDIR/EBOOT.elf`
   (RPCS3 `--decrypt`, portable RPCS3 in `tools/rpcs3`, ignored).
