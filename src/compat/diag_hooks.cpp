@@ -184,8 +184,21 @@ static void props_census(uint32_t R, unsigned t, const char* ph)
         const uint32_t gi = tx && tx != 0xDEADDEADu ? rd32(tx) : 0xDEADDEADu;
         const uint32_t grp = gi < 0x10000 ? rd32(Q + 0x70) + gi * 16 : 0;
         const uint32_t first = grp ? rd32(grp) : 0, cnt = grp ? rd32(grp + 8) : 0;
-        fprintf(stderr, "[diag-props]   queries group=%u first=%u count=%d\n", gi, first, (int)cnt);
         const uint32_t ents = rd32(Q + 0x80);
+        int occl = 0, qh[4] = {}, qocc_near = 0;
+        for (uint32_t i = 0; grp && (int)cnt > 0 && cnt < 100000 && i < cnt; i++) {
+            const uint32_t p = rd32(ents + (first + i) * 0x14);
+            if (!p || !guest_ok(p, 0x400)) continue;
+            const float dx = rdf(p + 0xD0) - cx, dy = rdf(p + 0xD4) - cy, dz = rdf(p + 0xD8) - cz;
+            const float d = sqrtf(dx * dx + dy * dy + dz * dz);
+            const int oc = (vm_base[p + 0x2C] & 2) != 0;
+            occl += oc;
+            qh[d < 1000 ? 0 : d < 4500 ? 1 : d < 10000 ? 2 : 3]++;
+            if (oc && d < 4500) qocc_near++;
+        }
+        fprintf(stderr, "[diag-props]   queries group=%u first=%u count=%d occluded(bit2)=%d near<4500 occluded=%d"
+                        " dist<1000:%d <4500:%d <10000:%d more:%d\n",
+                gi, first, (int)cnt, occl, qocc_near, qh[0], qh[1], qh[2], qh[3]);
         for (uint32_t i = 0; grp && (int)cnt > 0 && cnt < 100000 && i < cnt && i < 4; i++) {
             const uint32_t e = ents + (first + i) * 0x14, p = rd32(e), q = rd32(e + 8);
             const uint32_t b = q ? rd32(q + 8) : 0xFFFFFFFFu, en = q ? rd32(q + 0xC) : 0xFFFFFFFFu;
