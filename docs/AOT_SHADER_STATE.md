@@ -119,3 +119,30 @@ userdata/dev_hdd1/edat_cache, 88,948 bytes, header u32 0xDD = 221 definitions, r
 (u32 id, u32 offset, u16 flags 0x0020/0x0400 ...), no strings). It may list the (shader, bool set)
 pairs the materials use.
 
+## (3) ShaderDefinitions.sdat (2026-11-28)
+
+`Default/Shaders/ps3/ShaderDefinitions.sdat`, decrypted copy in
+`userdata/dev_hdd1/edat_cache/ShaderDefinitions.sdat.<hash>.dec` (88,948 bytes). All big-endian
+u32; the parse consumes the file exactly (22,237 words). **high**
+
+- Header: u32 number of definitions (0xDD = 221), u32 total entries (0x1BCD = 7,117).
+- Per definition: `u32 state_mask, u32 key_mask, u32 stage (1 = VP, 2 = FP), u32 count`, then
+  `count` entries `u32 state_flags, u32 key, u32 offset`. `offset` is the record offset of a CGB
+  record in vertexshaders.sdat (stage 1) or pixelshaders.sdat (stage 2), i.e. `offset` in
+  out/shaders/manifest.json. state_flags is a subset of state_mask (render/pass state bits such as
+  0x400, 0x40000, 0x200000, 0x400000, 0x800000); key is a subset of key_mask (material option bits).
+- 74 VP definitions and 147 FP definitions. Together they reference **every** program in both
+  archives (677/677 VP, 2,148/2,148 FP).
+
+So the file is a technique table, `(technique, state flags, material key) -> program`. It holds
+**no bool values and no branch bits**, and it does not narrow the ship set: every archive program
+is reachable. Bool values are draw-time state: light setup, pass and material flags. JSON for
+tools: `out/shader_defs/shader_definitions.json` (game-derived, ignored), one object per
+definition with stage, masks and entries (state, key, archive offset, manifest index, ucode hash).
+
+Cross-link (**medium**): the lit FPs carry exactly 8 light bools in the order bOmni0..3,
+bSpot0..2, bDir0 (4 omni + 3 spot + 1 directional), and the VP branch bits b5..b12 are 8 light-slot
+enables (section 2). In one draw both come from the same light list, so a lit FP's light-bool fold
+equals the VP light mask (bit b5+i = light bool i). One enumeration of light masks then covers
+both stages.
+
