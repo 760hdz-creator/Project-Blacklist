@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # works under python -I
+
 from run_diff import normalize
 
 SCRIPT = Path(__file__).with_name("run_diff.py")
