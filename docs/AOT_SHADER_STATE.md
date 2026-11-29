@@ -1,0 +1,63 @@
+# Shader variant state in EBOOT.elf (session D, 2026-11-28)
+
+Static analysis of `game/PS3_GAME/USRDIR/EBOOT.elf` (lifted code in `src/gen/ppu`, names from
+`scripts/symbolize.py`). Goal: tell `tools/bl_shader_precompile` (docs/AOT_SHADERS_PRECOMPILE.md)
+which variant state the game can produce, without a game run. Addresses are EBOOT virtual
+addresses. Confidence: **high** = read directly from the code; **medium** = consistent reading,
+one step inferred; **low** = hypothesis.
+
+## Key fact: the renderer is a D3D9 emulation layer
+
+The game draws through a Direct3D 9 style layer on top of cellGcm (strings `d3d9.cpp`,
+`DirectXQuery`; renderer object fields around `+0x3D00..+0x3FB4`). Shader "branch state" is D3D9
+**boolean shader constants**:
+
+| D3D9 call (emulated) | Function | Storage | Confidence |
+|---|---|---|---|
+| `SetVertexShaderConstantB(start, const BOOL*, count)` | `00BE8F58` | bitmask cache `renderer+0x3E70`, sent as NV4097 `SET_TRANSFORM_BRANCH_BITS` (0x1FF8) | high |
+| `SetPixelShaderConstantB(start, const BOOL*, count)` | `00BE8BFC` | 32 BOOLs (4 bytes each) at `renderer+0x3E74..0x3EF3`; memcmp + copy, then `++renderer[0x3EF4]` (constants dirty counter) | high (layout), medium (name) |
+| `SetPixelShaderConstantF(start, const float4*, count)` | `00BE8C88` | vec4s at `renderer+0x1EB0 + 16*start`, same dirty counter | medium |
+| `SetVertexShaderConstantF(start, const float4*, count)` | `00BE87A4` | VS constant registers | medium |
+
+## (2) VP branch bits (method 0x1FF8)
+
+- `00E0AFF4` = inlined `cellGcmSetTransformBranchBits(ctx, bits)`: reserves 8 bytes (callback
+  on overflow) and writes header `0x00041FF8` + `bits`. Callers: `00BE8F58` and `00BE4368`. **high**
+- `00BE8F58(renderer, first, const u32* flags, count)`:
+  `bits = cache & ~(((1 << count) - 1) << first)`, then for i < count:
+  `bits |= (flags[i] != 0) << (first + i)`. Stores `renderer+0x3E70` and emits 0x1FF8 only if the
+  value changed. **high**
+- `00BE4368` (state reset; called from `d3d9.cpp:DirectXQuery` and the display-buffer setup)
+  re-emits the cached `renderer+0x3E70`. **high**
+
+Bit meaning, from the 13 call sites of `00BE8F58` (each one sets the bool and, if true, uploads
+the uniforms the shader branch reads):
+
+| VS bool | Set by | Value | Uniforms uploaded when true | Meaning (guess) | Confidence |
+|---|---|---|---|---|---|
+| b0 | `01244CCC` (callers incl. `LightingPass_DrawGeomNode`, `OpaqueAnisotropic` paths) | pointer arg != 0 | 7 VS regs at c17 from that pointer | extra transform block (7 vec4, e.g. instance/deform matrices) | high (rule), low (meaning) |
+| b1 | `01244D80` | byte `[obj+0x20]` | PS c35 (1 vec4) and VS c12 (1 vec4) from obj | a per-object feature with one VS + one PS parameter (fog/tint?) | high (rule), low (meaning) |
+| b2 | `01244F9C` | `[mesh+0x5C] != 0` (count) | `[mesh+0x5C]` VS regs at c25 from `[mesh+0x58]` | **skinning** (bone palette at c25+) | high (rule), medium (meaning) |
+| b3 | `01962FE0` / `01964A30` (big draw functions) | bit 22 of `[obj+0x60]` | (none in that block) | material/object flag | high (rule), low (meaning) |
+| b4 | same | bit 23 of `[obj+0x60]` | (none in that block) | material/object flag | high (rule), low (meaning) |
+| b5..b12 | same (two sites each, one per draw function), `00BE8F58(first=5, count=8)` | one BOOL per entry of a light list (head `[x+0x64]`, next `+0x88`); each entry also gives a vec4 from `+0x130..0x13C` | 8 light vec4s through `00BE87A4` | **light slot i enabled** (up to 8 lights, slots need not be contiguous) | high (rule), medium (meaning) |
+
+Checked against the values seen at run time: 0x1FEB = b0 b1 b3 + all 8 light slots; 0x1E6B =
+b0 b1 b3 + slots 0,1,4..7; 0x163B = b0 b1 b3 b4 + slots 0,4,5,7; 0x0B = b0 b1 b3; 0x03 = b0 b1;
+0x01 = b0. No bit above 12 is ever set by this code, so the ship set is
+`{b0..b4} x {light-slot mask}`, and in practice the light masks seen in play.
+
+## (1) FP static-branch fold: leads, no rule yet
+
+- Pixel-shader bools exist as D3D9 state (`00BE8BFC`, 48 call sites in the draw code), so the
+  natural model is "IFE n taken = PS bool k". **low** until the consumer is found.
+- No PPU code in the EBOOT matches the IFE test on FP words: there is no `(w>>24)&0x3F`,
+  `(w>>8)&0x3F`, `andi./andis. 0x3F00` anywhere in the code range, and the functions near the
+  shader objects only copy microcode. So the fold is either done on bytes (`lbz` + `andi. 0x3F`,
+  too common to search blindly), on the SPU, or the folded programs are prebuilt data. **medium**
+- Pixel-shader creation: `00BE82CC` (strings `Shader_uCode`) allocates the RSX copy (64-byte
+  aligned, size `(n+0x3F)&~0x3F`, fields: `+0x34` ucode address, `+0x38` size, `+0x5C` u16 size).
+  With a flag clear it first runs `00BF4DD4`, a zero-run packer over 16-byte instructions (header
+  byte, per-instruction non-zero byte masks), not a branch fold. **high** (what it does)
+- Next step (needs a run, so for session B/C): log `00BE8BFC` arguments (start, count, values) with
+  the current FP id at draw time and compare with the fold codes in out/shader_precompile/report.txt.
