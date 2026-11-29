@@ -41,6 +41,11 @@ A weaker source never replaces a stronger one.
 | medium | `ue3_class` | UE3 `IMPLEMENT_CLASS`: a function that references `"UClassName"`/`"AClassName"` and takes the descriptor of a small function (InternalConstructor) that, directly or through its callee (the constructor), builds a vtable address: `C::GetPrivateStaticClass`, `C::InternalConstructor`, `C::C` |
 | medium | `ue3_vtable` | slot of a UE3 class vtable: `C::vfN`. A function belongs to the smallest vtable that holds it; on equal sizes, to the class that is an ancestor of the others (parent = class whose constructor the derived constructor calls). Functions used at several slot indices (folded stubs) are skipped |
 | weak | `syscall_body` | larger function with inline `sc` (SDK inline syscalls): `uses_lv2:sys_a+sys_b`, applied after strings |
+| medium | `ue3_method` | method name for a UE3 vtable slot: a native `C::execFoo` that makes exactly one virtual call on `this` (r3 at entry), at slot k, names slot k `Foo` for C, its ancestors and descendants (`C::SetLocation`); slots two natives name differently are skipped (shared helpers such as CallFunction). A native with no virtual call and one specific direct callee names that callee `C::Foo` |
+| medium | `ue3_method` | `ProcessEvent`: the slot (2) that the one-FName/one-virtual-call event thunks call on `this` |
+| medium/weak | `ue3_method` | a slot body that only raises one script event X (inlined, or calls `eventX`) names the slot X for that class and its descendants; weak when only one implementation says so |
+| medium | `ue3_event` | `eventX` script event thunks: load exactly one FName global and call ProcessEvent on `this` |
+| medium | `fname` | `FName::FName`: the callee whose results, built from 1,491 identifier strings, are stored to globals (`ENGINE_X = FName("X")`); gives the FName global -> string map |
 | weak | `ue3_vtable` | unresolved size tie: `Base+::vfN` (some class derived from Base, the common ancestor of the tied classes) or `C?::vfN` (no common ancestor known) |
 | weak | `near` | translation-unit locality: the nearest keyed functions on both sides (same .cpp file or same class) agree: `<key>:sub_XXXXXXXX`. Leave-one-out precision on keyed functions: 97% |
 | weak | `vtable` | slot of a table of descriptors whose address code builds (classes without RTTI or UE3 registration): `vt[<label>]::vfN`, label = .cpp file/class of the functions that build it, else one of their names |
@@ -53,12 +58,13 @@ Address constants are tracked per function through `lis`/`addis`/`addi`/`addic`/
 `lwz`/`ld` from r2, and `mr`. The game uses `lis` + `addic` for many string addresses.
 
 ## Coverage (2026-11-28, build of EBOOT v01.00)
-- 62,799 of 108,319 functions named (58.0%): strong 2,814, medium 28,859, weak 31,126.
-  2,779 UE3 classes with vtables (1,913 parent links); 17,466 UE3 vtable slots, 3,774 other tables.
-- out/m5/cc_run2.log: 575/970 hot functions named (59.3%; strong 36, medium 195, weak 344, none 395).
+- 62,842 of 108,319 functions named (58.0%): strong 2,814, medium 28,885, weak 31,143.
+  2,777 UE3 classes with vtables (1,913 parent links); 17,401 UE3 vtable slots (78 with method
+  names), 25 event thunks, 3,775 other tables.
+- out/m5/cc_run2.log: 578/970 hot functions named (59.6%; strong 36, medium 194, weak 348, none 392).
   `[PROF]` leaf lr functions 39/51 named (5 strong/medium). 99.8% of non-HLE `[PROF]` sample weight is
   named, but 94.7% of it is weak: idle-thread lv2 wait loops (`uses_lv2:...`).
-- out/m5/fb_run49.log: 620/1049 hot functions named (59.1%; strong 42, medium 188, weak 390, none 429);
+- out/m5/fb_run49.log: 622/1049 hot functions named (59.3%; strong 42, medium 188, weak 392, none 427);
   leaf lr functions 32/39 (6 strong/medium).
 - Before the UE3/locality/table passes (commit f11116c): 29.0% overall, 31.9% / 34.0% of hot functions.
 - Spot checks: func_00BDE8B8 = `lv2:sys_timer_usleep~9` (30 instructions, `li r11,141; sc`, a usleep
@@ -71,7 +77,12 @@ Address constants are tracked per function through `lis`/`addis`/`addi`/`addic`/
 ## Known gaps
 - About 40% of hot functions remain unnamed: string-less helpers with several unnamed callers.
 - UObject itself (and some bases such as UEngine) is not matched by the registration pattern, so
-  UObject-level virtuals show up as `UField+::vfN`. Slot numbers are not mapped to UE3 method names.
+  UObject-level virtuals show up as `UField+::vfN`.
+- Slot -> method names come only from binary evidence: 22 slots from the named natives, ProcessEvent,
+  and 14 event-wrapper slots (78 functions renamed). Only 325 natives carry names (UObject, AActor,
+  UCanvas, APlayerController, ...); game-class natives are registered by index without names, so a
+  fuller map would need the UnrealScript packages (function names + native indices) from the game data.
+  Classes whose vtable has fewer than 20 slots are treated as mismatches and skipped.
 - Weak names (`near`, `vtable`, `_caller`) give location context, not identity.
 - LLE libspurs_jq (0x48100000) and SPU code are not covered.
 - Names from strings are hints, not proofs. Check `evidence` before relying on a medium/weak name.

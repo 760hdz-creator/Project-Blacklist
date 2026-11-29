@@ -217,7 +217,7 @@ def tu_key(v, headers=False):
         f = nm.split(":")[0]
         ok = r"\.(cpp|cc|c|h|hpp|inl)$" if headers else r"\.(cpp|cc|c)$"
         return f if re.search(ok, f, re.I) else None
-    if src in ("rtti", "native_table", "string_funcname", "ue3_class", "ue3_vtable") and "::" in nm:
+    if src in ("rtti", "native_table", "string_funcname", "ue3_class", "ue3_vtable", "ue3_method") and "::" in nm:
         return nm.rsplit("::", 1)[0]
     return None
 
@@ -300,6 +300,8 @@ class Builder:
         toc = self.toc
         self.calls = {}      # func -> set(callee starts)
         self.callers = collections.defaultdict(set)
+        self.datarefs = {}   # func -> addresses loaded through a constant base
+        self.callargs = []   # (caller, callee, r3, r4) when both are known constants
         self.consts = {}     # func -> set(constant addresses built in it)
         self.ninsn = {}
         self.syscalls = {}   # func -> list of syscall numbers
@@ -315,6 +317,7 @@ class Builder:
             self.ninsn[fa] = n
             reg = {}
             consts = set()
+            drefs = set()
             calls = set()
             scs = []
             for k in range(n):
@@ -357,6 +360,8 @@ class Builder:
                     base = toc if ra == 2 else reg.get(ra)
                     if base is not None:
                         ea = (base + imm) & 0xFFFFFFFF
+                        if ra != 2:
+                            drefs.add(ea)
                         v = u32(ea + (4 if op == 58 else 0))
                         if v is not None:
                             reg[rd_] = v
@@ -372,6 +377,8 @@ class Builder:
                         c = t if t in self.start_set else self.containing(t)
                         if c is not None and c != fa:
                             calls.add(c)
+                            if w & 1 and 3 in reg and 4 in reg:
+                                self.callargs.append((fa, c, reg[3], reg[4]))
                     if w & 1:
                         for r in (0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12):
                             reg.pop(r, None)
@@ -397,6 +404,8 @@ class Builder:
                     if op in (20, 21, 23, 26, 27, 28, 29, 30):
                         reg.pop(ra, None)
             self.consts[fa] = consts
+            if drefs:
+                self.datarefs[fa] = drefs
             self.calls[fa] = calls
             for c in calls:
                 self.callers[c].add(fa)
@@ -741,7 +750,7 @@ class Builder:
             if best is None:
                 continue
             (n, vt, ctor), ic = best
-            if vt in classes:
+            if vt in classes or n < 20:  # UObject alone has 25+ virtuals; tiny tables are mismatches
                 continue
             classes[vt] = cname
             ctor_class[ctor] = cname
@@ -832,6 +841,330 @@ class Builder:
         self.ue3_classes = classes
         print(f"[sym] UE3 classes with vtables {len(classes)}, parents {len(parent)}, slots named {named}",
               file=sys.stderr)
+
+    # -- UE3 method names for vtable slots, from exec natives
+    def this_vcalls(self, fa):
+        """Virtual calls made on `this` (r3 at entry): [(insn index, vtable byte offset)]
+        for lwz vt,0(this); lwz desc,off(vt); lwz code,0(desc); mtctr; bcctrl."""
+        e, d = self.elf, self.elf.d
+        o = e.off(fa, 4)
+        if o is None:
+            return []
+        tag = {3: ("this",)}
+        ctr = None
+        out = []
+        volatile = (0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+        for k in range(self.ninsn.get(fa, 0)):
+            w = struct.unpack_from(">I", d, o + 4 * k)[0]
+            op, rt, ra = w >> 26, (w >> 21) & 31, (w >> 16) & 31
+            if op == 32:  # lwz
+                dd = w & 0xFFFF
+                if dd & 0x8000:
+                    dd -= 0x10000
+                t = tag.get(ra)
+                if t == ("vt",):
+                    tag[rt] = ("slot", dd)
+                elif t and t[0] == "slot" and dd == 0:
+                    tag[rt] = ("code", t[1])
+                elif t == ("this",) and dd == 0:
+                    tag[rt] = ("vt",)
+                else:
+                    tag.pop(rt, None)
+            elif (w & 0xFC1FFFFF) == 0x7C0903A6:  # mtctr rS
+                t = tag.get(rt)
+                ctr = t[1] if t and t[0] == "code" else None
+            elif (w & 0xFC0007FF) == 0x4C000421:  # bcctrl (any BO/BI)
+                if ctr is not None:
+                    out.append((k, ctr))
+                for r in volatile:
+                    tag.pop(r, None)
+                ctr = None
+            elif op == 18 and w & 1:  # bl
+                li = w & 0x03FFFFFC
+                if li & 0x02000000:
+                    li -= 0x04000000
+                if ((fa + 4 * k + li) & 0xFFFFFFFF) not in self.helpers:
+                    for r in volatile:
+                        tag.pop(r, None)
+            elif op == 24 and (w & 0xFFFF) == 0:  # ori rA,rS,0 = mr
+                if rt in tag:
+                    tag[ra] = tag[rt]
+                else:
+                    tag.pop(ra, None)
+            elif op == 31:
+                xo = (w >> 1) & 0x3FF
+                if xo == 444 and rt == (w >> 11) & 31:  # mr
+                    if rt in tag:
+                        tag[ra] = tag[rt]
+                    else:
+                        tag.pop(ra, None)
+                elif xo not in (151, 215, 149, 181, 150, 214, 663, 727, 759, 695, 983, 467):
+                    tag.pop(rt, None)
+                    tag.pop(ra, None)
+            elif op in (36, 37, 38, 39, 44, 45, 52, 53, 54, 55, 62, 47, 16, 19, 10, 11):
+                pass
+            else:
+                tag.pop(rt, None)
+                if op in (20, 21, 23, 25, 26, 27, 28, 29, 30):
+                    tag.pop(ra, None)
+        return out
+
+    def apply_slot_name(self, cls, k, meth, ev, up=True, conf=None):
+        """Rename slot k of cls, its ancestors (vtable long enough) and descendants from
+        Owner::vfK to Owner::meth. Returns the number of functions renamed."""
+        e = self.elf
+        parent = self.ue3_parent
+        if not hasattr(self, "_ue3_children"):
+            self._ue3_children = collections.defaultdict(list)
+            for c, pc in parent.items():
+                self._ue3_children[pc].append(c)
+            self._ue3_vt_of = {c: v for v, c in self.ue3_classes.items()}
+        fam = []
+        c = cls
+        while c is not None and len(fam) < 64:
+            fam.append(c)
+            c = parent.get(c) if up else None
+        stack = list(self._ue3_children.get(cls, ()))
+        while stack:
+            c = stack.pop()
+            fam.append(c)
+            stack.extend(self._ue3_children.get(c, ()))
+        n = 0
+        for c in fam:
+            v = self._ue3_vt_of.get(c)
+            if v is None or self.vtable_len(v) <= k:
+                continue
+            t = self.opd_target(e.u32(v + 4 * k))
+            cur = self.names.get(t)
+            if not cur or cur["source"] not in ("ue3_vtable", "ue3_method"):
+                continue
+            mm = re.fullmatch(r"(.+)::vf(\d+)", cur["name"])
+            if not mm or int(mm.group(2)) != k:
+                continue
+            cur["name"] = f"{mm.group(1)}::{meth}"
+            cur["source"] = "ue3_method"
+            cur["evidence"] += f"; slot {k} = {meth}: {ev}"
+            if conf and RANK[conf] < RANK[cur["confidence"]]:
+                cur["confidence"] = conf
+            n += 1
+        return n
+
+    def name_ue3_methods(self):
+        """C::execFoo natives mostly unpack their parameters and call this->Foo(). One
+        virtual call on `this` at vtable slot k gives slot k of C's family the name Foo.
+        The name applies to the function at slot k of C, its ancestors (when their vtable
+        is that long) and its descendants. Slots that two natives name differently (shared
+        helpers such as CallFunction) are skipped. A native that makes no virtual call and
+        has one specific direct callee names that callee C::Foo."""
+        e = self.elf
+        classes = getattr(self, "ue3_classes", {})
+        if not classes:
+            return
+        vt_of = {c: v for v, c in classes.items()}
+        parent = self.ue3_parent
+        children = collections.defaultdict(list)
+        for c, pc in parent.items():
+            children[pc].append(c)
+        votes = collections.defaultdict(collections.Counter)
+        sources = collections.defaultdict(list)
+        direct = 0
+        replaceable = ("string_unique", "string_shared", "propagated", "near", "vtable", "syscall_body")
+        for fa, info in list(self.names.items()):
+            m = re.fullmatch(r"(\w+)::exec(\w+)", info["name"])
+            if not m or info["source"] != "native_table":
+                continue
+            cls, meth = m.group(1), m.group(2)
+            slots = sorted({off // 4 for _, off in self.this_vcalls(fa) if off >= 0 and off % 4 == 0})
+            if len(slots) == 1 and cls in vt_of:
+                votes[(cls, slots[0])][meth] += 1
+                sources[(cls, slots[0])].append(fa)
+            elif not slots:
+                cands = [c for c in self.calls.get(fa, ())
+                         if c not in self.helpers and len(self.callers.get(c, ())) <= 3
+                         and self.names.get(c, {}).get("source") not in ("import", "native_table")]
+                if len(cands) == 1:
+                    c = cands[0]
+                    cur = self.names.get(c)
+                    if cur is None or cur["source"] in replaceable:
+                        if cur:
+                            del self.names[c]
+                        self.put(c, f"{cls}::{meth}", "medium", "ue3_method",
+                                 f"only specific direct callee of native {cls}::exec{meth} ({fa:08X})"
+                                 + (f" (was {cur['name']})" if cur else ""))
+                        direct += 1
+        slot_names = {key: next(iter(cnt)) for key, cnt in votes.items() if len(cnt) == 1}
+        renamed = 0
+        for (cls, k), meth in slot_names.items():
+            natives = ", ".join(f"{a:08X}" for a in sources[(cls, k)])
+            renamed += self.apply_slot_name(cls, k, meth,
+                                            f"native {cls}::exec{meth} ({natives}) calls this->vf{k}")
+        self.stats["ue3_method"] = renamed + direct
+        print(f"[sym] UE3 slot names {len(slot_names)} ({len(votes) - len(slot_names)} conflicting skipped), "
+              f"functions renamed {renamed}, direct callees {direct}", file=sys.stderr)
+
+    # -- UE FName globals, script event thunks, ProcessEvent slot
+    def fname_stores(self, fa):
+        """[(callee, string, global)] for 'bl callee' with r4 = identifier string, followed
+        (before the next call) by a store of a word to a constant address."""
+        e, d = self.elf, self.elf.d
+        o = e.off(fa, 4)
+        if o is None:
+            return []
+        reg = {}
+        pending = None
+        out = []
+        for k in range(self.ninsn.get(fa, 0)):
+            w = struct.unpack_from(">I", d, o + 4 * k)[0]
+            op, rt, ra = w >> 26, (w >> 21) & 31, (w >> 16) & 31
+            if op in (12, 13, 14, 15):
+                imm = w & 0xFFFF
+                if imm & 0x8000:
+                    imm -= 0x10000
+                if op == 15:
+                    imm <<= 16
+                if ra == 0 and op >= 14:
+                    reg[rt] = imm & 0xFFFFFFFF
+                elif ra in reg:
+                    reg[rt] = (reg[ra] + imm) & 0xFFFFFFFF
+                else:
+                    reg.pop(rt, None)
+            elif op == 36 and pending and ra in reg:  # stw rS, d(rA const)
+                dd = w & 0xFFFF
+                if dd & 0x8000:
+                    dd -= 0x10000
+                out.append((pending[0], pending[1], (reg[ra] + dd) & 0xFFFFFFFF))
+                pending = None
+            elif op == 18 and w & 1:
+                li = w & 0x03FFFFFC
+                if li & 0x02000000:
+                    li -= 0x04000000
+                t = (fa + 4 * k + li) & 0xFFFFFFFF
+                s = e.cstr(reg[4]) if 4 in reg else None
+                pending = (t, s) if s and IDENT.fullmatch(s) else None
+                for r in (0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12):
+                    reg.pop(r, None)
+            elif op in (36, 37, 38, 39, 44, 45, 52, 53, 54, 55, 62, 47, 16, 19, 10, 11):
+                pass
+            elif op == 31:
+                reg.pop(rt, None)
+                reg.pop(ra, None)
+            else:
+                reg.pop(rt, None)
+                if op in (24, 25, 26, 27, 28, 29, 30, 20, 21, 23):
+                    reg.pop(ra, None)
+        return out
+
+    def name_events(self):
+        """FName registration: 'FName tmp("Touch"); ENGINE_Touch = tmp' for hundreds of
+        names. A small function that loads exactly one such global and makes a virtual call
+        on `this` is the generated script event thunk eventX (it calls ProcessEvent). The
+        slot most thunks call is ProcessEvent. A UE3 vtable slot whose implementations only
+        wrap one event thunk eventX gets the name X."""
+        e = self.elf
+        cand = [fa for fa, cs in self.consts.items()
+                if sum(1 for v in cs if not (self.code_lo <= v < self.code_hi) and e.cstr(v)) >= 20]
+        hits = collections.defaultdict(list)
+        for fa in cand:
+            for callee, s, g in self.fname_stores(fa):
+                hits[callee].append((s, g, fa))
+        if not hits:
+            return
+        ctor, lst = max(hits.items(), key=lambda x: len(x[1]))
+        if len(lst) < 50:
+            return
+        gname = {}
+        for s, g, fa in lst:
+            gname.setdefault(g, s)
+        self.put(ctor, "FName::FName", "medium", "fname",
+                 f"called with {len(lst)} identifier strings whose result is stored to globals")
+        # thunks
+        slot_votes = collections.Counter()
+        cands = {}
+        for fa, refs in self.datarefs.items():
+            gs = {r for r in refs if r in gname}
+            if len(gs) != 1 or self.ninsn.get(fa, 999) > 120:
+                continue
+            slots = {off // 4 for _, off in self.this_vcalls(fa) if off >= 0 and off % 4 == 0}
+            if len(slots) != 1:
+                continue
+            (g,) = gs
+            (k,) = slots
+            cands[fa] = (gname[g], k)
+            slot_votes[k] += 1
+        # ProcessEvent: the slot that the most one-FName/one-virtual-call functions use.
+        # Others pass the FName to a different virtual (GotoState(NAME_X) etc.).
+        pe = slot_votes.most_common(1)[0][0] if slot_votes else None
+        thunks = {fa: ev for fa, (ev, k) in cands.items() if k == pe}
+        named = 0
+        pe_slot = pe
+        slot_ev = collections.defaultdict(collections.Counter)
+        slot_src = collections.defaultdict(list)
+        for fa, ev in thunks.items():
+            cur = self.names.get(fa)
+            mm = re.fullmatch(r"(.+?)[+?]?::vf(\d+)", cur["name"]) if cur and cur["source"] == "ue3_vtable" else None
+            if mm:
+                slot_ev[(mm.group(1), int(mm.group(2)))][ev] += 1
+                slot_src[(mm.group(1), int(mm.group(2)))].append(fa)
+                continue
+            if cur and cur["source"] not in ("string_unique", "string_shared", "propagated", "near",
+                                              "vtable", "syscall_body"):
+                continue
+            if cur:
+                del self.names[fa]
+            if self.put(fa, f"event{ev}", "medium", "ue3_event",
+                        f"loads FName global for \"{ev}\" and calls this->vf{pe_slot} (ProcessEvent)"):
+                named += 1
+        # ProcessEvent slot in the UE3 class vtables
+        renamed = 0
+        if pe_slot is not None and slot_votes[pe_slot] >= 20:
+            for v, c in getattr(self, "ue3_classes", {}).items():
+                if self.vtable_len(v) <= pe_slot:
+                    continue
+                t = self.opd_target(e.u32(v + 4 * pe_slot))
+                cur = self.names.get(t)
+                if cur and cur["source"] == "ue3_vtable":
+                    mm = re.fullmatch(r"(.+)::vf(\d+)", cur["name"])
+                    if mm and int(mm.group(2)) == pe_slot:
+                        cur["name"] = f"{mm.group(1)}::ProcessEvent"
+                        cur["source"] = "ue3_method"
+                        cur["evidence"] += (f"; slot {pe_slot} = ProcessEvent: {slot_votes[pe_slot]} "
+                                            f"event thunks call it on this")
+                        renamed += 1
+        # slot bodies (<= 40 instructions, <= 2 calls) that call exactly one event thunk
+        thunk_set = set(thunks)
+        for v, c in getattr(self, "ue3_classes", {}).items():
+            for k in range(self.vtable_len(v)):
+                t = self.opd_target(e.u32(v + 4 * k))
+                cur = self.names.get(t)
+                if not cur or cur["source"] != "ue3_vtable" or self.ninsn.get(t, 999) > 40:
+                    continue
+                calls = self.calls.get(t, ())
+                evs = [thunks[x] for x in calls if x in thunk_set]
+                mm = re.fullmatch(r"(.+?)[+?]?::vf(\d+)", cur["name"])
+                if len(evs) == 1 and len(calls) <= 2 and mm and int(mm.group(2)) == k:
+                    key = (mm.group(1), k)
+                    if t not in slot_src[key]:
+                        slot_ev[key][evs[0]] += 1
+                        slot_src[key].append(t)
+        # vtable slots implemented by a body that is one (inlined or called) event call
+        ev_slots = 0
+        for (c, k), cnt in slot_ev.items():
+            if len(cnt) != 1 or c not in getattr(self, "_ue3_vt_of", {c: 1}) and \
+                    c not in {cc for cc in self.ue3_classes.values()}:
+                continue
+            ev = next(iter(cnt))
+            srcs = ", ".join(f"{a:08X}" for a in slot_src[(c, k)][:3])
+            many = len(set(slot_src[(c, k)])) >= 2
+            n = self.apply_slot_name(c, k, ev, f"implementation {srcs} only raises script event {ev}"
+                                     + ("" if many else " (one implementation; event name taken as method name)"),
+                                     up=False, conf=None if many else "weak")
+            if n:
+                ev_slots += 1
+                renamed += n
+        self.stats["ue3_event"] = named
+        print(f"[sym] FName globals {len(gname)} (ctor {ctor:08X}), event thunks {named}, "
+              f"ProcessEvent slot {pe_slot} ({slot_votes[pe_slot] if pe_slot is not None else 0} votes), "
+              f"event slots {ev_slots}, functions renamed {renamed}", file=sys.stderr)
 
     # -- weak: vtables of classes without RTTI or UE3 registration
     def name_generic_vtables(self):
@@ -993,6 +1326,8 @@ class Builder:
         self.name_strings()
         self.name_syscalls(small_only=False)
         self.name_ue3_classes()
+        self.name_ue3_methods()
+        self.name_events()
         self.name_by_locality()
         self.name_generic_vtables()
         self.propagate()
