@@ -341,3 +341,32 @@ r23 = [elem+0xF0], where elem = [obj+0xC] + 4*[[obj+0xC]+0x150]. The callback ob
 destroyed or not yet constructed, so this is a race. fb_run50 died at the same lr 0x012F1CC4 ("stuck
 calling 0x72B73162"). It is intermittent and predates the patch. MAIN timestamps were made opt-in
 (BLACKLIST_REPORT_TS=1) anyway, since they are not needed for the occlusion fix.
+
+## 12. GPU-rendered visibility is never read back (terminal A, 2026-11-29)
+
+fb_run79 rules out prop occlusion: the occlusion-query group holds only 12-16 far objects, and none of
+them are occluded. The report fix (section 11) still matters, because flares and coronas now appear.
+
+**Candidate chain.** vf29 -> `01235108` -> `0128E5E4` -> `0128E468` (Q = R+0x54E8 = VisibilityPass,
+[X+0x2344] == Q, [Q] == X):
+1. Wait for the frame's RSX label (`00BDE8B8`).
+2. Map the result buffer: `00BE94FC`(J = [[Q+0x38] + 4*[[X+0x14]+0]], 0, &out, 0, 0x1010) ->
+   `00BE9138`(B = [J+0x50]). B is a gmm render-target object: +0x58 pitch, +0x34 format index
+   (bytes-per-pixel table 0x20033FC), +0x18 offset, +0x24 block. It returns out = {pitch, address}.
+3. For object i < [Q+0x98]: word = buf[[Q+0x94] + i]. If (word & 7) != 0, the candidate
+   {[[X+0x10]+0xFC][i], low byte} is appended to [Q+0x64] (8-byte entries; count [Q+0x68], capped
+   by [Q+0x6C] = 0x7D00).
+4. `0128D588` filters the candidates into L: prop+0xFC != 0, bit 36 of u64 prop+0x38 clear,
+   `013B5178`(prop+0x108, view+0x2D0) == -1, byte prop+0x2D & [X+0x233C] != 0, then flag paths.
+
+So per-object visibility is RENDERED by the GPU, one u32 per object, and read back by the CPU.
+Our side breaks it twice:
+- live-draw drops POINTS (fb_run73 [prim-drop]: prim 1, ~650 vertices, a few per frame in gameplay
+  only), which is almost certainly this pass;
+- live-draw never writes render targets back to guest memory.
+The CPU reads stale words, so only a few objects stay visible.
+
+**Test (renderer lane):** for a POINTS draw, fill the bound colour target's guest memory with
+0xFFFFFFFF (all visible) and log its location/offset/pitch/clip/format. Expect L >> 24.
+**Proper fix:** POINTS support plus a readback of that RT to guest memory before the label release.
+Census: `[diag-props]   cand` (commit 1135cfc) prints [Q+0x68] and the nearest candidates.
