@@ -211,3 +211,32 @@ and the evictor `00BCA910` (from pusher `00BCAB90`) are both direct bl calls.
   - +0x14 address, +0x18 prev, +0x1C next, +0x24 next-free.
 - Free `00BD8FE0` is synchronous: it spins with usleep(100) until the label reaches the block's fence.
   Freed blocks below the bump pointer do not lower it.
+
+## 8. After fb_run72: budget ruled out; sector post-load pipeline is the next suspect
+
+With `BLACKLIST_STREAM_BUDGET=1` fb_run72 stops the thrash (460 reads, 34.3 MB unique, x1.1), but the
+near world is still black. The texture stream is not the visible bug.
+
+**Post-load state machine.** `ProcessPostAsyncLevelLoading` (`014D3BD0`):
+- Time-sliced, 13 states, state word [0x023F56F0].
+- States 1-6: `003B47A8`, `003B4B20`, `003B4D64`, `00346298`, `003B4FB8`, `003B5218`.
+- State 7 (`014D4060`): Run or Switch into the LoadingFiber context [0x02003DB0]. It advances only when
+  [0x02321EDC] != 0.
+- State 8: `003B5430`.
+- State 9: waits on [0x021379C4] | [0x021379C8] (`001E5800`/`001E58E0`, usleep 33 ms).
+- States 10-12: `003B56B8`, `003B5ADC`, `003B5C10`. After 12 the state goes back to idle (`014D4294`).
+- The inline path creates its own fiber (entry OPD 0x01F817D0 = `003EBF50`) only when [0x01FFAE9C] == 0.
+
+**LoadingFiber.** fb_run72 context 0x11408E50:
+- entry OPD 0x01FC4FA8 = `00C003E8`, arg 0x02321ED0, created by `SublevelSequencerLoadingFiber` (`00BFDAC8`).
+- Sub-state [0x02321EF0] (0..3); struct 0x02321ED0 holds +0x08 / +0x0C (done) / +0x10 (level byte) / +0x14.
+
+**Log blind spot.** `fiber_context.cpp` prints Run only for the first 24 calls and "exited" only for
+the first 16. Context 0x16560010 (entry 0x01F6DB88) used all 24 Run lines, so no log shows whether
+0x11408E50 runs or exits.
+
+**Next measurement** (needs B's sampler rebuilt): once per second, log [0x023F56F0], [0x02321EDC],
+[0x02321EF0], [0x02003DB0], or add per-context Run/exit counters.
+- Stuck at state 7 with done = 0: the LoadingFiber never finishes and the sublevels are never finalized.
+- The state reaches 12 and returns to idle: move to the per-mesh visibility path (ZoneVisibility
+  `0125B760` / CellVisibility `0125ADDC`, `VisibilityPass` `01288150`).
