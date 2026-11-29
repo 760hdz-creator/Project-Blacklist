@@ -186,7 +186,64 @@ bl_patch_upstream(libs/video/rsx_live_draw.c
         {   static unsigned bl_pdrop[16]@SEMI@ const unsigned p = (unsigned)prim & 15u@SEMI@
             if (++bl_pdrop[p] <= 4u || !(bl_pdrop[p] & (bl_pdrop[p] - 1u)))
                 fprintf(stderr, \"[prim-drop] prim %u verts %u frame %u (count for this prim %u)\\n\",
-                        (unsigned)prim, (unsigned)dc.n_verts, (unsigned)g_ld_frames, bl_pdrop[p])@SEMI@ }"
+                        (unsigned)prim, (unsigned)dc.n_verts, (unsigned)g_ld_frames, bl_pdrop[p])@SEMI@
+            }"
+        # Terminal B: POINTS draws + guest writeback of the GPU visibility words (BLACKLIST_POINTS=1,
+        # src/compat/live_draw/bl_points_vis.inc, docs/SECTOR_STREAMING.md sections 12-13).
+        "    if (!rsx_vertex_topology_plan(prim, dc.refs_remapped, &indexed)) {"
+        "    g_bl_points_draw = (prim == 1u && bl_points_enabled())@SEMI@
+    if (g_bl_points_draw) indexed = dc.refs_remapped != 0@SEMI@
+    else if (!rsx_vertex_topology_plan(prim, dc.refs_remapped, &indexed)) {"
+        "        : dc.n_source_refs - dc.n_source_refs % 3@SEMI@"
+        "        : (g_bl_points_draw ? dc.n_source_refs : dc.n_source_refs - dc.n_source_refs % 3)@SEMI@"
+        "    case PRIM_QUADS:
+        return (dc.n_source_refs / 4) * 6@SEMI@"
+        "    case 1u:   /* Project Blacklist: POINTS, one index per reference */
+        return dc.n_source_refs@SEMI@
+    case PRIM_QUADS:
+        return (dc.n_source_refs / 4) * 6@SEMI@"
+        "static void write_topology_indices(u32 prim, u32* indices)
+{
+    u32 write = 0@SEMI@
+    const u32 segment_count = dc.n_cuts + 1@SEMI@
+    switch (prim) {"
+        "static void write_topology_indices(u32 prim, u32* indices)
+{
+    u32 write = 0@SEMI@
+    const u32 segment_count = dc.n_cuts + 1@SEMI@
+    switch (prim) {
+    case 1u:   /* Project Blacklist: POINTS */
+        for (u32 occurrence = 0@SEMI@ occurrence < dc.n_source_refs@SEMI@ occurrence++)
+            indices[write++] = topology_vertex_index(occurrence)@SEMI@
+        break@SEMI@"
+        "    u32 bs_func, bs_fail, bs_zfail, bs_zpass@SEMI@
+} render_state_t@SEMI@"
+        "    u32 bs_func, bs_fail, bs_zfail, bs_zpass@SEMI@
+    u32 bl_points@SEMI@   /* Project Blacklist: POINTLIST PSO (topology type is PSO state) */
+} render_state_t@SEMI@
+static u32 g_bl_points_draw@SEMI@"
+        "    rs->rt_count = ld_rt_count(alpha_surface.color_target)@SEMI@"
+        "    rs->rt_count = ld_rt_count(alpha_surface.color_target)@SEMI@
+    rs->bl_points = g_bl_points_draw@SEMI@"
+        "    LD_HASH_RENDER_FIELD(rt_count)@SEMI@"
+        "    LD_HASH_RENDER_FIELD(rt_count)@SEMI@
+    LD_HASH_RENDER_FIELD(bl_points)@SEMI@"
+        "    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE@SEMI@
+    pd.NumRenderTargets = rs->rt_count ? rs->rt_count : 1@SEMI@"
+        "    pd.PrimitiveTopologyType = rs->bl_points ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
+                                             : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE@SEMI@
+    pd.NumRenderTargets = rs->rt_count ? rs->rt_count : 1@SEMI@"
+        "        g.list->lpVtbl->IASetVertexBuffers(g.list, 0, 1, &vbv)@SEMI@
+    g.list->lpVtbl->IASetPrimitiveTopology(g.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST)@SEMI@"
+        "        g.list->lpVtbl->IASetVertexBuffers(g.list, 0, 1, &vbv)@SEMI@
+    g.list->lpVtbl->IASetPrimitiveTopology(g.list, g_bl_points_draw ? D3D_PRIMITIVE_TOPOLOGY_POINTLIST
+                                                                    : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST)@SEMI@"
+        "    ld_surface_note_write(target, LD_SURFACE_WRITE_DRAW)@SEMI@"
+        "    ld_surface_note_write(target, LD_SURFACE_WRITE_DRAW)@SEMI@
+    if (g_bl_points_draw) bl_points_writeback(target)@SEMI@"
+        "static void sink_end_impl(void* user, const rsx_dispatch* r)"
+        "#include \"${LD_COMPAT_DIR}/bl_points_vis.inc\"
+static void sink_end_impl(void* user, const rsx_dispatch* r)"
         "#define MAX_SURFACES     64"
         "#define MAX_SURFACES     1024  /* Project Blacklist: was 64, table filled before gameplay (256 too) */"
         "      if (PS3_LOG_FIRST(new_logs, 24))"

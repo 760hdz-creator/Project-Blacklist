@@ -738,6 +738,26 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     > 10000 units), occluded(bit2)=0, none near. MAIN report reads: 98,304, non-zcull 69,302 with 0 zeros (idx 6..23,
     rising ZPASS values), zcull idx 10001/10002 = 0 as designed. PROP OCCLUSION IS NOT THE CULLER; the 24-prop list
     is decided upstream (visibility / list builder inside vf29 01235D08, terminal A lane). Keep the report fix.
+  - [terminal B + A] BLACK NEAR WORLD SOLVED (2026-11-29, fb_run80-83, terminal A's map in docs/SECTOR_STREAMING.md
+    sections 12-13). The game decides per-object visibility ON THE GPU: VisibilityPass 01289F88 draws one POINT
+    per object (VP 585 / FP 1872, samples the HOM) into a 256x128 A8R8G8B8 target in MAIN memory, one byte per
+    object (bit0 in view, bit1 not occluded, bits 5-7 = 1); after the label the CPU reads it back (0128E468) and
+    0128D588 keeps an object for the main view only when byte & 3 == 3. Upstream live-draw DROPPED all POINTS
+    (rsx_vertex_topology_plan) and never writes surfaces back to guest memory, so the CPU read stale words
+    (fb_run80: near candidate fl 0x0C/0x02/0x2C..., never the 0xE0 bits) and culled the near world. Cinematics
+    skip that pass, so they drew fine.
+    fb_run81/82 BLACKLIST_VIS_FILL=1 (fill the POINTS target with 0xFF, now removed): candidates 245 -> 678, near
+    world drawn, but everything visible (~1950 draws/frame, 0.5-4 fps, white flare blobs) -> chain proven.
+    FIX (fb_run83, default ON, BLACKLIST_POINTS=0 = upstream): src/compat/live_draw/bl_points_vis.inc + CMake
+    anchors in the rsx_live_draw.c block: POINTS = D3D12 POINTLIST (render_state_t.bl_points -> POINT PSO
+    topology type, keyed), points index path, and after a POINTS draw into an 8-bit MAIN target a synchronous
+    readback into guest memory (BLACKLIST_POINTS_LOG=1 prints [points-wb]). Result: gameplay draws Sam, fire,
+    debris, trees, terrain (out/m5/ld_fb_run83; lower half 20.7-21.6 vs 3); 3 visibility targets per frame
+    (0x8F0080 916-1017 visible texels, words E0/EF/F0, 0x7B00080, 0x7B20100).
+    OPEN: (1) four big white star/plane-shaped sprites in the gameplay sky (every frame; flare sprites?);
+    (2) gameplay 7-10 fps vs ~22 before: one synchronous flush per POINTS draw (3/frame) -> defer the copy to the
+    label wait the CPU blocks on (00BDE8B8), or batch at frame end; (3) the FP16 512x1 LOCAL POINTS pass (lights)
+    now draws but is not written back (check flare visibility); (4) 1 ms/draw renderer cost (60 fps phase).
   - USER REPORT 2026-11-28: the cutscene STUTTERS (seen live on the 2nd monitor). Suspects: log spam
     (~1.6M stderr lines/run), PPM dumps, interpreted SPU code. Check with a clean run (no diag env) after the stall.
   - [session A] FRAME PACING (2026-11-28): src/compat/frametime.cpp, BLACKLIST_FRAMETIME="from,to" polls
