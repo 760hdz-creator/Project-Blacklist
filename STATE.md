@@ -2,6 +2,21 @@
 
 Splinter Cell: Blacklist (PS3, BLUS31025 v01.00, FW 4.46) static recomp with ps3recomp. Repo started 2026-11-27.
 
+## Commit & push protocol (all terminals share ONE working tree; set 2026-11-29 on the user's request)
+- Commit your own files as soon as a step is verified (builds, or run-tested if it changes runtime behaviour).
+  Stage by path (`git add <files>`), never `git add -A` / `git add .` (game-derived files and other
+  sessions' half-done work sit in the same tree). Identity 8gram Labs <dev@8gramlabs.com>; message says
+  which session owns the change. Never the user's name anywhere.
+- Shared files: CMakeLists.txt (the bl_patch_upstream blocks) and STATE.md hold several sessions' edits.
+  Whoever commits them takes the whole file and lists every owner's entries in the message. Before such a
+  commit, message the other sessions "hold commits"; they answer before committing again.
+- Push: `git push origin main && git push forge main && git push github main` (GitLab, forge, GitHub),
+  never force. Push after each commit batch that builds, so the three remotes never trail by more than a
+  few commits. A push failure on one remote is reported, not retried with force.
+- Game-derived or scratch output stays untracked: /scratch/, /out/, /tools/ (except the source tools that are
+  force-added), /userdata/, *.bin dumps such as recomp_spu_ls.bin.
+- Non-Claude terminals (E: GPT/Gemini) commit their own files the same way; the user relays their notes.
+
 ## Layout
 - `game` -> junction to the dump folder holding PS3_GAME (ignored). Decrypted `game/PS3_GAME/USRDIR/EBOOT.elf`
   (RPCS3 `--decrypt`, portable RPCS3 in `tools/rpcs3`, ignored).
@@ -399,6 +414,32 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     watchdog. Separate semantic gaps (not causal here): lwmutex recursion ignores SYS_SYNC_RECURSIVE (should be
     EDEADLK when not recursive), unlock does not check the owner (ppu_sysprx.cpp:344-354); JoinTask2 shim
     returns OK after 30 s even if still enabled (hle_shims.cpp:95-110).
+    ROOT CAUSE FOUND (Codex, from code + log; commit 61a2c7a): port 51's producer is func_017267C0, the job of
+    Blacklist::TaskWorkerThread (tid 8). func_00C5B574 builds a 0x28 completion object (+0x1C queue, +0x20 port;
+    ports 50-62 / queues 51-63 in one burst) and submits a job via func_00197584 -> _cellSyncLFQueuePushBody with
+    r5=0 (non-blocking), IGNORING the result (ppu_recomp_003.cpp ~133761); the job ends with syscall 138 on the
+    port (ppu_recomp_067.cpp ~87893). All ports 50-62 send except 51. Upstream cellSyncLFQueueTryPush/TryPop return
+    BUSY when their single host-lock CAS fails even with room/data (cellSync.c ~659/~717); our shim mapped BUSY to
+    AGAIN, so a push racing a worker pop was silently dropped. FIX (src/compat/hle_shims.cpp lfq_retry_busy): retry
+    while BUSY (lock held for one memcpy), AGAIN only for FULL/EMPTY. TU compiles; NOT run-tested yet: verify with
+    ~10 early boots to the menu (the stall was intermittent) and waitgraph.py on any hang. Upstream bug to record.
+    b2d9130 (ChatGPT review): upstream blocking cellSyncLFQueuePush/Pop (cellSync.c 630/688) retry by calling
+    themselves with pointers already through GUEST_PTR; GUEST_PTR = vm_base + (u32)p and vm_base is only 64 KiB
+    aligned (VirtualAlloc, main.cpp ~410), so the retry hit a wrong address when two consumers raced for the last
+    element. The shim's blocking mode now loops over TryPush/TryPop instead (no other caller of the upstream
+    blocking functions; a scan found no other GUEST_PTR self-recursion). "[lfq] non-blocking push on FULL queue"
+    logs a real overflow (the game would drop that job). Compiles; not run-tested.
+    Same-class audit (session E): the game's only cellSync imports are _cellSyncLFQueuePushBody/PopBody (fixed).
+    Upstream cellSyncMutexTryLock (cellSync.c ~163) also returns BUSY when its CAS loses to an UNLOCK (lock free
+    again); hardware retries the reservation. Not imported by this game, record for the upstream list.
+    sys_spinlock_trylock / sys_lwmutex_trylock fail only when really held (single-word CAS): fine. Hardware rule
+    (Gemini, consistent with the LL/SC design): lwarx/stwcx and getllar/putllc contention is retried inside the
+    library and never surfaces as a Try* error, so any host-side "lost the CAS -> BUSY" is a bug.
+    STUB AUDIT (session E, ee5735a): .venv/Scripts/python scripts/stub_audit.py [--only stub] [--csv F] classifies
+    all 380 imports by the handler that runs: REAL 283, LLE 14 (libspurs_jq), STUB-OK 27, STUB-ERR 3, UNRESOLVED 53.
+    No high-risk fake left: cellFsAio Init/Finish/Cancel are correct (AIO completes synchronously at submit);
+    cellFsRmdir/cellFsUtime fake OK (matters only if saves delete folders); the rest of the unresolved/stubs are
+    audio device registration, SPURS trace, spu_printf, exitspawn, and online-only sys_net/cellHttp/sceNp.
     TOOL: .venv/Scripts/python scripts/waitgraph.py <run.log> [--at SECONDS] prints every blocked thread at the
     last watchdog snapshot (HLE call, lwmutex + owner, queue + ports + sends since the wait, stack chain) and
     findings NO-PRODUCER (first wait, never sent to), LWM-CYCLE/SELF/OWNER-WAITS, UNLOGGED-PRODUCER, idle workers.
@@ -542,6 +583,53 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     Draws/frame over the run: median 181, max 244. NEXT lead (game side): find who builds the static-mesh draw
     list (UE3 scene rendering on PS3: SPU visibility/occlusion jobs, Edge geometry; check which job images
     run per frame vs the 7 unlifted ones and the "NULL list entries" note b) above).
+  - [session B] 3D TEXTURES (2026-11-28 late): the G-buffer FP samples unit 7 as a dither mask and discards when
+    h6.w - tex7.w*h6.w < c1.x. That texture is a B8 32x32x32 VOLUME ("fmt=0x81 dim=3 depth=32 mips=6", 6 of them),
+    remap 0x02FF (B routed to alpha, RGB forced 0). Upstream decodes only 2D (white fallback, ~34K decode failures
+    per run) and never passed a vol mask to the FP translator although it supports Texture3D.
+    FIX src/compat/live_draw/bl_volume_tex.inc (LD_VOLUME_TEX=0 = off): vol mask in the PSO key + translator
+    (rsx_fp_decompile_buffered_shadow_color_expand_vol_ex) + rsx_fp_apply_unnorm_scale, swizzled/linear 3D decode
+    (x,y,z bits interleaved) through decode_texel into an R8G8B8A8 Texture3D, white 1x1x1 volume on failure.
+    fb_run59: "[vol-tex] ... 32x32x32 swizzled remap=0x02FF -> Texture3D", textures decodefail 7409 -> 20, cache
+    full 9935 -> 2155 (MAX_TEXTURES 4096, session A). G-buffer still 24 draws/frame: the volume fix does not
+    bring back missing DRAWS (that gap stays game side, sessions A/D).
+    LD_B8_ALPHA=1 (bl_b8_alpha.inc, default off) is NOT needed (the remap already routes B to alpha) and makes
+    the lower half darker (fb_run58/59 ~3-4.8 vs fb_run57 ~7): leave it off.
+    Lower-half brightness: fb_run57 ~7, fb_run59 ~4.7 (both with different camera positions; not an A/B).
+    NEXT (session B): docs/ZETA_AS_COLOR.md (session E design): depth buffers sampled as A8R8G8B8 (d219/d355 max-depth
+    downsample, d274 stencil lookup) read guest VRAM garbage; implement next to bl_alias_reinterp.inc, log t.remap
+    in the RSX_DRAW_CSV tex token, A/B with scripts/frame_diff.py.
+  - [session B] ZETA-AS-COLOUR written (2026-11-29 ~12:00 AM, compiles as an object, NOT run yet):
+    src/compat/live_draw/bl_zeta_color.inc + 3 REPLACE pairs (hook before the colour-surface selection, include,
+    SRV_CPU_HEAP_SLOTS +24). An A8R8G8B8/D8R8G8B8 read of a live host zeta (same location+offset, not this draw's
+    DSV, cleared or drawn) runs a pass: depth plane (R32_FLOAT_X8X24_TYPELESS) + stencil plane
+    (X32_TYPELESS_G8X24_UINT, plane 1) -> D24S8 bytes A,R,G,B = Zhi,Zmid,Zlo,S -> remap like remap_comp -> RGBA8
+    copy bound with identity mapping; redone on every bind; "[zeta-color]" logs. LD_ZETA_COLOR=0 = off.
+    RSX_DRAW_CSV now also writes "rmN=XXXX" (texture remap) after each u:loc:off:fmt:WxH token.
+    TEST: scratch/fb_run60.sh (on) and fb_run61.sh (LD_ZETA_COLOR=0) after a relink; compare
+    frame_inspect.py / frame_diff.py on the two CSVs and the lower-half brightness.
+    Known limit: two zetas of the same size packed for ONE draw share an entry (the second overwrites the first).
+  - [session B] fb_run60 (LD_ZETA_COLOR on) / fb_run61 (off), same env, CSV from 13500, both reached ~16320:
+    VERIFIED. "[zeta-color]" packs ~65K per run, remap 0xAA93 on the depth downsamples (as docs/ZETA_AS_COLOR.md
+    predicted), 0xAAE4 on the 71x40 stencil lookup (0x0D376000). Gameplay binds per frame: 0x0513D880 512x256 (9),
+    0x053B4880 256x256 (16), scene zeta 0x0EDB0000 1137x640 (1). Downsample targets in frame 13500/13501
+    (dd_fb_run60 vs dd_fb_run61, i0016/i0020/i0032/i0044): OFF = all one value (0, mean 0.0); ON = 6-36 distinct
+    values, mean 2-32 = real depth reaches the max-depth chains. No D3D errors. Lower-half brightness ON ~8.7 vs
+    OFF ~10.3 (frames 13440-16080; plausible: shadow/AO depth now real instead of 0; no reference to prove it).
+    Both runs are much brighter than fb_run57 (~7) / fb_run59 (~4.7): volume textures on, LD_B8_ALPHA off.
+    frame_diff.py of two runs is not a clean A/B (gameplay timing differs: 187 vs 204 draws in frame 15001).
+  - [session B] HYPOTHESIS after session D's fb_run62 EDGECULL (camera solved at (-19465, -1841, -235), mesh
+    origins z 0..16, nothing submitted nearer than ~45 m, Edge viewport 1137x640 correct): the CAMERA IS BELOW THE
+    GROUND. Ground/fence seen from underneath (backface/Edge culled -> lower half black, sky fine) and the zone/cell
+    visibility lookup for an out-of-zone camera submits only far meshes. Checks: camera z over time (census, free
+    fall or constant?), ZoneVisibility 0125B760 cell for the camera, the player ground raycast (Havok phantom
+    func_013E2134 with NULL list entries, note b). If confirmed, the remaining world gap is physics/collision,
+    not the renderer.
+    COUNTER-EVIDENCE (session B, same night): MRT0 view depth (X half, fp16) in fb_run57 frame 13500 at the bottom
+    screen rows = grass at 134-220 units, rows 500-600 = 136-353. Bottom-screen rays point down, so the grass is
+    BELOW the camera at ~1.3-2.2 m: the camera is above the ground at a normal eye height. Session D notes the Edge
+    in14 translations are grid-snapped sector origins (z ~0), so camera z -235 proves nothing. Missing = the ground
+    surface itself + near static meshes; next: is the terrain drawn by Edge at all or by a separate terrain path.
   - USER REPORT 2026-11-28: the cutscene STUTTERS (seen live on the 2nd monitor). Suspects: log spam
     (~1.6M stderr lines/run), PPM dumps, interpreted SPU code. Check with a clean run (no diag env) after the stall.
   - [session A] FRAME PACING (2026-11-28): src/compat/frametime.cpp, BLACKLIST_FRAMETIME="from,to" polls
@@ -576,6 +664,45 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     flag waits from the JobQueue sync path (lr 0x481030D8 libspurs_jq, func_001991CC/func_00199258 =
     cellSpursJq caller), i.e. waiting on SPU jobs. NEXT: BLACKLIST_PROF over a cluster window (309-317 s)
     + SPU_INTERP_STATS to see whether an interpreted (unlifted) JQ job image runs during the hitch.
+    ft_run5 (BLACKLIST_PROF=306,318 SPU_INTERP_STATS=1, 420 s): hitches grew to 250-390 ms (only the interpreter
+    got slower) = the hitches are SPU-interpreter bound. In the hitch seconds the interpreter runs 10-19M
+    steps/s: img 0x16AEE7A5 (= spu_6aee7a56..., image_id 380561317, 12.5 KB ELF, code 0x3000-0x5BB0) runs code
+    from its BSS at LS 0x8400-0xEC00 (loaded at run time, not lifted; tid 6 waits in cellSpursJoinTask2 under
+    hkSpuJobThreadPool = Havok SPU jobs, likely), and the JQ PM image 0x319C012A at LS 0x9000-0x1B400 (inside the
+    0x7C00-based overlay ranges). Interpreter ENTRIES are few and hot inside lifted overlays = function starts
+    the lifter missed: 0x329DFF00 (overlay 0x01E4F780) 0x867C 0x9154 0x130BC 0x1344C; 0x32BD8E01 (0x01E67200)
+    0x9680 0x9708; 0x32FA8C94 (0x01E9F080) 0xB048 0xB0C0; PM 0x502C. NEXT: add those as extra function
+    entries in lift_spujob.py, relift, measure; then capture the 0x16AEE7A5 runtime code (GET logger on the
+    MFC_Cmd hook, image 380561317, LSA >= 0x8000) for an overlay. Texture cache: MAX_TEXTURES 1024 -> 4096 pair
+    in CMakeLists (uncommitted): late hitches (17959, 23348, 26623, 27577) match "full" spikes (+200 misses,
+    +120 decodefail / 32 frames); measure with ft_run6 (ft_run3/4 env exactly) before committing.
+    The missed overlay entries above all sit mid-function (preceded by straight-line code, not bi/br):
+    splitting there is the fb_run52 recursion risk, so NOT added. fb_run58 (4096): full 45913 -> 9935;
+    fb_run59 (+ session B's volume textures): decodefail 7409 -> 20, full 9935 -> 2155, no heap errors.
+    GETLOG (session D, BLACKLIST_DIAG_GETLOG=380561317, in fb_run59): image 0x16AEE7A5 loads code ONCE from
+    heap EA 0x1228ED80 into LS 0x9E00, 0xC380 bytes (4 GETs); all other GETs are data (LS 0x21E00+, 0x3FA40+).
+    Heap EA = streamed from game data -> capture the bytes (session D adding BLACKLIST_DIAG_GETDUMP=<dir>),
+    keep in tools/spujobs, lift at base 0x9E00 as a verified overlay (lift_spujob.py, like JOB_FILES).
+    Interpreted pages 0x8400-0x9C00 lie below that load: still unexplained (LS-internal copy?).
+    ft_run6 (ft_run3/4 env + LD_ZETA_COLOR=0 + GETLOG/GETDUMP, build with 4096 textures + volume textures):
+    45.6 fps, p99 54.7 ms, ~24 hitches 130-413 ms at the same spots -> the texture fixes do NOT remove the
+    hitches (cache still full: 4096/4096 full=13120); the SPU interpreter is the cause. GETDUMP captured the
+    0xC380 code (EA now 0x1228A000: heap EA differs per run). It is the MultiStream MP3 DECODER ("Multistream
+    MP3 : Intensity Stereo not supported!"). Saved as tools/spujobs/spuovl_BF5518AB824C7C96_50048.bin.
+    scripts/lift_spujob.py OVERLAY_FILES (new list) lifts it at LS 0x9E00 (250 functions, 0 unsupported) and
+    registers it with spu_overlay_register_verified_sig (new, CMakeLists patch of spu_channels.c: verified
+    region keyed by the first 16 bytes of a >= 512-byte GET into load_lsa). Its 25 external call targets
+    include LS 0x5E10-0x9DD0 = a SECOND runtime code load below 0x8000 (hidden by GETLOG's default min_lsa),
+    which matches the interpreted pages 0x8400-0x9C00. NEXT ft_run7: relink, verify "[spu-ovl] ... sig match"
+    / no REJECTED, hitches vs ft_run6, and capture the low chunk with BLACKLIST_DIAG_GETLOG=380561317:3000.
+    ft_run7 (session B's 12:53 AM build, 0x9E00 overlay, GETLOG min 0x3000): hitches unchanged (43.7 fps,
+    max 413 ms, same clusters). GETLOG shows the real load: ONE contiguous image at LS 0x5E00, 0x10380 bytes
+    (GETs 0x4000 x 4 + 0x380 from 0x1220BF00; a 0x80 GET to 0x5E00 precedes it). The hot pages 0x8400-0x9C00
+    are in the 0x5E00-0x9E00 part the first overlay missed; the 0x9E00 part is byte-identical across runs.
+    OVERLAY_FILES now lifts tools/spujobs/spuovl_3AAF264145BDE663_66432.bin at LS 0x5E00 (453 functions,
+    externals only in data: 0x1CFD0, 0x2B634, 0x3C630). Regenerated src/gen/spujob 1:2x AM, not linked yet.
+    NEXT ft_run8: relink, same env as ft_run6 (no GETLOG), hitches? If unchanged, SPU_INTERP_STATS=1 run
+    to see whether the overlay dispatches (verified overlays log nothing on success).
     Remaining clean-run log spam: SetFlipMode/Handler/VBlankHandler (63K,
     cellGcmSys printf), [taskset] start task (6K), GSTACK:flagwait dumps (1148, our sys_event.c patch).
     Slot rule with session B: say "taking it", wait for the ack, then launch (a crossed launch ran two games once).
@@ -604,6 +731,78 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     their draws into reserved FIFO holes, so most Edge jobs may emit nothing (all triangles culled, or bad
     input). Runtime check for B: after each 70688 job, count draw methods (0x1808/0x1810/0x1814/0x181C) in
     the hole it filled, or in RSX_DRAW_CSV tag draws whose FIFO address lies in an SPU-written hole.
+  - [session D] fd_run1 (session A's run, BLACKLIST_DIAG_FIFOPUT=1, 600 s, frame 26592, ~52 fps late):
+    the default window 0x10000000+1MB was WRONG (that is the 1 MB report map; the GCM IO window is
+    ioAddr=0x11000000 size 0xB700000 -> EA 0x11000000..0x1C700000), so no per-image lines; the
+    "outside windows" pages show where SPU PUTs carry NV4097 draw headers (BEGIN_END(prim)/DRAW_*):
+    all inside the real IO window. Late gameplay: ring 0x11000000/0x11100000 ~1476 headers/s (~28 per frame,
+    ~14 draws/frame); cinematic part: 0x18900000-0x19000000 (separate command buffers, IO ~0x79xxxxx).
+    So the SPU (Edge) jobs DO emit draws, but only ~14/frame vs ~122 live-draw groups/frame; whether near
+    geometry is among them is still open. No unmapped-JUMP/CALL resyncs in the log. Next run (no rebuild):
+    BLACKLIST_DIAG_FIFOPUT=11000000:B700000 for per-image PUT/draw counts (draws per Edge job), ideally
+    with RSX_DRAW_CSV over the same frames. Side findings in the same log: texture cache full
+    (cached=1024/1024, full=45913) and textures decodefail=34281.
+  - [session D] fd_run2 (session A's run, FIFOPUT window = GCM IO window, RSX_DRAW_CSV from 13500, ~21 fps late):
+    per-image SPU PUTs into the FIFO: img 948434148 = spujob_343F840C4887F4E4 = the Edge geometry job
+    (JobEdgeGeom, 70688 B) writes ~1255 BEGIN_END(prim)/s in gameplay = ~60 draws/frame (cinematic part:
+    img 468633686 inline arrays); img 870882997 (21216 B shader-decompress job) writes no draws. CSV: ~200
+    draws/frame, all executed, 0 drops (G-buffer 0xCFB2400 ~40/frame in this run); 0 FIFO resyncs/parks in
+    the log. So Edge draws are produced, reach the FIFO and are not skipped: the near world is not lost in
+    transport. Remaining cut: (1) the near meshes are never submitted as Edge jobs (PPU visibility/LOD), or
+    (2) Edge culls all their triangles (frustum/backface/zero-area with bad view inputs). Next measurement:
+    BLACKLIST_JOBPROF=1 + BLACKLIST_DIAG_FIFOPUT=1 in one run -> Edge jobs/s vs Edge draws/s (draws per job;
+    << 1 means whole-mesh culling inside the job).
+  - [session D] fb_run60 (session B's run, BLACKLIST_JOBPROF=1 + FIFOPUT=1): Edge geometry job (bin 70688 =
+    img 948434148) in gameplay (frames 12500-16220, ~8.5 fps): ~765 jobs/s (~90/frame), ~1 FIFO PUT per job,
+    ~495 BEGIN_END(prim) draws/s (~58/frame) -> 0.65 draws per job, constant over 3700 frames (cinematic part
+    before frame 12400: 0.06-0.11). So the PPU DOES submit the meshes; ~35% of Edge jobs (~32 meshes/frame)
+    are culled whole inside the job and emit no draw. Prime suspect for the missing near world: Edge's
+    per-job culling with wrong inputs (view/projection or viewport/scissor info, local-to-world matrix,
+    cull flags). Next diag: for 70688 jobs, flag per job whether it PUT a draw (FIFOPUT hook, thread-local)
+    and at job end (bl_job_post in src/compat/job_diag.c) dump the descriptor + input DMA list for the first
+    N culled and N drawn jobs; diff the EdgeGeom config/matrix inputs between the two sets.
+  - [session D] fb_run62 EDGECULL (8 culled + 8 drawing Edge jobs after 420 s): Edge input layout = in1 indexes,
+    in7 vertices, in13 (0x80) EdgeGeomViewportInfo = scissor u16[4], depth range, 4x4 view-projection,
+    viewport scales/offsets; in14 (0x30) 3x4 local-to-world. Two views: 0x117A3FE0 = main perspective
+    (scissor 0,0,1137,640 = the G-buffer clip, scales 568.5/-320/1, offsets 569/320.5/0: CONSISTENT, viewport
+    inputs are not the bug) and 0x117A4060 = orthographic shadow view. Camera (solved from the main VP):
+    (-19465, -1841, -235). All 8 drawn meshes: main view, on screen, 45-143 m. Culled: 2 main view (one off
+    screen x_ndc=-2.39 at 158 m, one 8-index sliver at 91 m), 6 shadow view, all far outside the ortho
+    cascade (legit). So no wrong culling in the sample, but NO mesh nearer than ~45 m appears at all: the near
+    world is most likely never submitted as Edge jobs (PPU visibility/LOD/streaming), not culled by Edge.
+    Census added (commit cf65c58): "[edgecen]" line for each of 3000 Edge jobs (view, translation hex,
+    sizes) to histogram distances and confirm the nearest submitted mesh. Camera z -235 vs mesh origins
+    z 0..16: check whether the camera is under the level origin plane (would explain backface/underside).
+    Caveat: Edge in14 translations are grid-snapped sector origins (x, y multiples of 16, z mostly 0); heights
+    live in the vertex data, so camera z -235 vs 0 proves nothing yet. Session B's hypothesis: Sam/camera under
+    the terrain (fell through collision) -> near ground/fence culled or seen from below, visibility cell
+    outside the zone. Test added (commit after cf65c58): "[edgecam] <s> view=<ea> cam=x,y,z" once per second
+    from the run start (needs BLACKLIST_DIAG_FIFOPUT=1 BLACKLIST_DIAG_EDGECULL=1): stable or falling z. The
+    string-less embedded SPU ELFs (0x1E72C80, 0x1EA3780, 0x1EA6A00..0x1F33A80) are the Havok candidates.
+  - [session D] NEAR WORLD = STREAMED SECTORS? (2026-11-29, fb_run62 log, offline). Session B's G-buffer depth
+    puts the grass 1.3-2.2 m below the camera, so the camera is NOT under the ground. There is no heightfield
+    terrain system (only USC5_terrain_material): the ground is static meshes, drawn like the fence/rocks.
+    Level data: Blacklist/menu/S_AFB_Global_00_strm_m .ass (resident) + .asstrm (75 MB, streamed), plus
+    sector manifests S_AFB_Global_0{1..4}_strm_{a,b}.umd whose content lives in the .asstrm. fb_run62 file
+    activity: the 8 sector manifests are opened at the cinematic -> gameplay transition (log lines
+    18693-19043), fd 14 = S_AFB_Global_00_strm_m.asstrm gets one plain 57344-B header read, and after that
+    the plain cellFsRead total grows only by 12-byte manifest reads (26.5 MB for the whole run); three of the
+    manifests (fd 16, 17, 19) never get a plain read. Streaming must then go through cellFsAioRead
+    (ppu_fs.cpp fs_aio_submit, synchronous, callback via ps3_invoke_guest), which only logs with
+    PS3_FSLOG=1. Hypothesis: the near/high-detail sector content never streams in (far LOD is resident),
+    so its meshes are never submitted. Check: one run with PS3_FSLOG=1 through gameplay; count
+    "[fs] aio read" lines per fd after the transition (fd of the .asstrm and the strm_a/b manifests).
+    No AIO reads = streaming stalled before I/O (manifest parse / request queue); AIO reads that complete =
+    look at the callback / consumer.
+    STATIC PROOF of the AIO race (session B's suspect): the only cellFsAioRead caller is Gear::AsynchDevice
+    vf26 (00034680). After cellFsAioRead returns it stores the RETURN VALUE (CELL_OK = 0) to aio+0x28, sets
+    byte [dev+0x49C] = 1 and calls 0004B6B4(dev+0x254, r4 = 0). The completion callback (000347EC, OPD
+    0x1F64BA8) does the same with r4 = the aio pointer (non-zero). 0004B6B4 = lwmutex lock, byte [ev+0x20] = r4,
+    sys_lwcond_signal_all, unlock: the "done" event. Upstream fs_aio_submit runs the callback synchronously
+    INSIDE cellFsAioRead, so every read signals done and the submit path then resets the event to 0 =
+    not done. A waiter on that event never sees completion -> streamed sectors (near world + ground) never
+    arrive. Fix: complete AIO asynchronously (callback after cellFsAioRead has returned, e.g. from a worker
+    or the next scheduling point), in a src/compat hook (ppu_fs.cpp is upstream).
   - [session D] SYMBOLS (latest commit 983f1c8): scripts/symbolize.py, docs/SYMBOLS.md. `symbolize.py build` (~6 s)
     writes out/symbols/symbols.json (game-derived, ignored); `symbolize.py LOG` rewrites func_X+0xNN, lr=/addr/cia
     and PROF "< 0x" links to name+off (lr looked up at addr-4); --keep-addr, --coverage. Sources: imports,
@@ -676,6 +875,24 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
   frames). Aligns draws by PSO+prim+targets+texture addresses (difflib), lists only-in-A/B draws, changed state/
   targets/textures/formats (const_hash only with --consts), and findings present on one side only. 15500 vs 15501:
   the STALE read alternates 0x0CB20000/0x0CB30000 = ping-pong history buffer, so that STALE is by design.
+- [session E] FP CORRECTNESS CHECKER (2026-11-29, commit 5b39036, tools/fp_check/README.md): fpref.py = independent
+  RSX fragment-program reference interpreter (semantics from RPCS3, tools/fp_check/RSX_FP_SPEC.md) + fp_harness.exe
+  (build/fp_check) running the decompiled HLSL on D3D12 WARP/--hw, one point per test case; diff, bisect, triage.
+  Stage 1 (392 synthetic one-op programs) + mutation check pass the harness test. Corpus (2139 programs, control byte
+  = .cgb +0x1B: 0x80 pixel kill, 0x0E depth, 0x40 never set -> every program exports h0): 1546 match the backend's
+  own model, 114 differ, 467 unchecked (IFE flow control). With NV40 register aliasing modelled: 1446 / 214.
+  Findings for the decompiler owner (session C / A, upstream rsx_fp_decompiler.c, do not edit upstream):
+  1. DEST PRECISION ignored: dest prec FIXED12 (clamp [-2,2]) in 2,772 instructions / 678 programs, HALF on fp32
+     dests (inf at >= 65536) in 2,131. RPCS3 SetDst applies both.
+  2. NO h/r ALIASING: h(2n)/h(2n+1) are the fp16 halves of r(n) (RPCS3 RegisterDependencyPass inserts UP2/PK2
+     barriers). 677 programs read an r reg only written through its h halves (static scan); ~100 change output.
+  3. PK2 -> UPB returns 0 in 76 programs (e.g. 0682: UPB(PK2(h0.z, h0.w=0))). Plain denormal flush does NOT
+     reproduce in isolation (runtime-input minimal test passes on WARP and RTX); cause still open. This is the
+     G-buffer encode pattern (up4ub(pk2h(...))) behind "MRT0 keeps the clear value".
+  4. LG2 on fp16 sources differs in 45 programs; fp16 registers are never quantised (thresholds flip, e.g. SGE).
+  5. DP2A/DST/STR/REFL/BEM are emitted as "TODO: unhandled" (not used by Blacklist); NRM .w = 1 (RPCS3 .xyzz,
+     w never read here). PK2 rounding matches (f32tof16 truncates like RPCS3 clamp16).
+  Run: see tools/fp_check/README.md (synth/corpus/check/triage-build/triage-report/bisect).
 
 ## Known gaps (provisional: generated NID table vs imports, 261/380)
 Not in gen table: cellFiber (7), cellSpursJq (9), cellSpurs trace/join2, sys_net (26), cellHttp (11),

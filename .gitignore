@@ -25,3 +25,7 @@ __pycache__/
 /out/
 /build/
 /userdata/
+
+# scratch output and SPU LS dumps (game-derived)
+/scratch/
+/recomp_spu_ls.bin

@@ -190,9 +190,11 @@ bl_surf_have_slot:
         # Format-reinterpreting aliases (src/compat/live_draw/bl_alias_reinterp.inc): the lighting
         # pass samples the A8R8G8B8 G-buffer plane as Y16_X16_FLOAT (depth); upstream bound raw RGBA8.
         "#define SRV_CPU_HEAP_SLOTS (SRV_SURF_WIN_BASE + MAX_SURFACES * LD_SWIN_PER)"
-        "#define SRV_CPU_HEAP_SLOTS (SRV_SURF_WIN_BASE + MAX_SURFACES * LD_SWIN_PER + 32u)  /* Project Blacklist: + BL_REINTERP_SLOTS */"
+        "#define SRV_CPU_HEAP_SLOTS (SRV_SURF_WIN_BASE + MAX_SURFACES * LD_SWIN_PER + 32u + 17u + 24u)  /* Project Blacklist: + BL_REINTERP_SLOTS + BL_VOL_SLOTS + white volume + 3 * BL_ZC_SLOTS */"
         "static u32 ld_surface_texel_bytes(DXGI_FORMAT format)"
         "#include \"${LD_COMPAT_DIR}/bl_alias_reinterp.inc\"
+#include \"${LD_COMPAT_DIR}/bl_volume_tex.inc\"
+#include \"${LD_COMPAT_DIR}/bl_zeta_color.inc\"
 static u32 ld_surface_texel_bytes(DXGI_FORMAT format)"
         "{   /* a smaller texture reads the surface's top-left samples, texel for sample */"
         "{   /* Project Blacklist: same-size alias with another texel format -> converted copy */
@@ -232,7 +234,55 @@ static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)"
         # first argument evaluates bl_pso_t_begin() before the call, bl_pso_t_end() follows it.
         "        g.dev, &pd, &IID_ID3D12PipelineState, (void**)&pso)@SEMI@"
         "        (bl_pso_t_begin(), g.dev), &pd, &IID_ID3D12PipelineState, (void**)&pso)@SEMI@ bl_pso_t_end()@SEMI@"
-    DEPENDS "${LD_COMPAT_DIR}/bl_alias_reinterp.inc" "${LD_COMPAT_DIR}/bl_draw_dump_mrt.inc"
+        # Texture cache: the gameplay working set exceeds 1024 descriptors, so a full cache
+        # thrashes (LRU evict + re-decode + upload, ~200 misses per 32 frames) and failed decodes
+        # are retried on every bind; those spikes match the late hitch frames (ft_run4). The SRV
+        # heap layout derives from MAX_TEXTURES.
+        "#define MAX_TEXTURES     1024"
+        "#define MAX_TEXTURES     4096  /* Project Blacklist: was 1024, gameplay working set thrashed it */"
+        # B8 alpha (src/compat/live_draw/bl_b8_alpha.inc, LD_B8_ALPHA=1): the G-buffer dither mask (unit 7,
+        # B8 32x32) is read in .w; alpha forced to 255 discards every pixel of the dithered near geometry.
+        "    case TEX_FMT_B8: s[0] = 255@SEMI@ s[1] = s[2] = s[3] = p[0]@SEMI@ break@SEMI@"
+        "#include \"${LD_COMPAT_DIR}/bl_b8_alpha.inc\""
+        # Decode failures also print dimension/depth/mips/cubemap and the linear bit (B8 32x32 fails ~34K x/run).
+        "fmt=0x%02X %ux%u pitch=%u\\n\",
+                    (unsigned long long)g_ld_texture_decode_fail,
+                    t->location, t->offset, t->format, t->width, t->height,
+                    t->pitch)@SEMI@"
+        "fmt=0x%02X %ux%u pitch=%u dim=%u depth=%u mips=%u cube=%u\\n\",
+                    (unsigned long long)g_ld_texture_decode_fail,
+                    t->location, t->offset, t->format, t->width, t->height,
+                    t->pitch, t->dimension, t->depth, t->mipmaps, t->cubemap)@SEMI@"
+        # 3D textures (src/compat/live_draw/bl_volume_tex.inc, LD_VOLUME_TEX=0 = off): the G-buffer dither
+        # mask is a B8 32x32x32 volume; upstream bound white to a Texture2D and every dithered pixel was discarded.
+        "    key = fnv1a(&cube_mask, sizeof(cube_mask), key)@SEMI@"
+        "    key = fnv1a(&cube_mask, sizeof(cube_mask), key)@SEMI@
+    { const u32 bl_vm = bl_vol_mask_now()@SEMI@ key = fnv1a(&bl_vm, sizeof(bl_vm), key)@SEMI@ }"
+        "        fi = rsx_fp_decompile_buffered_ex(
+            fp_uc, fp_size, fp_ctrl, cube_mask, ps_hlsl,
+            sizeof(ps_hlsl), &decompiled_constant_count)@SEMI@"
+        "        fi = rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(
+            fp_uc, fp_size, fp_ctrl, cube_mask, bl_vol_mask_now(), NULL, NULL, NULL, ps_hlsl,
+            sizeof(ps_hlsl), &decompiled_constant_count)@SEMI@"
+        "                ps_hlsl, sizeof(ps_hlsl), unnorm_mask, unnorm_dim, cube_mask, 0u)@SEMI@"
+        "                ps_hlsl, sizeof(ps_hlsl), unnorm_mask, unnorm_dim, cube_mask, bl_vol_mask_now())@SEMI@"
+        "                slots[u] = texture_srv_slot(&t)@SEMI@"
+        "                slots[u] = (bl_vol_on() && t.dimension == 3u && !t.cubemap) ? bl_vol_srv(&t) : texture_srv_slot(&t)@SEMI@"
+        # Zeta-as-colour (src/compat/live_draw/bl_zeta_color.inc, docs/ZETA_AS_COLOR.md, LD_ZETA_COLOR=0 = off):
+        # an A8R8G8B8 read of a live host zeta gets the packed D24S8 bytes instead of a colour alias / stale VRAM.
+        "        int sampled = -1@SEMI@
+        /* An address can be both a colour target and a zeta"
+        "        { const int bl_zc_slot = bl_zeta_color(&t, current_zslot)@SEMI@
+          if (bl_zc_slot >= 0) { slots[u] = (u32)bl_zc_slot@SEMI@ g_ld_bind_surf++@SEMI@ continue@SEMI@ } }
+        int sampled = -1@SEMI@
+        /* An address can be both a colour target and a zeta"
+        # RSX_DRAW_CSV: texture remap per unit as a separate "rmN=XXXX" key=value token (frame_inspect.py's
+        # TEX_RE is anchored, so the u:loc:off:fmt:WxH token itself stays unchanged).
+        "            fprintf(file, \"%u:%u:%X:%02X:%ux%u \", u, t.location, t.offset,
+                    t.format & 0xFF, t.width, t.height)@SEMI@"
+        "            fprintf(file, \"%u:%u:%X:%02X:%ux%u rm%u=%04X \", u, t.location, t.offset,
+                    t.format & 0xFF, t.width, t.height, u, t.remap & 0xFFFFu)@SEMI@"
+    DEPENDS "${LD_COMPAT_DIR}/bl_volume_tex.inc" "${LD_COMPAT_DIR}/bl_b8_alpha.inc" "${LD_COMPAT_DIR}/bl_zeta_color.inc" "${LD_COMPAT_DIR}/bl_alias_reinterp.inc" "${LD_COMPAT_DIR}/bl_draw_dump_mrt.inc"
             "${LD_COMPAT_DIR}/bl_zeta_reuse.inc" "${LD_COMPAT_DIR}/bl_pso_manifest.inc"
             "${LD_COMPAT_DIR}/bl_pso_timing.inc")
 
@@ -334,6 +384,23 @@ void spu_mfc_release(spu_context* ctx)"
         "        mfc_channel_write(mfc_for(ctx), ctx, channel, v)@SEMI@"
         "        if (channel == MFC_Cmd) bl_fifoput_note(ctx, v)@SEMI@ /* Project Blacklist diag */
         mfc_channel_write(mfc_for(ctx), ctx, channel, v)@SEMI@"
+        # Verified overlay matched by content signature (scripts/lift_spujob.py OVERLAY_FILES):
+        # task code streamed from a heap buffer whose EA changes between runs (the MultiStream
+        # MP3 decoder of task image 380561317 GETs into LS 0x9E00).
+        "void spu_overlay_register_sig(const uint8_t sig[16], int image_id)"
+        "/* Project Blacklist: spu_overlay_register_verified_region keyed by the first 16 bytes
+ * of a >= 512-byte GET into load_lsa instead of by source EA. */
+int spu_overlay_register_verified_sig(const uint8_t sig[16], uint32_t load_lsa,
+    uint32_t span, int image_id, const spu_overlay_code_segment* code, unsigned count)
+{
+    if (!spu_overlay_register_verified_region(0u, load_lsa, span, image_id, code, count)) return 0@SEMI@
+    spu_ovl_src* o = &s_ovl_src[s_ovl_src_count - 1]@SEMI@
+    memcpy(o->sig, sig, 16)@SEMI@
+    o->has_sig = 1@SEMI@
+    atomic_store_explicit(&s_ovl_has_sig, 1, memory_order_release)@SEMI@
+    return 1@SEMI@
+}
+void spu_overlay_register_sig(const uint8_t sig[16], int image_id)"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/compat/bl_fifoput_diag.inc")
 
 # Diagnostics: BLACKLIST_DIAG_JOBSIZE=<bytes> dumps a job's LS layout + descriptor (src/compat/job_diag.c).
@@ -444,6 +511,21 @@ static void sys_lwmutex_lock(ppu_context* ctx)"
         "if (!lwm_acquire(sl0, timeout_us))"
         "if (!bl_lwm_acquire(sl0, timeout_us, ctx->thread_id, lwm))")
 
+# cellFsAio completion (src/compat/aio_defer.cpp): upstream fires the completion callback inside
+# cellFsAioRead, before the caller arms its done-event; Blacklist's streamer (Gear::AsynchDevice) then
+# overwrote "done" with 0 and no streamed level sector ever arrived. Callbacks now run on a worker thread
+# after the submit returns (BLACKLIST_AIO_SYNC=1 = upstream behaviour).
+bl_patch_upstream(runtime/ppu/ppu_fs.cpp
+    REPLACE
+        "static void fs_aio_submit(ppu_context* ctx, bool write)"
+        "extern \"C\" void bl_aio_complete(uint32_t cb_opd, uint64_t aio, uint64_t err, uint64_t id, uint64_t n)@SEMI@  /* Project Blacklist */
+static void fs_aio_submit(ppu_context* ctx, bool write)"
+        "    if (cb_opd) ps3_invoke_guest(cb_opd, aio, (uint64_t)(int64_t)err,
+                                 (uint64_t)(int64_t)id, (uint64_t)n, 0, 0, 0, 0)@SEMI@"
+        "    if (cb_opd) bl_aio_complete(cb_opd, aio, (uint64_t)(int64_t)err,
+                                 (uint64_t)(int64_t)id, (uint64_t)n)@SEMI@  /* Project Blacklist: deferred */"
+    DEPENDS "${COMPAT_DIR}/aio_defer.cpp")
+
 file(GLOB COMPAT_SOURCES CONFIGURE_DEPENDS "${COMPAT_DIR}/*.cpp" "${COMPAT_DIR}/*.c")
 
 # Read-only disc mounts and the EDAT cache location (src/compat/fs_guard.cpp,
@@ -458,6 +540,9 @@ else()
     set(FS_INJECT_FLAG "-include;${COMPAT_DIR}/fs_guard_inject.h")
 endif()
 set_source_files_properties("${PS3RECOMP_DIR}/runtime/ppu/ppu_fs.cpp" PROPERTIES
+    COMPILE_OPTIONS "${FS_INJECT_FLAG}")
+# ppu_fs.cpp is built from a patched copy (aio_defer above): it needs the same force-include.
+set_source_files_properties("${CMAKE_BINARY_DIR}/patched/ppu_fs.cpp" PROPERTIES
     COMPILE_OPTIONS "${FS_INJECT_FLAG}")
 # sys_fs.c is built inside the runtime library's directory scope.
 set_source_files_properties("${PS3RECOMP_DIR}/runtime/syscalls/sys_fs.c"
