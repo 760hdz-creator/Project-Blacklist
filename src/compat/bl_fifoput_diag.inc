@@ -1,0 +1,171 @@
+/* Project Blacklist diag: BLACKLIST_DIAG_FIFOPUT=1 counts NV4097 draw methods in SPU PUTs.
+ *
+ * Question it answers (STATE.md "[session D] MISSING NEAR GEOMETRY"): the Edge geometry jobs
+ * write their draw commands into reserved FIFO holes with MFC PUT/PUTL. Do they PUT any draws?
+ * Zero draws from the Edge image = the job culls everything (bad view/frustum inputs). Draws
+ * PUT but missing from RSX_DRAW_CSV = the hole/JUMP stitching drops them.
+ *
+ * #included at file scope of the patched spu_channels.c (before spu_mfc_release); the call
+ * bl_fifoput_note(ctx, v) runs before every MFC_Cmd reaches the DMA engine. The LS source bytes
+ * do not change by executing the command, so scanning before execution is exact.
+ *
+ * BLACKLIST_DIAG_FIFOPUT=1                      on, FIFO window 0x10000000 + 1 MB (the game's
+ *                                               MapEaIoAddress ea=0x10000000 io=0x0E000000)
+ * BLACKLIST_DIAG_FIFOPUT=<ea>:<size>[,<ea>:<size>...]   other windows (hex)
+ * Once per second: per SPU image id, PUTs and bytes into the windows and draw methods found
+ * there (0x1808 BEGIN_END with a non-zero argument, 0x1810 DRAW_ARRAYS, 0x1814 DRAW_INDEX_ARRAY,
+ * 0x1818 INLINE_ARRAY), plus the busiest 1 MB pages OUTSIDE the windows that contain draw-like
+ * words (in case the command buffer lives elsewhere).
+ */
+#include <time.h>
+
+#define BL_FP_IMAGES 24
+#define BL_FP_PAGES  32
+static int bl_fp_on = -1;
+static uint32_t bl_fp_win_lo[8], bl_fp_win_hi[8];
+static int bl_fp_nwin;
+static struct { volatile int id; volatile long long puts, bytes, draws, be, da, di, ia; } bl_fp_img[BL_FP_IMAGES];
+static struct { volatile uint32_t page; volatile long long draws; } bl_fp_page[BL_FP_PAGES];
+static volatile long long bl_fp_last_ms;
+
+static long long bl_fp_now_ms(void)
+{
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int bl_fp_slot(int id)
+{
+    for (int i = 0; i < BL_FP_IMAGES; i++) {
+        int cur = bl_fp_img[i].id;
+        if (cur == id + 1) return i;
+        if (cur == 0 && __sync_bool_compare_and_swap(&bl_fp_img[i].id, 0, id + 1)) return i;
+        if (bl_fp_img[i].id == id + 1) return i;
+    }
+    return BL_FP_IMAGES - 1;
+}
+
+static void bl_fp_init(void)
+{
+    const char* e = getenv("BLACKLIST_DIAG_FIFOPUT");
+    bl_fp_on = 0;
+    if (!e || !*e || !strcmp(e, "0")) return;
+    if (strchr(e, ':')) {
+        const char* p = e;
+        while (*p && bl_fp_nwin < 8) {
+            char* q;
+            unsigned long lo = strtoul(p, &q, 16), sz;
+            if (*q != ':') break;
+            sz = strtoul(q + 1, &q, 16);
+            bl_fp_win_lo[bl_fp_nwin] = (uint32_t)lo;
+            bl_fp_win_hi[bl_fp_nwin] = (uint32_t)(lo + sz);
+            bl_fp_nwin++;
+            p = (*q == ',') ? q + 1 : q;
+            if (!*q) break;
+        }
+    }
+    if (!bl_fp_nwin) { bl_fp_win_lo[0] = 0x10000000u; bl_fp_win_hi[0] = 0x10100000u; bl_fp_nwin = 1; }
+    for (int i = 0; i < bl_fp_nwin; i++)
+        fprintf(stderr, "[fifoput] window %d: EA 0x%08X..0x%08X\n", i, bl_fp_win_lo[i], bl_fp_win_hi[i]);
+    bl_fp_last_ms = bl_fp_now_ms();
+    bl_fp_on = 1;
+}
+
+static int bl_fp_in_win(uint32_t ea)
+{
+    for (int i = 0; i < bl_fp_nwin; i++)
+        if (ea >= bl_fp_win_lo[i] && ea < bl_fp_win_hi[i]) return 1;
+    return 0;
+}
+
+/* Count NV4097 draw-method headers in n bytes of big-endian LS data. */
+static void bl_fp_scan(const uint8_t* p, uint32_t n, long long c[4])
+{
+    for (uint32_t o = 0; o + 8 <= n; o += 4) {
+        const uint32_t w = ((uint32_t)p[o] << 24) | ((uint32_t)p[o + 1] << 16) | ((uint32_t)p[o + 2] << 8) | p[o + 3];
+        if ((w & 0xA0030003u) != 0) continue;            /* flags other than NI, subchannel bits 16-17, low bits */
+        const uint32_t count = (w >> 18) & 0x7FFu, method = w & 0x1FFCu, sub = (w >> 13) & 7u;
+        if (!count || sub != 0) continue;
+        if (method == 0x1808u) {
+            const uint32_t a = ((uint32_t)p[o + 4] << 24) | ((uint32_t)p[o + 5] << 16) | ((uint32_t)p[o + 6] << 8) | p[o + 7];
+            if (count == 1 && a != 0 && a <= 10u) c[0]++;    /* BEGIN_END(primitive 1..10) */
+        } else if (method == 0x1810u) c[1]++;
+        else if (method == 0x1814u) c[2]++;
+        else if (method == 0x1818u) c[3]++;
+    }
+}
+
+static void bl_fp_report(long long elapsed_ms)
+{
+    fprintf(stderr, "[fifoput] %.1f s:\n", elapsed_ms / 1000.0);
+    for (int i = 0; i < BL_FP_IMAGES; i++) {
+        if (!bl_fp_img[i].id || !bl_fp_img[i].puts) continue;
+        fprintf(stderr, "[fifoput]   img %d: %lld PUTs, %lld bytes into FIFO, draws %lld "
+                        "(begin_end %lld, draw_arrays %lld, draw_index %lld, inline %lld)\n",
+                bl_fp_img[i].id - 1, bl_fp_img[i].puts, bl_fp_img[i].bytes,
+                bl_fp_img[i].be + bl_fp_img[i].da + bl_fp_img[i].di + bl_fp_img[i].ia,
+                bl_fp_img[i].be, bl_fp_img[i].da, bl_fp_img[i].di, bl_fp_img[i].ia);
+        bl_fp_img[i].puts = bl_fp_img[i].bytes = 0;
+        bl_fp_img[i].be = bl_fp_img[i].da = bl_fp_img[i].di = bl_fp_img[i].ia = 0;
+    }
+    for (int i = 0; i < BL_FP_PAGES; i++) {
+        if (!bl_fp_page[i].draws) continue;
+        fprintf(stderr, "[fifoput]   outside windows: page 0x%08X has %lld draw-like words\n",
+                bl_fp_page[i].page << 20, bl_fp_page[i].draws);
+        bl_fp_page[i].draws = 0;
+    }
+}
+
+static void bl_fp_put(spu_context* ctx, uint32_t ea, uint32_t lsa, uint32_t size)
+{
+    if (!size || size > 0x4000u) return;
+    long long c[4] = {0, 0, 0, 0};
+    const uint32_t base = lsa & SPU_LS_MASK;
+    if (base + size > SPU_LS_SIZE) return;
+    bl_fp_scan(ctx->ls + base, size, c);
+    if (bl_fp_in_win(ea)) {
+        const int s = bl_fp_slot(ctx->image_id);
+        __sync_fetch_and_add(&bl_fp_img[s].puts, 1);
+        __sync_fetch_and_add(&bl_fp_img[s].bytes, (long long)size);
+        __sync_fetch_and_add(&bl_fp_img[s].be, c[0]);
+        __sync_fetch_and_add(&bl_fp_img[s].da, c[1]);
+        __sync_fetch_and_add(&bl_fp_img[s].di, c[2]);
+        __sync_fetch_and_add(&bl_fp_img[s].ia, c[3]);
+    } else if (c[0] + c[1] + c[2] + c[3]) {
+        const uint32_t pg = ea >> 20;
+        for (int i = 0; i < BL_FP_PAGES; i++) {
+            if (bl_fp_page[i].page == pg && bl_fp_page[i].draws) {
+                __sync_fetch_and_add(&bl_fp_page[i].draws, c[0] + c[1] + c[2] + c[3]); break; }
+            if (!bl_fp_page[i].draws) {
+                bl_fp_page[i].page = pg;
+                __sync_fetch_and_add(&bl_fp_page[i].draws, c[0] + c[1] + c[2] + c[3]); break; }
+        }
+    }
+}
+
+static void bl_fifoput_note(spu_context* ctx, uint32_t cmd)
+{
+    if (bl_fp_on < 0) bl_fp_init();
+    if (!bl_fp_on) return;
+    const uint32_t op = cmd & 0xFFu;
+    if (op == MFC_PUT_CMD || op == MFC_PUTB_CMD || op == MFC_PUTF_CMD) {
+        bl_fp_put(ctx, ctx->mfc_eal, ctx->mfc_lsa, ctx->mfc_size);
+    } else if (op == MFC_PUTL_CMD || op == MFC_PUTLB_CMD || op == MFC_PUTLF_CMD) {
+        /* list at LS mfc_eal (8-byte elements: u32 stall|size, u32 EAL), data from mfc_lsa */
+        uint32_t lsa = ctx->mfc_lsa, list = ctx->mfc_eal & SPU_LS_MASK;
+        for (uint32_t i = 0; i < ctx->mfc_size / 8u && i < 2048u; i++) {
+            const uint8_t* e = ctx->ls + ((list + i * 8u) & SPU_LS_MASK);
+            const uint32_t sz = (((uint32_t)e[2] << 8) | e[3]) & 0x7FFFu;
+            const uint32_t eal = ((uint32_t)e[4] << 24) | ((uint32_t)e[5] << 16) | ((uint32_t)e[6] << 8) | e[7];
+            bl_fp_put(ctx, eal, lsa, sz);
+            lsa += sz;
+            if (sz >= 16u) lsa = (lsa + 15u) & ~15u;
+        }
+    } else {
+        return;
+    }
+    const long long now = bl_fp_now_ms(), last = bl_fp_last_ms;
+    if (now - last >= 1000 && __sync_bool_compare_and_swap(&bl_fp_last_ms, last, now))
+        bl_fp_report(now - last);
+}
