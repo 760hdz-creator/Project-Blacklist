@@ -174,6 +174,35 @@ def nid_of(name):
     return struct.unpack("<I", hashlib.sha1(name.encode() + NID_SUFFIX).digest()[:4])[0]
 
 
+_HASHED = None
+
+
+def hashed_nid_names():
+    """NID -> name for every identifier found in RPCS3's binary (tools/rpcs3/rpcs3.exe, if
+    present), the ps3recomp sources and src/compat, plus the cellSpursJq API names. NIDs are
+    sha1(name + suffix)[:4], so a hash match names an import the generated table lacks."""
+    global _HASHED
+    if _HASHED is not None:
+        return _HASHED
+    ident = re.compile(rb"[A-Za-z_][A-Za-z0-9_]{2,80}")
+    cands = set(jq_candidate_names())
+    exe = os.path.join(ROOT, "tools", "rpcs3", "rpcs3.exe")
+    if os.path.exists(exe):
+        cands.update(m.group().decode() for m in ident.finditer(open(exe, "rb").read()))
+    for top in (os.path.join(ROOT, "external", "ps3recomp"), os.path.join(ROOT, "src", "compat")):
+        for root, _, files in os.walk(top):
+            for f in files:
+                if f.endswith((".c", ".h", ".cpp", ".inc", ".json", ".md", ".py", ".txt")):
+                    try:
+                        cands.update(m.group().decode() for m in ident.finditer(open(os.path.join(root, f), "rb").read()))
+                    except OSError:
+                        pass
+    _HASHED = {}
+    for c in cands:
+        _HASHED.setdefault(nid_of(c), c)
+    return _HASHED
+
+
 def jq_candidate_names():
     """Public cellSpursJq API names (SDK naming scheme). Export NIDs are matched by hashing."""
     objs = ("JobQueue", "JobQueuePort", "JobQueuePort2", "JobQueueAttribute", "JobQueueSemaphore")
@@ -283,7 +312,7 @@ def build_prx(gen_prx, out_prx, hle_names):
                 put(code, f"{lib}:{nid:#010x}", "strong", "prx_export",
                     f"{mod} export {lib} NID {nid:#010x} (descriptor {desc:08X}), name unknown")
         for a, nid in stubs.items():
-            nm = hle_names.get(nid)
+            nm = hle_names.get(nid) or hashed_nid_names().get(nid)
             put(a, nm or f"nid:{nid:#010x}", "strong", "prx_import",
                 f"{mod} import stub, ps3_hle_call({nid:#010x})" + (f" = {nm}" if nm else ""))
         # call graph from bl inside the image
@@ -742,18 +771,30 @@ class Builder:
 
     # -- strong sources
     def name_imports(self):
-        for fa, nid in self.stubs.items():
+        hashed = 0
+
+        def nid_name(nid, lib):
+            nonlocal hashed
             nm = self.nid_names.get(nid)
+            if nm:
+                return nm, ""
+            nm = hashed_nid_names().get(nid)
+            if nm:
+                hashed += 1
+                return nm, f"; name by hash match (not in ppu_hle_nids.cpp)"
+            return f"{lib}:{nid:#010x}", ""
+
+        for fa, nid in self.stubs.items():
             lib = self.imports.get(fa, ("?",))[0]
-            if nm is None:
-                nm = f"{lib}:{nid:#010x}"
-            self.put(fa, nm, "strong", "import", f"import stub, NID {nid:#010x}, library {lib}")
+            nm, how = nid_name(nid, lib)
+            self.put(fa, nm, "strong", "import", f"import stub, NID {nid:#010x}, library {lib}{how}")
             self.stats["import"] += 1
         for fa, (lib, nid) in self.imports.items():
             if fa not in self.stubs:
-                nm = self.nid_names.get(nid, f"{lib}:{nid:#010x}")
-                if self.put(fa, nm, "strong", "import", f"EBOOT.imports.json stub, NID {nid:#010x}, library {lib}"):
+                nm, how = nid_name(nid, lib)
+                if self.put(fa, nm, "strong", "import", f"EBOOT.imports.json stub, NID {nid:#010x}, library {lib}{how}"):
                     self.stats["import"] += 1
+        print(f"[sym] imports named by NID hash (missing from the generated table): {hashed}", file=sys.stderr)
 
     def name_syscalls(self, small_only):
         for fa, scs in self.syscalls.items():

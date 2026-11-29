@@ -37,7 +37,7 @@ A weaker source never replaces a stronger one.
 
 | confidence | source | rule |
 |---|---|---|
-| strong | `import` | lifted import stub (`ps3_hle_call(nid)`), NID name |
+| strong | `import` | lifted import stub (`ps3_hle_call(nid)`), NID name from `ppu_hle_nids.cpp`, else by hash: NID = sha1(name + suffix)[:4] over every identifier in `tools/rpcs3/rpcs3.exe` (if present), the ps3recomp sources and `src/compat`. All 380 EBOOT imports are named (119 by hash, e.g. sys_net socket API, cellHttp, cellFiber, cellSysutilAvconfExt) |
 | strong | `pattern` | compiler `_savegpr0_N`/`_restgpr0_N`/`_savefpr_N`... helpers (excluded from call-graph rules) |
 | strong | `native_table` | `{char* name, OPD*, 0}` member-pointer tables: `intUObjectexecX` -> `UObject::execX` |
 | strong | `rtti` | typeinfo name -> typeinfo -> vtable `{typeinfo, 0, slots...}` (SNC layout); `Class::vfN`; functions in >12 vtables (pure virtual) skipped |
