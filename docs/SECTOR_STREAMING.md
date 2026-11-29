@@ -1,0 +1,147 @@
+# Level stream (.asstrm) chain: static map (terminal A, 2026-11-29)
+
+Offline analysis of EBOOT.elf (BLUS31025 v01.00). Addresses are guest EAs. The helper is
+`scripts/dis_ppu.py` (run from the repo root with .venv; capstone + out/symbols/symbols.json): `dis_ppu.py ADDR` disassembles one
+function with string, TOC and call notes, `-x ADDR` lists bl callers and data words, `-r ADDR` lists code
+refs (lis + addi), and `-s TEXT` finds strings.
+
+## 1. Which channel the stream reads use (correction)
+
+The TexStreamThread body reads the .asstrm through an FArchive (archive vf21 Seek, then vf3 Serialize).
+The archive is a CompMemArc over a GFileManager reader. The open-time header read was a plain
+`cellFsRead`, so the reads most likely stay plain `cellFsLseek` + `cellFsRead`. Not proven: the reader under
+the CompMemArc could still be backed by AsynchDevice, and the .ass files from the same GFileManager went
+entirely through AIO. What the logs do show:
+- AIO reads are logged without a cap, and the .asstrm fds have 0 of them.
+- Plain reads after the first one are not logged.
+
+Upstream `ppu_fs.cpp` (~583) prints a plain read only in these cases:
+- one of the first 50 reads,
+- the first read on an fd,
+- `FS_READ_ALL=1` is set.
+
+So the later reads on the .asstrm fd are **invisible** in every log so far (fb_run62, fb_run63). The
+statement "the .asstrm gets only its 57 KB header" is **unproven**.
+
+The fb_run63 attribution of AIO reads to paths (fd reuse tracked by open order) gives:
+- Blacklist.asstrm, menu.asstrm and S_AFB_Global_00_strm_m.asstrm each show 1 plain read (57344 B, magic
+  "EPCK") and 0 AIO reads.
+- The earlier note "fd 13 Blacklist.asstrm: 808 AIO reads" was fd reuse by the animation bundles.
+
+The decisive check needs no rebuild: `PS3_FSLOG_READS=<fd of S_AFB_Global_00_strm_m.asstrm>` (fd 14 in
+fb_run62 and fb_run63). It prints one `[fsread] fd= want= got= pos=` line per plain read on that fd.
+
+fd numbers depend on open order, which changes with AIO deferral. Fallbacks:
+- `FS_READ_ALL=1 FS_READ_PATH=1` labels every plain read with its path. Volume is unknown: `PS3_LOG_FIRST`
+  stops counting at 50, so the missing `read summary` line says nothing about how many reads happened.
+- Keep `PS3_FSLOG=1`, so the AIO channel stays covered.
+
+## 2. Path and reader
+
+- `001E67B8` builds `UMDs\PS3\<level>[_m].ass` (via `001E6644`: `UMDs\` + name + `_m` + `.ass`), then the
+  same path + `trm` (string 0x19FD948) = `.asstrm`.
+  - The .ass path goes to GFileManager (TOC 0x1FF6194) vf5 = CreateFileReader, wrapped in CompMemArc, and
+    is loaded by `001E59C0` into the stream database.
+  - The .asstrm path goes to `00BBACC8`, which copies it to db+0x242 (char[128]).
+  - The stream database singleton is at [0x2002FA8] (`00BBB114`). Its ctor is `00BB7FD8` (vtable
+    0x1DC7948; tables "AmbientStreamInfo / StreamInfo / GeometryInfo / GeomUsage / MeshInfo / TextureInfo
+    / TextureMipsAtlas / EdgeCullInfo").
+- The stream IO callback table is installed by `001E86E8` -> `00BF1838` -> `00BCBA60` into
+  [0x20030C0..0x20030D0]:
+  - +0 seek = `001E7F58` (archive vf21),
+  - +4 read = `001E7F88` (archive vf3 = Serialize),
+  - +8 close = `001E7D28`,
+  - +0xC = `001EC328`,
+  - +0x10 = `001E7FB8`.
+- The open callback `001E7E50` calls CreateFileReader(path, 0x11040 or 0x411040). When `0019202C` sees a
+  compressed (EPCK) file, it wraps the reader in a 0x5C-byte CompMemArc (`0019200C`). That is the 57344-B
+  header read seen at open time.
+
+## 3. Request pipeline (LEAD::Stream, obj = r24/r27; created by `00BC8A90`)
+
+- Init (`00BC8A90`):
+  - obj+0x9C = 0x2800000 (40 MB in-flight byte budget), +0xA8 = 1 (enabled), +0xA9 = 0 (not paused).
+  - [0x21EA228] = 1000 / timebase_freq (ms per tick). Runtime mftb and sys_time_get_timebase_frequency
+    both use 79.8 MHz, so they agree.
+  - Once ([0x20030D4] == 0): cellSyncLFQueueInitialize(q = [0x21EA7C0], buf = 0x21EA2B7 & ~0x7F, size 16,
+    depth 64, dir 3).
+  - Then a HAL_Thread "TexStreamThread" (`00BAB6D0` + `00BD10A0`, prio 0x4E2, stack 256 KB), body `00BCBAA0`,
+    object stored at [0x20030D4].
+  - In fb_run63 the `[cellSync] LFQueueInitialize(size=16, depth=64, dir=3)` line comes right after the
+    S_AFB .asstrm open.
+- Frame tick `00BCB550` (from `00BD6254`, render frame):
+  `00BCB358` (completions) -> `00BCAEB0` -> `00BC8E0C` -> `00BC8F70` -> **if byte obj+0xA9 == 0**:
+  pusher `00BCAAC8` -> `00BCA880`.
+- Pusher `00BCAAC8`, for each request in obj+0x2C[0..obj+0x30), within a 1.5 ms mftb budget per call.
+  A request is skipped when any of these holds:
+  - item+0x1C != 0 (already in flight),
+  - item+0x30 != 0 (cancelled),
+  - obj+0x98 + desc+0x28 > obj+0x9C (budget full),
+  - obj+0x50 == 0 (no free done-slot).
+
+  For a request that passes:
+  - Allocate or look up the destination buffer and store it at item+0x28 (`00BB3DCC`, [0x20033EC] lwmutex
+    path). If this yields 0, the request is not pushed.
+  - Take a done-slot -> item+0x1C, slot+4 = 0. obj+0x98 += size, item+0x33 = 1.
+  - **Non-blocking** `_cellSyncLFQueuePushBody(q, &item, 0)` at `00BCAD6C` (return value ignored,
+    lr 0x00BCAD70).
+  - After at least one push: state [0x21EA7C4] = 1, then [0x20030D4]->vf4 = wake.
+- Wake (HAL_Thread vf4 `00BD12F0`): sys_event_queue_drain(obj+0xAC "done" queue), then
+  sys_event_port_send(obj+0xA4).
+  - HAL loop `00BD357C`: receive(obj+0xA0, size-1 queue) -> body -> send(obj+0xB0).
+  - Exit flag obj+0xB4.
+- Body `00BCBAA0`, a loop:
+  - If state [0x21EA7C4] is 0 or 2, return.
+  - sys_timer_usleep(1).
+  - **Non-blocking** `_cellSyncLFQueuePopBody(q, sp+0x70, 0)` (lr 0x00BCBAF4). If it fails, set state = 0
+    and return.
+  - If item+0x31 == 0, item+0x30 == 0 and the item+0x28 destination is not 0:
+    - seek(item+0x20 archive, desc+0x24),
+    - read(archive, item+0x28 dest, desc+0x28),
+    - *(item+0x1C)+4 = 1 (done),
+    - item+0x33 = 0.
+- Pause: `UGameEngine::LoadMap` (vf155 `003CD1A8`) sets +0xA9 = 1 at `003CD984` and clears it at
+  `003CF0AC`. The only exit between the two is `003CDE10` (package load failed, return 0), which leaves
+  streaming paused. S_AFB loads, so this path is not the bug.
+- Shutdown/flush `00BC92EC`: state 1 -> 2, then wait for 0.
+
+## 4. Static verdicts
+
+- LFQueue: the shim (`src/compat/hle_shims.cpp`) maps both non-blocking calls onto upstream TryPush/TryPop
+  with BUSY retried. AGAIN is returned only for FULL or EMPTY. Element 16 B, depth 64. Both ends go through
+  the shim. No static bug found.
+- Timing budget and timebase are consistent. The wake/receive event plumbing is consistent. The pause flag
+  is cleared on the success path.
+- Latent race (also present on hardware): the body sets state = 0 **unconditionally** after an empty pop
+  (`00BCBB94`). A push that lands between that TryPop and the store has its state = 1 overwritten. The
+  queued wake then runs the body, which sees state 0 and returns without popping. Those items stay queued,
+  marked in flight, and hold budget (+0x98) until a later push sets state = 1 again. Without new pushes
+  (budget full, or no new requests), streaming stops for good. It cannot block the very first batch: state
+  starts at 0 and the thread is idle. If a run shows a few reads that then stop, suspect this race.
+
+Closed static checks:
+- HAL_Thread vtable stored after thread create (`00BC8D9C` after `00BC8D8C`): the base vtable 0x1DC7DF8
+  and the derived 0x1DC7CF4 differ only at vf0/vf1 (dtor). vf9 (+0x24, first call in the loop) and vf10
+  (+0x28) are identical, so this race is harmless.
+- Enable bit +0xA8: the second writer `001EEB14` (toggle) is only the `l3d-streaming` console command
+  (`001EE898`). The normal path writes 1 (`001EE7D8` forcestream(1,0)).
+- The tick object (render client+0x40 ->+0xC) and the setters' object ([0x20030BC]->+0xC, the l3d engine
+  singleton, created once at `00BC1200`, ctor `00BC0FB0` builds LEAD::Stream) are very likely the same.
+  Not proven. When LoadMap runs before the engine exists, the pause store goes to guest 0xA9 and is
+  harmless.
+
+## 5. Run recipe for terminal B (no rebuild; exe relinked with BLACKLIST_DIAG_LFQ)
+
+fb_run65 env = fb_run64 env (keeps `PS3_FSLOG=1`) + `BLACKLIST_DIAG_LFQ=1 PS3_FSLOG_READS=14`. Check in the log that fd 14 is
+`S_AFB_Global_00_strm_m.asstrm`.
+
+The TexStream queue is the `[lfq-diag]` line with push lr 0x00BCAD70 / pop lr 0x00BCBAF4.
+
+| push ok | pop ok | `[fsread] fd=14` | meaning / next |
+|---|---|---|---|
+| 0 | 0 | none | no requests reach the pusher: request build (`00BC8F70`, StreamNode `00BCA254`, desc table from the .ass), or obj+0xA9 stuck at 1 / budget full. Next: dump obj+0x30/+0x50/+0x98/+0xA9 per tick. |
+| >0 | 0 | none | the thread never pops: wake / HAL event (vf4 `00BD12F0`, queue at obj+0xA0) or state [0x21EA7C4]. |
+| >0 | >0 | none | the body skips items (+0x31/+0x30/+0x28) or the archive at item+0x20 is not fd 14. |
+| >0 | >0 | many | streaming works. The missing near world is downstream (decode of the streamed data, Edge submit). |
+| few, then flat | few | few | state-clobber race in section 4. |
+| >0 | >0 | none, but `[fs] aio read` lines on the .asstrm fd | the reads go through AsynchDevice. Re-check the AIO completion path (aio_defer) for this fd. |
