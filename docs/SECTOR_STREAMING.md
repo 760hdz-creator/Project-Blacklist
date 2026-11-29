@@ -145,3 +145,40 @@ The TexStream queue is the `[lfq-diag]` line with push lr 0x00BCAD70 / pop lr 0x
 | >0 | >0 | many | streaming works. The missing near world is downstream (decode of the streamed data, Edge submit). |
 | few, then flat | few | few | state-clobber race in section 4. |
 | >0 | >0 | none, but `[fs] aio read` lines on the .asstrm fd | the reads go through AsynchDevice. Re-check the AIO completion path (aio_defer) for this fd. |
+
+## 6. Thrash analysis (after fb_run66: 38,475 reads, 3.3 GB, only 30.2 MB unique)
+
+Object: stream = [[0x20030BC]+0xC]. [0x20030BC] is the l3d engine singleton (`00BC1200`).
+
+**Skip and requeue fields.**
+- The pusher skips a request when item+0x1C != 0 (it holds a done-slot: in flight or loaded) or
+  item+0x30 != 0 (evicted or cancelled).
+- The thread marks completion with *(item+0x1C)+4 = 1 (`00BCBB84`) and item+0x33 = 0.
+- Tick `00BC9950` releases a request:
+  - sets item+0x1C = 0 (`00BC9AE0`),
+  - returns the slot to obj+0x4C,
+  - subtracts its size from obj+0x98 (`00BC9B6C`/`00BC9BE8`).
+  - After that, the pusher can push the request again.
+- Evictor `00BCA910` (called from the pusher when obj+0x98 + pending > obj+0x9C) sets item+0x30 = 1
+  (`00BCAA54`) on lower-priority items (float item+0x18).
+  - Owners with byte +0x6A set (per-tick "wanted" mark, `00BCB4E0` in `00BCB358`) are protected unless
+    they lose on priority.
+  - The state field item+0x10 in `00BC9950` is not fully traced.
+
+**Budget obj+0x9C is recomputed every tick by `00BCAEB0`. It is not a fixed pool.**
+- free = gmm+0x14 - 7 MB + obj+0xA4.
+  - gmm = [0x20033EC] = GraphicsMemoryMan, built at `00BDCC18` from cellGcmGetConfiguration (localSize - 0x10000).
+  - +0x14 = free RSX-local bytes as the game counts them. Alloc `00BE59D0` and free `00BE5934` adjust it
+    at once; it is not gated by an RSX label.
+- threshold = 12 MB + 18 MB * f.
+  - f = clamp((7 MB - v) / 7 MB, 0, 1), from `00BD92F8`.
+  - v = [[0x21F1D24]+0x14] - [0x21F1D08] (gmm allocator 0x21F1BFC).
+- If free < threshold: obj+0x9C = max(0, obj+0x98 - deficit), then evict (`00BCADC8`).
+- If surplus > 1 MB: obj+0x9C = min(obj+0x98 + surplus, [0x1ABE270] = 40 MB).
+- The runtime reports the retail localSize 0x0F900000 (cellGcmSys.c:596), so the budget only collapses
+  when the game's own RSX-local accounting runs low. That points to a leak or a large allocation, e.g.
+  session A's ZETA TABLE leak.
+
+**fb_run67 measurements:**
+- Per second: obj+0x98, obj+0x9C, gmm+0x14, [0x21F1D08], [[0x21F1D24]+0x14].
+- A write watch on gmm+0x14 (with lr) to see who allocates.
