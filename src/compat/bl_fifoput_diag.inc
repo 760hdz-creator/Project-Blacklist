@@ -80,20 +80,36 @@ static int bl_fp_in_win(uint32_t ea)
     return 0;
 }
 
-/* Count NV4097 draw-method headers in n bytes of big-endian LS data. */
+static uint32_t bl_fp_be32(const uint8_t* p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+/* Count NV4097 draw methods in n bytes of big-endian LS data, walking it as a command stream:
+ * a header (count << 18 | subchannel << 13 | method, bit 30 = non-increment) is followed by
+ * `count` argument words, which are skipped so an argument equal to 0x1808 is not taken for a
+ * method. JUMP (0x20000000 old form, low bits 01 new form), CALL (low bits 10) and RETURN
+ * (0x00020000) are one word. A word that is none of these resyncs one word on. */
 static void bl_fp_scan(const uint8_t* p, uint32_t n, long long c[4])
 {
-    for (uint32_t o = 0; o + 8 <= n; o += 4) {
-        const uint32_t w = ((uint32_t)p[o] << 24) | ((uint32_t)p[o + 1] << 16) | ((uint32_t)p[o + 2] << 8) | p[o + 3];
-        if ((w & 0xA0030003u) != 0) continue;            /* flags other than NI, subchannel bits 16-17, low bits */
-        const uint32_t count = (w >> 18) & 0x7FFu, method = w & 0x1FFCu, sub = (w >> 13) & 7u;
-        if (!count || sub != 0) continue;
+    uint32_t o = 0;
+    while (o + 4 <= n) {
+        const uint32_t w = bl_fp_be32(p + o);
+        if ((w & 0xE0000003u) == 0x20000000u || (w & 3u) == 1u || (w & 3u) == 2u || w == 0x00020000u) {
+            o += 4;                                         /* JUMP / CALL / RETURN */
+            continue;
+        }
+        if ((w & 0xA0030003u) != 0) { o += 4; continue; }   /* not a method header: resync */
+        const uint32_t count = (w >> 18) & 0x7FFu, method = w & 0x1FFCu;
+        if (!count) { o += 4; continue; }                   /* NOP-like / padding */
+        const uint32_t args = o + 4;
         if (method == 0x1808u) {
-            const uint32_t a = ((uint32_t)p[o + 4] << 24) | ((uint32_t)p[o + 5] << 16) | ((uint32_t)p[o + 6] << 8) | p[o + 7];
-            if (count == 1 && a != 0 && a <= 10u) c[0]++;    /* BEGIN_END(primitive 1..10) */
+            /* BEGIN_END(primitive 1..10) starts a draw; BEGIN_END(0) ends it */
+            if (args + 4 <= n) { const uint32_t a = bl_fp_be32(p + args); if (a && a <= 10u) c[0]++; }
         } else if (method == 0x1810u) c[1]++;
         else if (method == 0x1814u) c[2]++;
         else if (method == 0x1818u) c[3]++;
+        o = args + count * 4u;
     }
 }
 
