@@ -26,7 +26,7 @@ cmake --build build/fp_check
 
 ```
 py=.venv/Scripts/python
-# stage 1: synthetic single-op programs (acceptance suite)
+# stage 1: synthetic opcode and flow-control programs (acceptance suite)
 $py tools/fp_check/fpref.py synth --out out/fp_check/synth
 build/fp_check/fp_harness.exe out/fp_check/synth
 $py tools/fp_check/fpref.py check out/fp_check/synth
@@ -51,7 +51,7 @@ the default models NV40 register aliasing (h(2n)/h(2n+1) are the fp16 halves of 
 
 Inputs: COL0/COL1/FOG/TEX0-7 random per case, TEX8/9 zero, WPOS = pixel centre.
 Textures: 16 units of 4x4 RGBA32F, one mip, point sampling, clamp. Not modelled
-(counted as unsupported): flow control (IFE/LOOP/REP/CAL/RET/BRK), DDX/DDY, LIT/LIF,
+(counted as unsupported): CAL, some indexed loop inputs (see the spec), DDX/DDY, LIT/LIF,
 POW, PKG/UPG, TEXBEM/TXPBEM. Cube/3D/shadow/gamma/unnormalised textures are treated as 2D.
 Tolerance: 1e-5, or 2e-3 when a program touches fp16 registers or transcendentals.
 Results whose only differences are NaN/Inf are reported separately (the backend zeroes

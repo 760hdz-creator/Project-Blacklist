@@ -53,3 +53,74 @@ REFL = reflect(a, b); SFL = 0, STR = 1; Sxx compares give 1.0/0.0;
 PK2/UP2 = packHalf2x16 / unpackHalf2x16 (x in the low half; PK2 truncates non-fp16 inputs),
 PKB/UPB = unorm4x8, PK4/UP4 = snorm4x8, PK16/UP16 = unorm2x16 (.xyxy);
 TEX/TXP(divide by w)/TXL/TXB/TXD; exp_tex = 2x-1. FENCT/FENCB: no data effect.
+
+## Flow control
+
+Flow sources below are pinned to RPCS3 revision
+`37ef930888784724fbf59a77efe4139c2ef523af`. The decompiler and GLSL
+interpreter disagree on noncanonical loop fields. For trip counts, fpref
+follows the GLSL interpreter.
+
+- **Decode.** Combine OPDEST bits 24–29 with SRC1 bit 31 as opcode bit 6.
+  BRK, CAL, IFE, LOOP, REP, RET are 0x40–0x45 respectively. These opcodes
+  have no ordinary operands or inline literal, even if an overlaid source
+  field looks like CONST. Sources: `RSXFragmentProgram.h` OPDEST/SRC1
+  lines 35–49, 98–130; `Assembler/FPOpcodes.h` opcode enum lines 73–78;
+  `Assembler/FPOpcodes.cpp` `get_operand_count` lines 131–140;
+  `Assembler/FPToCFG.cpp` `deconstruct_fragment_program` lines 155–173,
+  187–265.
+- **Predicate.** SRC0 bit 31 selects CC0/CC1. Swizzle all four components
+  with SRC0 bits 21–28 and take **any** passing component against zero.
+  The exec bits 18–20 mean LT, EQ, GT; zero is never, seven is always,
+  and LT|GT uses not-equal (including NaN). Sources:
+  `GLSLInterpreter/FragmentInterpreter.glsl` `read_cond`, `decode_cond`,
+  `check_cond` lines 267–305; `FragmentProgramDecompiler.cpp`
+  `GetRawCond` and `GetCond` lines 457–502.
+- **IFE and nesting.** SRC1 low 31 bits is the ELSE word offset; SRC2 is
+  the ENDIF word offset. Both are absolute from program start. An
+  instruction slot is four words, including each inline-literal slot in
+  the calculation. True executes the region before ELSE and skips ELSE;
+  false starts at ELSE. ELSE equal to ENDIF means no else body.
+  `FragmentInterpreter.glsl` `main` lines 580–591, 627–645 implements the
+  basic transfers. `FPToCFG.cpp` `deconstruct_fragment_program` lines
+  112–137, 203–253 and `FragmentProgramDecompiler.cpp` `Decompile` lines
+  1448–1517 describe nested regions and shared merges. fpref uses nested
+  regions because the GLSL interpreter has only one pending ELSE trap
+  and one loop state (lines 173–179). Non-contiguous or misaligned
+  targets, jumps into literals, and targets outside the current region
+  raise `Unsupported`.
+- **LOOP/REP.** SRC1 bits 2–9 are the exclusive end, 10–17 the initial
+  counter, and 19–26 the increment. SRC2 is the end-of-loop word offset.
+  Test the predicate once on entry. In the GLSL interpreter both opcodes
+  run the body for `range(init, end, max(unsigned_increment, 1))`.
+  A false predicate or an empty range skips the body. Sources:
+  `RSXFragmentProgram.h` SRC1/SRC2 lines 122–137;
+  `FragmentInterpreter.glsl` `main` lines 592–603, 646–667.
+  `FragmentProgramDecompiler.cpp` `Decompile` lines 1578–1588 instead
+  emits a zero-based loop up to `rep_count` and prints init and the
+  sign-extended increment only in a comment.
+- **Indexed input.** SRC2 bits 19–29 supply the base texture coordinate
+  and bit 30 enables indexing. Outside a loop the base maps to TEX0–9
+  starting at the encoded offset. Within a loop, RPCS3's decompiler adds
+  its loop index to the encoded offset. The indexed loader returns
+  (0,0,0,1) outside TEX0–9. fpref supports dynamic indexing in one loop
+  when init is zero and the effective step is one. The GLSL interpreter
+  does not implement indexed input in `read_src` (lines 209–231).
+  Nested, noncanonical, and perspective-correct indexed loop reads
+  raise `Unsupported`. Sources: `RSXFragmentProgram.h` SRC2 lines
+  139–152; `FragmentProgramDecompiler.cpp` `GetSRC` lines 615–634,
+  728–749 and `BuildCode` lines 1131–1150.
+- **BRK, RET, CAL and END.** A passing BRK exits the nearest enclosing
+  loop; outside one it has no effect (the RPCS3 decompiler logs it).
+  A passing RET terminates the top-level program. CAL remains
+  `Unsupported`, so there is no subroutine return in fpref. END is
+  OPDEST bit 0. An executed END instruction terminates the program
+  after its effects even inside a branch or loop; a skipped END is
+  never executed. The first physical END bounds decoding. fpref allows
+  a structured merge at the end of that decoded stream, as in the CFG.
+  Sources: `FragmentInterpreter.glsl` `main` lines 580–583, 613–626,
+  668–679; `FragmentProgramDecompiler.cpp` `AddFlowOp` lines 232–250
+  and `Decompile` lines 1562–1568, 1590–1592; `FPToCFG.cpp`
+  `deconstruct_fragment_program` lines 163–164, 189–202, 231–235,
+  238–253. Excessive nesting or execution raises `Unsupported` to
+  bound reference runtime.

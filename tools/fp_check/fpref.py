@@ -186,7 +186,8 @@ class Insn:
 
 
 def has_const(w):
-    return any(bf(x, 0, 2) == 2 for x in (w[1], w[2], w[3]))
+    # A flow instruction overlays the source fields with control data.
+    return not bf(w[2], 31, 1) and any(bf(x, 0, 2) == 2 for x in w[1:])
 
 
 def decode(b: bytes):
@@ -288,7 +289,7 @@ class Machine:
     def H(self):
         return [self.get(1, i) for i in range(96)]
 
-    def read_src(self, ins, s: Src):
+    def read_src(self, ins, s: Src, loops):
         if s.type == 0:
             v = self.get(s.fp16, s.idx)
             prec = s.prec
@@ -296,14 +297,23 @@ class Machine:
                 prec = 0
         elif s.type == 1:
             i = ins.input_index()
-            if i >= len(INPUT_NAMES) or INPUT_NAMES[i] not in self.inputs:
+            if ins.use_index and loops:
+                if len(loops) != 1 or loops[-1] is None:
+                    raise Unsupported("ambiguous loop counter for indexed input")
+                if ins.persp:
+                    raise Unsupported("perspective-correct indexed loop input")
+                i += loops[-1]
+            if ins.use_index and loops and i >= 14:
+                v = [0.0, 0.0, 0.0, 1.0]
+            elif i >= len(INPUT_NAMES) or INPUT_NAMES[i] not in self.inputs:
                 raise Unsupported(f"input {i}")
-            v = list(self.inputs[INPUT_NAMES[i]])
+            else:
+                v = list(self.inputs[INPUT_NAMES[i]])
             prec = s.prec
             if i in (1, 2):           # COL0/COL1: saturated on read, precision forced REAL
                 v = [min(max(x, 0.0), 1.0) for x in v]
                 prec = 0
-            elif i == 14:
+            elif i == 14 and not ins.use_index:
                 prec = 0
         elif s.type == 2:
             v = list(ins.const)
@@ -345,7 +355,7 @@ class Machine:
         y = min(max(int(math.floor(v * h)), 0), h - 1)
         return list(t[y][x])
 
-    def step(self, ins):
+    def step(self, ins, loops=()):
         name = ins.name
         self.ops_used.add(name)
         op = ins.op
@@ -357,7 +367,7 @@ class Machine:
 
         def S(i):
             if s[i] is None:
-                s[i] = self.read_src(ins, ins.src[i])
+                s[i] = self.read_src(ins, ins.src[i], loops)
             return s[i]
 
         if op == 0x12:                 # KIL
@@ -520,12 +530,91 @@ class Machine:
                     cc[k] = r[k]
 
 
+class BreakLoop(Exception):
+    pass
+
+
+def run_flow(m, prog):
+    """Execute structured regions using instruction indices mapped from word offsets."""
+    offsets = {}
+    word = 0
+    for pc, ins in enumerate(prog):
+        offsets[word] = pc
+        word += 8 if ins.const is not None else 4
+    offsets[word] = len(prog)
+    steps_left = 1_000_000
+
+    def target(word, first, limit):
+        pc = offsets.get(word)
+        if pc is None or not first <= pc <= limit:
+            raise Unsupported(f"invalid or non-structured flow target at word {word}")
+        return pc
+
+    def region(pc, limit, loops=(), depth=0):
+        nonlocal steps_left
+        if depth > 64:
+            raise Unsupported("flow nesting exceeds reference limit")
+        while pc < limit:
+            steps_left -= 1
+            if steps_left < 0:
+                raise Unsupported("flow execution exceeds reference step limit")
+            ins = prog[pc]
+            pc += 1
+            if ins.op not in FLOW:
+                m.step(ins, loops)
+                if ins.end:
+                    return True
+                continue
+
+            m.ops_used.add(ins.name)
+            if ins.name == "CAL":
+                raise Unsupported("CAL")
+            if ins.end:
+                return True
+            # RPCS3 uses notEqual for LT|GT (including unordered NaN).
+            if ins.exec_lt and ins.exec_gr and not ins.exec_eq:
+                taken = any(m.CC[ins.cond_reg][lane] != 0 for lane in ins.cond_swz)
+            else:
+                taken = any(m.cond(ins))
+            if ins.name == "RET":
+                if taken:
+                    return True
+            elif ins.name == "BRK":
+                if taken and loops:
+                    raise BreakLoop
+            else:
+                stop = target(ins.w[3], pc, limit)
+                if ins.name == "IFE":
+                    other = target(bf(ins.w[2], 0, 31), pc, stop)
+                    first, last = (pc, other) if taken else (other, stop)
+                    if region(first, last, loops, depth + 1):
+                        return True
+                elif taken and pc < stop:
+                    end = bf(ins.w[2], 2, 8)
+                    start = bf(ins.w[2], 10, 8)
+                    step = max(bf(ins.w[2], 19, 8), 1)
+                    try:
+                        for counter in range(start, end, step):
+                            index = counter if start == 0 and step == 1 else None
+                            if region(pc, stop, loops + (index,), depth + 1):
+                                return True
+                    except BreakLoop:
+                        pass
+                pc = stop
+        return False
+
+    region(0, len(prog))
+
+
 def run_program(prog, ctrl, inputs, textures):
     """Returns (color float4 or None if killed, depth or None, ops_used)."""
     m = Machine(inputs, textures)
     try:
-        for ins in prog:
-            m.step(ins)
+        if any(ins.op in FLOW for ins in prog):
+            run_flow(m, prog)
+        else:
+            for ins in prog:
+                m.step(ins)
     except Killed:
         return None, None, m.ops_used
     color = m.get(0, 0) if (ctrl & 0x40) else m.get(1, 0)
@@ -659,10 +748,18 @@ def enc_insn(op, dreg=0, dfp16=0, mask=0xF, attr=0, tex=0, sat=0, dprec=0, end=0
     w2 = s1 | (abs1 << 18) | (prec[0] << 19) | (prec[1] << 22) | (prec[2] << 25) | (scale << 28) | (((op >> 6) & 1) << 31)
     w3 = s2 | (abs2 << 18)
     b = b"".join(write_word(x & 0xFFFFFFFF) for x in (w0, w1, w2, w3))
-    if any(bf(x, 0, 2) == 2 for x in (w1, w2, w3)):
+    if has_const((w0, w1, w2, w3)):
         k = const or [0.0, 0.0, 0.0, 0.0]
         b += b"".join(write_word(bits32(x)) for x in k)
     return b
+
+
+def enc_flow(op, *, else_word=0, end_word=0, start=0, stop=0, step=1, **kwargs):
+    """Encode structured flow targets as absolute 32-bit word offsets."""
+    src1 = else_word if op == 0x42 else 0
+    if op in (0x43, 0x44):
+        src1 = (stop << 2) | (start << 10) | (step << 19)
+    return enc_insn(op, s1=src1, s2=end_word, **kwargs)
 
 
 def synth_programs(rng):
@@ -722,6 +819,22 @@ def synth_programs(rng):
     prog(LOADS + enc_insn(0x03, dreg=4, set_cond=1, no_dest=0, s0=enc_src(0, 1), s1=enc_src(2), const=[-0.5] * 4)
          + enc_insn(0x12, exec_bits=0b001, cond_swz=(0, 0, 0, 0)) + enc_insn(0x01, dreg=5, s0=enc_src(0, 2)),
          "KIL if cc.x < 0")
+    # Each flow fixture writes r5. Offsets include inline literal slots.
+    one = enc_insn(0x20, dreg=5)
+    zero = enc_insn(0x21, dreg=5)
+    add = enc_insn(0x03, dreg=5, s0=enc_src(0, 5), s1=enc_src(2), const=[2.0] * 4)
+    for pred, side in ((2, "then"), (4, "else")):
+        prog(enc_flow(0x42, else_word=8, end_word=12, exec_bits=pred) + one + zero,
+             f"IFE {side} path")
+    prog(enc_flow(0x42, else_word=16, end_word=20)
+         + enc_flow(0x42, else_word=12, end_word=16, exec_bits=0)
+         + zero + one + zero, "IFE nested")
+    for op in (0x43, 0x44):
+        prog(zero + enc_flow(op, end_word=16, stop=3) + add, f"{OPNAMES[op]} three iterations")
+    indexed_add = enc_insn(0x03, dreg=5, s0=enc_src(0, 5), s1=enc_src(1), s2=1 << 30)
+    prog(zero + enc_flow(0x43, end_word=12, stop=3) + indexed_add, "LOOP indexed TEX inputs")
+    prog(zero + enc_flow(0x43, end_word=28, stop=3) + add
+         + enc_flow(0x40) + add, "LOOP with BRK")
     return progs
 
 
