@@ -11,11 +11,15 @@ project(bl_shader_precompile C CXX)
 
 set(PS3RECOMP "${CMAKE_CURRENT_LIST_DIR}/../../external/ps3recomp")
 
-# Upstream's decompilers, compiled as-is (never edited, never copied).
+# Upstream's decompilers. The fragment one gets the game's fixes the same way the
+# root build applies them (src/compat/fp_decompiler/fp_patch.cmake, patched copy in
+# <build>/patched/), so AOT HLSL matches the runtime byte for byte.
+include("${CMAKE_CURRENT_LIST_DIR}/../../src/compat/fp_decompiler/fp_patch.cmake")
+bl_fp_patched_copy(FP_DECOMPILER_SRC "${PS3RECOMP}" "${CMAKE_BINARY_DIR}/patched")
 add_executable(bl_shader_precompile
     main.cpp
     "${PS3RECOMP}/libs/video/rsx_vp_decompiler.c"
-    "${PS3RECOMP}/libs/video/rsx_fp_decompiler.c")
+    "${FP_DECOMPILER_SRC}")
 target_include_directories(bl_shader_precompile PRIVATE
     "${PS3RECOMP}/include" "${PS3RECOMP}/libs/video")
 target_compile_features(bl_shader_precompile PRIVATE cxx_std_17)

@@ -17,6 +17,16 @@ Splinter Cell: Blacklist (PS3, BLUS31025 v01.00, FW 4.46) static recomp with ps3
   force-added), /userdata/, *.bin dumps such as recomp_spu_ls.bin.
 - Non-Claude terminals (E: GPT/Gemini) commit their own files the same way; the user relays their notes.
 
+## Terminal lanes (set 2026-11-29 on the user's request; each terminal names itself by letter)
+- Terminal A: offline static analysis of the S_AFB sector-streaming chain (LoadingFiber -> TexStreamThread ->
+  .asstrm reads), symbolize.py + lifted code. Never launches the game, never runs a full build.
+- Terminal B: the ONLY terminal that launches the game (one run at a time) and owns build/d3d12 relinks.
+  Live-draw renderer + runtime runs (fb_runN). Other terminals ask B for a run slot.
+- Terminal C: RSX fragment-program decompiler fixes from session E's FP checker findings (src/compat patches,
+  upstream untouched), verified with tools/fp_check. No full build; B relinks.
+- Terminal D: spare. Old session D work (symbols) is done.
+- Terminal E: Codex/GPT/Gemini terminal (tools, reviews); the user relays its notes.
+
 ## Layout
 - `game` -> junction to the dump folder holding PS3_GAME (ignored). Decrypted `game/PS3_GAME/USRDIR/EBOOT.elf`
   (RPCS3 `--decrypt`, portable RPCS3 in `tools/rpcs3`, ignored).
@@ -649,6 +659,27 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     Slot order when paused: terminal E's early boots (with BLACKLIST_AIO_SYNC=1) -> session A relink + ft_run8 -> fb_run64/65.
     Renderer status: alias-fmt (G-buffer depth), volume textures, zeta-as-colour verified and pushed; remaining black
     = missing near geometry = level sector streaming (game side), not the renderer.
+  - [terminal B] fb_run64 RESULT (2026-11-29, AIO_SYNC=1, frame 16064 in 720 s): lower half 5.8-6.0 at 13920-16080
+    (fb_run62 9.3, fb_run63 2.8). Side by side (frame 14400): fb_run63 faces ANOTHER direction (camera timing),
+    so its "darkening" is mostly view; fb_run64 = fb_run62's view (rock + grass present) but dimmer. fb_run62 ran an
+    older exe with heavy diag (EDGECULL/FIFOPUT/draw dumps) -> not a clean A/B either. Brightness is too
+    timing-dependent to blame aio_defer; deferral stays ON by default. Relinked 2026-11-29 with BLACKLIST_DIAG_LFQ.
+  - [terminal B] fb_run65 RESULT (defer on + BLACKLIST_DIAG_LFQ=1, frame 16064): the TexStream queue q=0x021EA700
+    (push lr 0x00BCAD70, pop lr 0x00BCBAF4) moves: push 14488/14488 ok, pop 17453 in / 14488 ok / 2965 AGAIN
+    (empty), count 0 at the end -> requests are NOT stranded in the LFQueue; every pushed item is popped. Never-pushed
+    queues 0x19502000/2380/2700 (adjacent, polled ~3790x) = Blacklist::DestructionThread (idle, not streaming).
+    0x1159F480 8 pushes / 8328 polls (lr 001E58D0 / 013AEB00), 0x02139900 never pushed (pop lr 00198B90).
+    fd 14 = S_AFB_Global_00_strm_m.asstrm again. fb_run66 = same + PS3_FSLOG_READS=14 (terminal A's ask).
+  - [terminal B] fb_run66 RESULT: THE .ASSTRM IS READ, AND THRASHES. 38,475 plain reads on fd 14 ([fsread] lines,
+    from log line 11786 to the end), 3,321.7 MB read, but only 30.2 MB unique (366 distinct chunks, 57-104 KB) of
+    75.6 MB: every chunk is re-read ~100-680 times (top: pos 49021730 x677, 4283213 x659, 49079074 x618). So
+    I/O works and the LFQueue works; the streamer loads chunks and does not keep/accept them, then re-requests.
+    Suspects: (a) stream pool / memory budget too small (what the game thinks it has: sys_memory_get_user_memory_size,
+    RSX local memory size, cellGcmGetConfiguration), so loaded chunks are evicted at once; (b) the post-read step
+    rejects the data (decompress/validate, or a completion flag the consumer never sees, e.g. an RSX upload fence/
+    label); (c) the request-done bookkeeping in TexStreamThread (00BCBAA0) is never marked, so the pusher 00BCAAC8
+    re-queues the same requests every tick. Next: what happens to a chunk after its read (terminal A static; B
+    can watch the destination buffer / done flag with PPU_WWATCH).
   - USER REPORT 2026-11-28: the cutscene STUTTERS (seen live on the 2nd monitor). Suspects: log spam
     (~1.6M stderr lines/run), PPM dumps, interpreted SPU code. Check with a clean run (no diag env) after the stall.
   - [session A] FRAME PACING (2026-11-28): src/compat/frametime.cpp, BLACKLIST_FRAMETIME="from,to" polls
@@ -837,6 +868,23 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     cellSync; correct only if every producer/consumer of that queue goes through the shim) or the stream
     thread itself. Next diag: per-queue push/pop counters in the LFQueue shim (q address, pushes, pops,
     blocking waits, once per 5 s) + the stream object's +0xA8/+0xAC/+0xB0 bytes (00304A10() singleton).
+  - [terminal A] .ASSTRM CHAIN, STATIC (2026-11-29, full map in docs/SECTOR_STREAMING.md, helper scripts/dis_ppu.py):
+    CORRECTION: TexStreamThread (body 00BCBAA0) reads the .asstrm through an FArchive (archive vf21 Seek, then vf3
+    Serialize; callbacks at [0x20030C0]) over a CompMemArc, most likely PLAIN cellFsLseek/cellFsRead (AIO on the
+    .asstrm fd is logged uncapped and is 0). Upstream ppu_fs.cpp prints
+    plain reads only for the first 50 and the first read per fd, so later .asstrm reads are invisible in every
+    log so far: "only the 57 KB header" is UNPROVEN. fb_run63 per-path attribution: Blacklist/menu/S_AFB .asstrm
+    each show 1 plain read + 0 AIO. The "fd 13 Blacklist.asstrm 808 AIO" figure was fd reuse by the animation
+    bundles. Pipeline: frame tick 00BCB550 -> if byte stream+0xA9 == 0 (LoadMap vf155 sets 1 at 003CD984 and
+    clears it at 003CF0AC on success) -> pusher 00BCAAC8 (1.5 ms budget, 40 MB in-flight cap) -> NON-blocking
+    _cellSyncLFQueuePushBody (lr 0x00BCAD70) on q=[0x21EA7C0] (16 B x 64) -> state [0x21EA7C4]=1 -> HAL_Thread
+    vf4 wake (event queue drain + port send) -> body: NON-blocking pop (lr 0x00BCBAF4); when empty, state=0
+    and return. No static bug found in the shim, timebase, events or pause path. Latent race (also on
+    hardware): the body stores state=0 unconditionally after an empty pop and can clobber a concurrent
+    push's state=1, stranding items. This could explain reads that start and then stop, not zero reads.
+    ASK B (no rebuild): fb_run65 = fb_run64 env + BLACKLIST_DIAG_LFQ=1 PS3_FSLOG_READS=14 (check that fd 14 is
+    S_AFB_Global_00_strm_m.asstrm; fallback FS_READ_ALL=1 FS_READ_PATH=1). Decision table in docs/SECTOR_STREAMING.md
+    section 5. Closed: HAL vtable-after-create race (vf9/vf10 identical), l3d-streaming console toggle.
   - [session D] SYMBOLS (latest commit 983f1c8): scripts/symbolize.py, docs/SYMBOLS.md. `symbolize.py build` (~6 s)
     writes out/symbols/symbols.json (game-derived, ignored); `symbolize.py LOG` rewrites func_X+0xNN, lr=/addr/cia
     and PROF "< 0x" links to name+off (lr looked up at addr-4); --keep-addr, --coverage. Sources: imports,
@@ -913,20 +961,45 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
   RSX fragment-program reference interpreter (semantics from RPCS3, tools/fp_check/RSX_FP_SPEC.md) + fp_harness.exe
   (build/fp_check) running the decompiled HLSL on D3D12 WARP/--hw, one point per test case; diff, bisect, triage.
   Stage 1 (392 synthetic one-op programs) + mutation check pass the harness test. Corpus (2139 programs, control byte
-  = .cgb +0x1B: 0x80 pixel kill, 0x0E depth, 0x40 never set -> every program exports h0): 1546 match the backend's
-  own model, 114 differ, 467 unchecked (IFE flow control). With NV40 register aliasing modelled: 1446 / 214.
+  = .cgb +0x1B & 0x4E: 0x80 = pixel kill, 0x0E depth, 0x40 never set -> every program exports h0). Shipped ucode
+  has ZERO inline constants (runtime-patched), so corpus jobs now randomise them (both sides read them from the
+  ucode). Latest run: backend's own r/h model 1254 match / 291 differ, NV40 aliasing model 1209 / 338, 465
+  unchecked (IFE flow control), ~128 NaN-only. Batch triage of the 291 was running at pause:
+  out/fp_check/triage_noalias.txt (fpref.py triage-report out/fp_check/triage --no-alias to regenerate).
+  DARK-FRAME SHADERS PASS (both models): G-buffer FP 04b96f1ca5666c2b ~ corpus 0644/0648, depth downsample
+  d219/d355 = 0196, stencil lookup d274 = 1274, lighting d336 ~ 0267. Their translated math is right, so the dark
+  ground is NOT a shader-translation bug: look at bindings (docs/ZETA_AS_COLOR.md, MRT/alias resolution).
   Findings for the decompiler owner (session C / A, upstream rsx_fp_decompiler.c, do not edit upstream):
   1. DEST PRECISION ignored: dest prec FIXED12 (clamp [-2,2]) in 2,772 instructions / 678 programs, HALF on fp32
      dests (inf at >= 65536) in 2,131. RPCS3 SetDst applies both.
   2. NO h/r ALIASING: h(2n)/h(2n+1) are the fp16 halves of r(n) (RPCS3 RegisterDependencyPass inserts UP2/PK2
-     barriers). 677 programs read an r reg only written through its h halves (static scan); ~100 change output.
-  3. PK2 -> UPB returns 0 in 76 programs (e.g. 0682: UPB(PK2(h0.z, h0.w=0))). Plain denormal flush does NOT
-     reproduce in isolation (runtime-input minimal test passes on WARP and RTX); cause still open. This is the
-     G-buffer encode pattern (up4ub(pk2h(...))) behind "MRT0 keeps the clear value".
-  4. LG2 on fp16 sources differs in 45 programs; fp16 registers are never quantised (thresholds flip, e.g. SGE).
+     barriers). 677 programs read an r reg only written through its h halves (static scan); output changes in the
+     set difference of the two model runs.
+  3. PACKED DENORMALS: a PK2 word whose upper half is COMPILE-TIME zero (never-written h component) is flushed to 0
+     on WARP and RTX (minimal repro: h0.z = tc0.z; r2.x = PK2(h0.zw); UPB/UP2(r2.x) -> 0). A runtime zero keeps the
+     bits. Hits 76 programs (e.g. 0682). Codex was asked where FXC kills the bits: scratch/ai/codex_upb.md.
+     NOT the G-buffer shader (0644 passes).
+  4. fp16 registers are never quantised (SGE thresholds flip; LG2 on fp16 sources amplifies it, 45 programs; LG2
+     itself = log2(x), same as RPCS3).
   5. DP2A/DST/STR/REFL/BEM are emitted as "TODO: unhandled" (not used by Blacklist); NRM .w = 1 (RPCS3 .xyzz,
      w never read here). PK2 rounding matches (f32tof16 truncates like RPCS3 clamp16).
   Run: see tools/fp_check/README.md (synth/corpus/check/triage-build/triage-report/bisect).
+- [terminal C] FP DECOMPILER FIXES 1-4 (2026-11-29): src/compat/fp_decompiler/bl_fp_fix.inc + fp_patch.cmake, applied
+  by bl_patch_upstream in the root CMakeLists.txt AND by tools/fp_check + tools/bl_shader_precompile (same patch list,
+  patched copy in <build>/patched/; -DBL_FP_UNPATCHED=ON for an upstream baseline). BL_FP_FIX=0 at run time = upstream.
+  1. dest precision: sat, else HALF on fp32 (|x|>=65536 -> inf), FIXED12/FIXED9 clamps (NaN -> 0), RPCS3 exempt ops.
+  4. every h write = _rsx_q16 (mantissa truncated to 10 bits, then half).
+  2. aliasing: programs that write one view and read the other (incl. exports, depth r1.z) get uint4 u[48] = bit image
+     of r; each write updates the other view (h(2n)/h(2n+1) = halves of r(n)).
+  3. packed denormals = FXC compile-time fold: asuint(asfloat(w)) -> 0 when FXC proves w < 2^16 (disasm: mov o0, 0).
+     Packs store their raw word in u[], MOV r<-r copies u, unpacks of r read u via _rsx_up*_u(uint). Never via float.
+  Extra: SRC2 abs (w3 bit 18) was decoded as off (decode_src(w3, 0, ..)); corpus 0309 constant term off by 2. Always on.
+  Corpus (2139, same job): alias model 1209 pass / 338 fail -> 1486 / 7; no-alias 1254/291 -> 1384/115 (alias is the
+  target now). harness_error 0, synth 309 -> 325 (rest = finding 5 ops + NRM .w), --mutate still collapses, dark-frame
+  programs 0644/0648/0196/1274/0267 pass. nan_only 127 -> 181: all 59 new ones were real fails before, now NaN lanes only.
+  Left 7: 1054/1061/1065/1070/1073 = reference NaN artifact (Python max(nan, x) keeps NaN, GPU max drops it; r0 = NaN
+  from fp16 inf - inf), 1994 NaN-fed DIV, 1445 TXP on unit 14 (pre-existing, not 1-4). Every PS HLSL changes:
+  shader disk cache goes cold on the first run after B relinks.
 
 ## Known gaps (provisional: generated NID table vs imports, 261/380)
 Not in gen table: cellFiber (7), cellSpursJq (9), cellSpurs trace/join2, sys_net (26), cellHttp (11),

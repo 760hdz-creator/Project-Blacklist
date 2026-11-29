@@ -286,6 +286,15 @@ static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)"
             "${LD_COMPAT_DIR}/bl_zeta_reuse.inc" "${LD_COMPAT_DIR}/bl_pso_manifest.inc"
             "${LD_COMPAT_DIR}/bl_pso_timing.inc")
 
+# RSX fragment-program decompiler (src/compat/fp_decompiler, session C): destination
+# precision, fp16 rounding, h/r register aliasing, raw packed words, SRC2 abs. Found
+# and verified with tools/fp_check (session E); the same patch list builds the host
+# tools (fp_check, bl_shader_precompile). BL_FP_FIX=0 = upstream translation.
+include("${CMAKE_CURRENT_SOURCE_DIR}/src/compat/fp_decompiler/fp_patch.cmake")
+bl_patch_upstream(libs/video/rsx_fp_decompiler.c
+    REPLACE ${BL_FP_REPLACE}
+    DEPENDS ${BL_FP_DEPENDS})
+
 # sys_memory_get_page_attribute: upstream reports access_right 0x8 (PPU thread only).
 # User memory on lv2 is also reachable by SPU threads (0x2), and libspurs_jq's
 # _cellSpursCreateJobQueueWithJobDescriptorPool rejects a queue without that bit

@@ -9,10 +9,16 @@ project(fp_check C CXX)
 
 set(PS3RECOMP "${CMAKE_CURRENT_LIST_DIR}/../../external/ps3recomp")
 
-# Upstream's fragment decompiler, compiled as-is (never edited, never copied).
+# Upstream's fragment decompiler with the game's fixes applied the same way the
+# root build applies them (src/compat/fp_decompiler/fp_patch.cmake, a patched copy
+# in build/fp_check/patched/; upstream is never edited). -DBL_FP_UNPATCHED=ON
+# builds against upstream as-is (the A/B baseline); BL_FP_FIX=0 at run time also
+# turns the fixes off.
+include("${CMAKE_CURRENT_LIST_DIR}/../../src/compat/fp_decompiler/fp_patch.cmake")
+bl_fp_patched_copy(FP_DECOMPILER_SRC "${PS3RECOMP}" "${CMAKE_BINARY_DIR}/patched")
 add_executable(fp_harness
     fp_harness.cpp
-    "${PS3RECOMP}/libs/video/rsx_fp_decompiler.c")
+    "${FP_DECOMPILER_SRC}")
 target_include_directories(fp_harness PRIVATE
     "${PS3RECOMP}/include" "${PS3RECOMP}/libs/video")
 target_compile_features(fp_harness PRIVATE cxx_std_17)
