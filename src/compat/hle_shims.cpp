@@ -38,14 +38,35 @@ extern "C" int32_t cellSyncLFQueueTryPop(void* queue, void* data);
 static void* gp(uint64_t ea) { return (void*)(uintptr_t)(uint32_t)ea; }   /* upstream applies GUEST_PTR */
 static void ret(ppu_context* c, uint32_t v) { c->gpr[3] = (uint64_t)(int64_t)(int32_t)v; }
 
+/* Upstream cellSyncLFQueueTryPush/TryPop return BUSY when their single CAS on the
+ * host-side queue lock fails, even if the queue has room / data (cellSync.c
+ * TryPush ~659, TryPop ~717). On hardware a non-blocking push only fails when the
+ * queue is FULL (AGAIN). The game ignores the result of its non-blocking pushes
+ * (TaskWorkerThread job submit, ppu_recomp_003.cpp ~133761), so a push that lost
+ * the CAS to a concurrent pop vanished: in fb_run45 the job that sends port 51
+ * was dropped and tid 6 waited on queue 52 forever while holding the lock the
+ * render thread needed (the "early stall", see STATE.md). The lock is held for
+ * one memcpy only, so retry contention here and report AGAIN only for FULL/EMPTY. */
+typedef int32_t (*lfq_try_fn)(void*, void*);
+static int32_t lfq_try_push(void* q, void* d) { return cellSyncLFQueueTryPush(q, d); }
+static int32_t lfq_try_pop(void* q, void* d) { return cellSyncLFQueueTryPop(q, d); }
+static uint32_t lfq_retry_busy(lfq_try_fn fn, void* q, void* d)
+{
+    for (unsigned spins = 0;; spins++) {
+        const uint32_t r = (uint32_t)fn(q, d);
+        if (r != CELL_SYNC_ERROR_BUSY) return r;
+        if ((spins & 63) == 63) SwitchToThread();
+    }
+}
+
 static void lfq_push_body(ppu_context* c)
 {
     uint32_t r;
     if (c->gpr[5]) {
         r = (uint32_t)cellSyncLFQueuePush(gp(c->gpr[3]), gp(c->gpr[4]));
     } else {
-        r = (uint32_t)cellSyncLFQueueTryPush(gp(c->gpr[3]), gp(c->gpr[4]));
-        if (r == CELL_SYNC_ERROR_OVERFLOW || r == CELL_SYNC_ERROR_BUSY) r = CELL_SYNC_ERROR_AGAIN;
+        r = lfq_retry_busy(lfq_try_push, gp(c->gpr[3]), gp(c->gpr[4]));
+        if (r == CELL_SYNC_ERROR_OVERFLOW) r = CELL_SYNC_ERROR_AGAIN;
     }
     ret(c, r);
 }
@@ -56,8 +77,8 @@ static void lfq_pop_body(ppu_context* c)
     if (c->gpr[5]) {
         r = (uint32_t)cellSyncLFQueuePop(gp(c->gpr[3]), gp(c->gpr[4]));
     } else {
-        r = (uint32_t)cellSyncLFQueueTryPop(gp(c->gpr[3]), gp(c->gpr[4]));
-        if (r == CELL_SYNC_ERROR_EMPTY || r == CELL_SYNC_ERROR_BUSY) r = CELL_SYNC_ERROR_AGAIN;
+        r = lfq_retry_busy(lfq_try_pop, gp(c->gpr[3]), gp(c->gpr[4]));
+        if (r == CELL_SYNC_ERROR_EMPTY) r = CELL_SYNC_ERROR_AGAIN;
     }
     ret(c, r);
 }
