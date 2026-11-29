@@ -370,3 +370,13 @@ The CPU reads stale words, so only a few objects stay visible.
 0xFFFFFFFF (all visible) and log its location/offset/pitch/clip/format. Expect L >> 24.
 **Proper fix:** POINTS support plus a readback of that RT to guest memory before the label release.
 Census: `[diag-props]   cand` (commit 1135cfc) prints [Q+0x68] and the nearest candidates.
+
+**Correction after fb_run80 (candidate census).** The candidate array holds 245 entries, including 14
+under 500 units, and they pass the simple filters. The gate is in `0128D588`: a candidate is appended
+to L+0x34 (`0128E314`..`0128E41C`, 0x18-byte entries, sort key at +8) only when its flag byte has bits
+0 and 1 both set ([sp+0xE0], `0128D6C8`..`0128D6F4`) and prop+0x2C == 0 (`0128E094`). Other
+candidates go to the +0x2140 / +0x2160 lists of X, likely shadow views. In fb_run80 the near
+candidates have fl = 0x0C, 0x02, 0x2C, 0x8C, 0x09, 0x06; only one (fl 0x0F) has both bits. The flag
+byte is the low byte of the GPU visibility word, so the main-view bits 0-1 never arrive, which is
+consistent with the dropped POINTS pass plus the missing readback. Note: X = [Q] = R+0x30, so
+L = [R+0x44] = [X+0x14].
