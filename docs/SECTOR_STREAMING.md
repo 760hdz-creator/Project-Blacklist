@@ -304,3 +304,30 @@ Decision:
 - Near props are present with fade 0, or cam differs from the Edge census camera (-19465, -1841, -235):
   a bad camera or LOD input. Then try `BLACKLIST_LOD_SIZE=0` / `BLACKLIST_CULL_SCALE=0` (overrides
   written into the settings on every vf29 call; any one run, also usable without the census).
+
+## 11. ROOT CAUSE CANDIDATE: occlusion queries always read 0 (terminal A, 2026-11-29)
+
+fb_run75 `[diag-props]`: the cull camera is right (cam = view150 = (-19466, -1832, -239), matches the
+Edge census), but the visible list holds only 24 props (1 under 1000 units, 0 under 500). The list is
+empty before vf29 and filled inside it, by `01235108` on the render context R+0x54E8:
+- `0129020C` waits for the frame's RSX label (`00BDE8B8`), then reads each prop's occlusion query
+  through `00BA388C` -> `00BE6194`: value = cellGcmGetReportDataLocation(end, MAIN) minus
+  cellGcmGetReportDataLocation(begin, MAIN) when the query has a begin index (+8 begin, +0xC end).
+- value 0 sets bit 0x02 in prop+0x2C (occluded); otherwise the count goes to prop+0x3FC.
+- `01290348` clears bit 0x02 for the next round.
+
+Upstream breaks this twice:
+1. `cellGcmGetReportDataLocation(index, location)` ignores `location` and returns the LOCAL table
+   (s_report_data). The game's reports use DMA MAIN (0xBAD68000), which upstream (with our GET_REPORT
+   patch) writes to guest memory at IO 0x0E000000 + offset, never to s_report_data. So it reads 0.
+2. Every ZPASS report is the constant 0xFFFF, so a begin/end pair subtracts to 0 anyway.
+
+So every queried prop is marked occluded in gameplay. The in-engine cinematics never call vf29
+(no `[diag-props]` lines there), which is why they draw the near world.
+
+Fix: `src/compat/gcm_reports/bl_report_main.inc`, applied via the cellGcmSys.c `bl_patch_upstream`
+block. MAIN-location `cellGcmGetReportDataLocation` / `cellGcmGetTimeStampLocation` read the guest
+record (value at +8, timer at +0). ZPASS reports carry a rising counter (step 0x100, never 0).
+`BLACKLIST_ZPASS=0` restores upstream (A/B). `[gcm-report]` logs the first 8 MAIN reads.
+Side effects to watch: frame timing (`00BE1404`, 3-report ring) and the GPU profiler sections now see
+real timestamps and non-zero counts. Zcull reports (types 2/3) are unchanged (value 0).

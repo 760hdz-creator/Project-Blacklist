@@ -141,7 +141,32 @@ bl_patch_upstream(libs/spurs/cellSpurs.c
 bl_patch_upstream(libs/video/cellGcmSys.c
     REPLACE
         "const u32 rea = gcm_io2ea(off)@SEMI@"
-        "const u32 rea = gcm_io2ea(0x0E000000u + off)@SEMI@  /* Project Blacklist: MAIN reports live at IO 0x0E000000 + offset */")
+        "const u32 rea = gcm_io2ea(0x0E000000u + off)@SEMI@  /* Project Blacklist: MAIN reports live at IO 0x0E000000 + offset */"
+        # Terminal A: occlusion queries (src/compat/gcm_reports/bl_report_main.inc). MAIN-location
+        # report reads come from the guest record; ZPASS reports carry a rising counter.
+        "static u32 gcm_io2ea(u32 io)"
+        "#include \"${CMAKE_CURRENT_SOURCE_DIR}/src/compat/gcm_reports/bl_report_main.inc\"\nstatic u32 gcm_io2ea(u32 io)"
+        "const u32 val = (v >> 24) == 1u ? 0xFFFFu : 0u@SEMI@"
+        "const u32 val = (v >> 24) == 1u ? bl_zpass_value() : 0u@SEMI@  /* Project Blacklist: rising ZPASS count */"
+        "u32 cellGcmGetReportDataLocation(u32 index, u32 location)"
+        "static u32 bl_up_GetReportDataLocation(u32 index, u32 location)@SEMI@
+u32 cellGcmGetReportDataLocation(u32 index, u32 location)
+{   /* Project Blacklist: CELL_GCM_LOCATION_MAIN (1) reads the guest report record */
+    const u32 ea = location == 1u ? bl_main_report_ea(index) : 0u@SEMI@
+    if (ea) { const u32 v = vm_read32(ea + 8u)@SEMI@ bl_main_report_log(\"GetReportDataLocation\", index, ea, v)@SEMI@ return v@SEMI@ }
+    return bl_up_GetReportDataLocation(index, location)@SEMI@
+}
+static u32 bl_up_GetReportDataLocation(u32 index, u32 location)"
+        "u64 cellGcmGetTimeStampLocation(u32 index, u32 location)"
+        "static u64 bl_up_GetTimeStampLocation(u32 index, u32 location)@SEMI@
+u64 cellGcmGetTimeStampLocation(u32 index, u32 location)
+{   /* Project Blacklist: CELL_GCM_LOCATION_MAIN (1) reads the guest report record's timer */
+    const u32 ea = location == 1u ? bl_main_report_ea(index) : 0u@SEMI@
+    if (ea) return ((u64)vm_read32(ea) << 32) | vm_read32(ea + 4u)@SEMI@
+    return bl_up_GetTimeStampLocation(index, location)@SEMI@
+}
+static u64 bl_up_GetTimeStampLocation(u32 index, u32 location)"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/compat/gcm_reports/bl_report_main.inc")
 
 # Live draw engine: render-target table. Slots are never freed, and Blacklist burns them
 # on several bloom/luminance downsample chains (512x256 .. 512x1). By gameplay the table
