@@ -42,6 +42,15 @@ class RunDiffTest(unittest.TestCase):
             normalize(b"[ppu] bctr to NULL from func_00AB1234+0xC tid=7 lr=000000000000123A"),
             normalize(b"[ppu] bctr to NULL from func_00CD5678+0x20 tid=42 lr=00000000000012BF"),
         )
+        # A new CELL error code is a new class (cross-review finding: it used to collapse to "#").
+        self.assertNotEqual(
+            normalize(b"[cellGame] error: GetParamString -> 0x8002CB24 (tid=3)"),
+            normalize(b"[cellGame] error: GetParamString -> 0x8002CB22 (tid=3)"),
+        )
+        self.assertEqual(
+            normalize(b"[cellGame] error: GetParamString -> 0x8002CB24 (tid=3 buf=0x10001234)"),
+            normalize(b"[cellGame] error: GetParamString -> 0x8002CB24 (tid=9 buf=0xD0005678)"),
+        )
         result = self.run_diff(MENU + MISS, MENU + MISS.replace("size=64", "size=9") * 2)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([row["delta"] for row in self.report()["errors"]], [1])
