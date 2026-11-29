@@ -166,13 +166,20 @@ static void bl_fp_put(spu_context* ctx, uint32_t ea, uint32_t lsa, uint32_t size
 
 /* BLACKLIST_DIAG_GETLOG=<image_id>[:<min_lsa hex>] (session A's overlay work): print every GET
  * (GET/GETB/GETF, GETL/GETLB/GETLF list elements walked) of that SPU image into LS >= min_lsa
- * (default 0x8000), deduplicated by (ea, lsa, size), at most 256 lines:
- *   [getlog] img=<id> ea=0x.. lsa=0x.. size=0x.. fnv=<fnv1a64 of the guest bytes at ea> */
+ * (default 0x8000), deduplicated by (ea, lsa, size):
+ *   [getlog] img=<id> ea=0x.. lsa=0x.. size=0x.. fnv=<fnv1a64 of the guest bytes at ea>
+ * Caps: 256 lines for lsa < 0x20000 (code), a separate 64 for lsa >= 0x20000 (data), so data
+ * GETs cannot crowd out the code loads.
+ * BLACKLIST_DIAG_GETDUMP=<dir>: also write the guest bytes of logged GETs with size >= 0x300 and
+ * lsa < 0x20000 to <dir>/getdump_<img>_<ea>_<lsa>_<size>.bin, once per content (fnv). The dump is
+ * game data: keep <dir> under out/ (ignored). */
 extern uint8_t* vm_base;
 static int bl_gl_on = -1, bl_gl_img;
 static uint32_t bl_gl_min = 0x8000u;
-static volatile int bl_gl_lines;
+static volatile int bl_gl_lines_code, bl_gl_lines_data;
 static volatile uint64_t bl_gl_seen[4096];
+static const char* bl_gl_dump_dir;
+static volatile uint64_t bl_gl_dumped[256];
 
 static void bl_gl_init(void)
 {
@@ -182,14 +189,37 @@ static void bl_gl_init(void)
     char* q;
     bl_gl_img = (int)strtol(e, &q, 10);
     if (*q == ':') bl_gl_min = (uint32_t)strtoul(q + 1, NULL, 16);
-    fprintf(stderr, "[getlog] image %d, LS >= 0x%X, first 256 distinct GETs\n", bl_gl_img, bl_gl_min);
+    bl_gl_dump_dir = getenv("BLACKLIST_DIAG_GETDUMP");
+    if (bl_gl_dump_dir && !*bl_gl_dump_dir) bl_gl_dump_dir = NULL;
+    fprintf(stderr, "[getlog] image %d, LS >= 0x%X, first 256 code (lsa < 0x20000) + 64 data GETs%s%s\n",
+            bl_gl_img, bl_gl_min, bl_gl_dump_dir ? ", dumping code GETs >= 0x300 to " : "",
+            bl_gl_dump_dir ? bl_gl_dump_dir : "");
     bl_gl_on = 1;
+}
+
+static void bl_gl_dump(int img, uint32_t ea, uint32_t lsa, uint32_t size, uint64_t f)
+{
+    for (int i = 0; i < 256; i++) {
+        const uint64_t cur = bl_gl_dumped[i];
+        if (cur == f) return;
+        if (cur == 0) {
+            if (!__sync_bool_compare_and_swap(&bl_gl_dumped[i], 0, f)) { i--; continue; }
+            char path[512];
+            snprintf(path, sizeof path, "%s/getdump_%d_%08X_%05X_%X.bin", bl_gl_dump_dir, img, ea, lsa, size);
+            FILE* fp = fopen(path, "wb");
+            if (fp) { fwrite(vm_base + ea, 1, size, fp); fclose(fp); }
+            fprintf(stderr, "[getlog] %s %s\n", fp ? "dumped" : "cannot write", path);
+            return;
+        }
+    }
 }
 
 static void bl_gl_get(spu_context* ctx, uint32_t ea, uint32_t lsa, uint32_t size)
 {
     lsa &= SPU_LS_MASK;
-    if (!size || lsa < bl_gl_min || bl_gl_lines >= 256) return;
+    const int code = lsa < 0x20000u;
+    if (!size || lsa < bl_gl_min) return;
+    if (code ? bl_gl_lines_code >= 256 : bl_gl_lines_data >= 64) return;
     uint64_t key = 1469598103934665603ull;
     const uint32_t k3[3] = { ea, lsa, size };
     for (int i = 0; i < 12; i++) { key ^= ((const uint8_t*)k3)[i]; key *= 1099511628211ull; }
@@ -202,9 +232,11 @@ static void bl_gl_get(spu_context* ctx, uint32_t ea, uint32_t lsa, uint32_t size
             uint64_t f = 1469598103934665603ull;
             const uint8_t* m = vm_base + ea;
             for (uint32_t b = 0; b < size; b++) { f ^= m[b]; f *= 1099511628211ull; }
-            if (__sync_add_and_fetch(&bl_gl_lines, 1) <= 256)
+            if (__sync_add_and_fetch(code ? &bl_gl_lines_code : &bl_gl_lines_data, 1) <= (code ? 256 : 64))
                 fprintf(stderr, "[getlog] img=%d ea=0x%08X lsa=0x%05X size=0x%X fnv=%016llX\n",
                         ctx->image_id, ea, lsa, size, (unsigned long long)f);
+            if (bl_gl_dump_dir && code && size >= 0x300u)
+                bl_gl_dump(ctx->image_id, ea, lsa, size, f ? f : 1);
             return;
         }
     }
