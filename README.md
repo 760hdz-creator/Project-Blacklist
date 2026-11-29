@@ -38,6 +38,52 @@ Early research. Nothing is playable yet.
 4. SPU jobs: recompile or HLE.
 5. RSX/GCM command stream to a native renderer.
 
+## What's new in this recomp
+
+This is the first recompilation of Splinter Cell: Blacklist. Along the way it picked up tools and fixes that, as far
+as we know, no other public PS3 recomp has yet. They are built to be reused by other PS3 projects.
+
+**Tools for checking and debugging**
+
+- **Shader correctness checker** ([`tools/fp_check`](tools/fp_check/README.md)): runs the game's translated
+  fragment shaders on the GPU and compares every result with an independent reference interpreter built from
+  RPCS3's documented behaviour. It points at the exact instruction that goes wrong, and it proves itself by catching
+  shaders that were broken on purpose.
+- **Frame inspector and frame diff** ([`scripts/frame_inspect.py`](scripts/frame_inspect.py),
+  [`scripts/frame_diff.py`](scripts/frame_diff.py)): rebuild a frame's render passes from the draw log, offline, and
+  flag textures read in the wrong format, depth buffers read as colour, and reads before any write. The diff compares
+  one frame across two runs (a fix on and off).
+- **Wait graph** ([`scripts/waitgraph.py`](scripts/waitgraph.py)): turns the log of a hang into a list of who waits
+  on what, and points out waits nothing will ever wake.
+- **Stub audit** ([`scripts/stub_audit.py`](scripts/stub_audit.py)): checks every system function the game imports
+  and lists the ones that only pretend to work.
+- **Symbolizer** ([`docs/SYMBOLS.md`](docs/SYMBOLS.md)): names about 59% of the game's 108,000 functions from
+  Unreal Engine 3 class data, so logs and stacks read as code instead of addresses.
+
+**Recomp techniques**
+
+- The SPURS job queue library (libspurs_jq) is lifted from the real firmware instead of rewritten by hand.
+- SPU jobs that the game streams in at run time are captured and lifted to C as well.
+- PS3 fibers (cellFiber) run on Windows fibers, which is what got the game's loader running.
+- Shaders are compiled ahead of time, byte for byte the same as the ones the renderer builds at run time
+  ([`docs/AOT_SHADERS_PRECOMPILE.md`](docs/AOT_SHADERS_PRECOMPILE.md)).
+
+**Problems found and documented**
+
+The upstream toolkit is never edited. Each problem is fixed in this repo, with a note on what broke, how it was found
+and how it was fixed, so other projects can apply the same fix:
+
+- A non-blocking job-queue push could silently drop a job when another thread touched the queue at the same moment.
+  That left a thread waiting forever and froze the game early on.
+- The blocking queue path retried with an address that pointed at the wrong memory.
+- Depth buffers that the game samples as colour never reached the GPU's real depth data
+  ([`docs/ZETA_AS_COLOR.md`](docs/ZETA_AS_COLOR.md)).
+- A render target read back in a different format produced the dark G-buffer.
+- Shader translation gaps found by the checker: an ignored [-2, 2] result clamp, fp16 and fp32 registers not
+  sharing storage as they do on the PS3, and packed values wiped to zero.
+
+A full write-up per topic is planned once the game is playable.
+
 ## Building
 
 Windows 10/11 x64. You need Python 3.10+, CMake 3.20+, Ninja, LLVM (clang-cl), the VS 2022 Build Tools C++ x64
