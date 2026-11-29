@@ -209,6 +209,37 @@ static void props_census(uint32_t R, unsigned t, const char* ph)
                     rd32(e + 4), guest_ok(e + 0xC, 1) ? vm_base[e + 0xC] : 0xFF, q, (int)b, val(b), (int)en, val(en),
                     rd32(p + 0x3FC));
         }
+    }    /* Visibility candidates walked by 0128D588 (Q = R+0x54E8 = VisibilityPass, [X+0x2344] == Q):
+     * [Q+0x64] entries of 8 B {+0 prop, +4 flags byte}, count [Q+0x68]. Per-prop filters there:
+     * prop+0xFC (LOD info) != 0, bit 36 of u64 prop+0x38 clear, 013B5178(prop+0x108, view+0x2D0) == -1,
+     * byte prop+0x2D & [X+0x233C] != 0 (layer mask), then flag-dependent paths. */
+    {
+        const uint32_t Q = R + 0x54E8, ca = rd32(Q + 0x64);
+        const int cn = (int)rd32(Q + 0x68);
+        const uint32_t mask = rd32(X + 0x233C), q2344 = rd32(X + 0x2344);
+        if (cn >= 0 && cn <= 0x7D00 && guest_ok(ca, (uint32_t)cn * 8)) {
+            int ch[5] = {}; struct C { float d; uint32_t p, fl; } cnr[8]; int cnn = 0;
+            for (int i = 0; i < cn; i++) {
+                const uint32_t p = rd32(ca + (uint32_t)i * 8);
+                if (!p || !guest_ok(p, 0x200)) continue;
+                const float dx = rdf(p + 0xD0) - cx, dy = rdf(p + 0xD4) - cy, dz = rdf(p + 0xD8) - cz;
+                const float d = sqrtf(dx * dx + dy * dy + dz * dz);
+                ch[d < 500 ? 0 : d < 1000 ? 1 : d < 4500 ? 2 : d < 10000 ? 3 : 4]++;
+                int k;
+                if (cnn < 8) k = cnn++; else if (d < cnr[7].d) k = 7; else continue;
+                cnr[k] = { d, p, vm_base[ca + (uint32_t)i * 8 + 4] };
+                for (; k > 0 && cnr[k].d < cnr[k - 1].d; k--) { C t2 = cnr[k]; cnr[k] = cnr[k - 1]; cnr[k - 1] = t2; }
+            }
+            fprintf(stderr, "[diag-props]   cand Q=0x%08X [X+0x2344]=0x%08X n=%d mask233C=0x%X dist<500:%d <1000:%d <4500:%d <10000:%d more:%d\n",
+                    Q, q2344, cn, mask, ch[0], ch[1], ch[2], ch[3], ch[4]);
+            for (int k = 0; k < cnn; k++) {
+                const uint32_t p = cnr[k].p;
+                const uint64_t w38 = ((uint64_t)rd32(p + 0x38) << 32) | rd32(p + 0x3C);
+                fprintf(stderr, "[diag-props]   cand d=%.0f prop=0x%08X fl=0x%02X fc=0x%08X bit36=%u 2D=0x%02X&mask=%u 2C=0x%02X 14A=%u 108=0x%08X\n",
+                        cnr[k].d, p, cnr[k].fl, rd32(p + 0xFC), (unsigned)((w38 >> 36) & 1), vm_base[p + 0x2D],
+                        (vm_base[p + 0x2D] & mask) != 0, vm_base[p + 0x2C], vm_base[p + 0x14A], rd32(p + 0x108));
+            }
+        } else fprintf(stderr, "[diag-props]   cand Q=0x%08X bad n=%d arr=0x%08X\n", Q, cn, ca);
     }    const uint32_t L = rd32(R + 0x44);
     if (!L || L == 0xDEADDEADu) return;
     const uint32_t arr = rd32(L + 0x34);
