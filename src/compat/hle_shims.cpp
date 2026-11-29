@@ -18,6 +18,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>   /* getenv (BLACKLIST_DIAG_LFQ) */
 #include <windows.h>   /* Sleep */
 
 extern uint8_t* vm_base;
@@ -84,8 +85,71 @@ static void lfq_note_full(uint64_t q)
                 (uint32_t)q);
 }
 
+/* BLACKLIST_DIAG_LFQ=1 (session D, purely additive): per-queue counters for the two shims,
+ * printed every 5 s as "[lfq-diag] q=<ea> push in/ok/again pop in/ok/again inflight lr.. hdr=..".
+ * "in" counts entries and "ok"/"again" exits, so in - ok - again = threads still inside a
+ * blocking call. hdr = upstream cellSync's own queue state, which it keeps IN the guest's
+ * 128-byte CellSyncLFQueue as host little-endian fields: head, tail, count, depth, elemSize,
+ * buffer (64-bit host pointer at +24), direction (+32), lock (+36). A producer or consumer that
+ * bypasses the shim (inline SDK code, an SPU using the real SDK layout) would desync from it.
+ * Used to find where the S_AFB sector stream requests stop (STATE.md "[session D] fb_run63"). */
+static int s_lfqd = -1;
+static struct { volatile LONG q; volatile LONG pin, pok, pag, oin, ook, oag; volatile LONG plr, olr; } s_lfqd_t[64];
+static volatile LONG64 s_lfqd_last;
+
+static int lfqd_slot(uint32_t q)
+{
+    for (int i = 0; i < 64; i++) {
+        const LONG cur = s_lfqd_t[i].q;
+        if (cur == (LONG)q) return i;
+        if (cur == 0 && InterlockedCompareExchange(&s_lfqd_t[i].q, (LONG)q, 0) == 0) return i;
+        if (s_lfqd_t[i].q == (LONG)q) return i;
+    }
+    return -1;
+}
+
+static void lfqd_report(void)
+{
+    const LONG64 now = (LONG64)GetTickCount64(), last = s_lfqd_last;
+    if (now - last < 5000 || InterlockedCompareExchange64(&s_lfqd_last, now, last) != last) return;
+    for (int i = 0; i < 64; i++) {
+        const uint32_t q = (uint32_t)s_lfqd_t[i].q;
+        if (!q) continue;
+        const uint32_t* h = (const uint32_t*)(vm_base + q);   /* host-endian upstream fields */
+        fprintf(stderr, "[lfq-diag] q=0x%08X push in/ok/again %ld/%ld/%ld pop in/ok/again %ld/%ld/%ld "
+                        "inflight push %ld pop %ld lr push 0x%08X pop 0x%08X hdr head=%u tail=%u count=%u "
+                        "depth=%u elem=%u dir=%u lock=%u\n",
+                q, s_lfqd_t[i].pin, s_lfqd_t[i].pok, s_lfqd_t[i].pag, s_lfqd_t[i].oin, s_lfqd_t[i].ook,
+                s_lfqd_t[i].oag, s_lfqd_t[i].pin - s_lfqd_t[i].pok - s_lfqd_t[i].pag,
+                s_lfqd_t[i].oin - s_lfqd_t[i].ook - s_lfqd_t[i].oag, (uint32_t)s_lfqd_t[i].plr,
+                (uint32_t)s_lfqd_t[i].olr, h[0], h[1], h[2], h[3], h[4], h[8], h[9]);
+    }
+    fflush(stderr);
+}
+
+/* enter: returns the slot (or -1); leave: count the result */
+static int lfqd_enter(ppu_context* c, int pop)
+{
+    if (s_lfqd < 0) { const char* e = getenv("BLACKLIST_DIAG_LFQ"); s_lfqd = (e && *e && e[0] != '0'); }
+    if (!s_lfqd) return -1;
+    const int s = lfqd_slot((uint32_t)c->gpr[3]);
+    if (s < 0) return -1;
+    if (pop) { InterlockedIncrement(&s_lfqd_t[s].oin); s_lfqd_t[s].olr = (LONG)(uint32_t)c->lr; }
+    else     { InterlockedIncrement(&s_lfqd_t[s].pin); s_lfqd_t[s].plr = (LONG)(uint32_t)c->lr; }
+    lfqd_report();
+    return s;
+}
+
+static void lfqd_leave(int s, int pop, uint32_t r)
+{
+    if (s < 0) return;
+    if (pop) InterlockedIncrement(r == 0 ? &s_lfqd_t[s].ook : &s_lfqd_t[s].oag);
+    else     InterlockedIncrement(r == 0 ? &s_lfqd_t[s].pok : &s_lfqd_t[s].pag);
+}
+
 static void lfq_push_body(ppu_context* c)
 {
+    const int dslot = lfqd_enter(c, 0);
     uint32_t r;
     if (c->gpr[5]) {
         r = lfq_blocking(lfq_try_push, CELL_SYNC_ERROR_OVERFLOW, gp(c->gpr[3]), gp(c->gpr[4]));
@@ -93,11 +157,13 @@ static void lfq_push_body(ppu_context* c)
         r = lfq_retry_busy(lfq_try_push, gp(c->gpr[3]), gp(c->gpr[4]));
         if (r == CELL_SYNC_ERROR_OVERFLOW) { lfq_note_full(c->gpr[3]); r = CELL_SYNC_ERROR_AGAIN; }
     }
+    lfqd_leave(dslot, 0, r);
     ret(c, r);
 }
 
 static void lfq_pop_body(ppu_context* c)
 {
+    const int dslot = lfqd_enter(c, 1);
     uint32_t r;
     if (c->gpr[5]) {
         r = lfq_blocking(lfq_try_pop, CELL_SYNC_ERROR_EMPTY, gp(c->gpr[3]), gp(c->gpr[4]));
@@ -105,6 +171,7 @@ static void lfq_pop_body(ppu_context* c)
         r = lfq_retry_busy(lfq_try_pop, gp(c->gpr[3]), gp(c->gpr[4]));
         if (r == CELL_SYNC_ERROR_EMPTY) r = CELL_SYNC_ERROR_AGAIN;
     }
+    lfqd_leave(dslot, 1, r);
     ret(c, r);
 }
 
