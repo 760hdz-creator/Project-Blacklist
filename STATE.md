@@ -680,6 +680,25 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     label); (c) the request-done bookkeeping in TexStreamThread (00BCBAA0) is never marked, so the pusher 00BCAAC8
     re-queues the same requests every tick. Next: what happens to a chunk after its read (terminal A static; B
     can watch the destination buffer / done flag with PPU_WWATCH).
+    Offline on fb_run66: reads always come with new pushes (~2.6 reads/push, 0 reads in push-free windows); a
+    chunk is re-read after a median of 40 other chunks (p90 148), never back to back -> NOT a reject/retry loop.
+  - [terminal B] fb_run67 (BLACKLIST_DIAG_ZLIB=1 tally, new BLACKLIST_DIAG_ZLIB_FROM=N): 42,496 Uncompress calls,
+    all return r3 != 0 (none 0) -> no decompress failures. FIRST RUN WITH TERMINAL C's FP FIXES (42a63d3): lower
+    half 13.5-13.9 vs 5.8-7.4 (fb_run66); fence/near structures now draw, but the big rock at frame 14400 is
+    saturated BLUE (suspect fixes regression; fb_run69 BL_FP_FIX=0 vs fb_run70 ON with draw/HLSL dumps).
+    The opaque white box at the HUD hexagon and the grey lower-right box are OLD (in fb_run62 too).
+  - [terminal B] fb_run68 STREAM BUDGET COLLAPSE CONFIRMED (BLACKLIST_DIAG_STREAM=1, diag_hooks.cpp, per second;
+    terminal A's rule 00BCAEB0, docs/SECTOR_STREAMING.md section 6): gmm+0x14 (game's free RSX-local) 0x079D1B80
+    (122 MB) at t=41 -> 0x02E4DA00 (46 MB) at t=81 (level load), 26-38 MB in gameplay; allocator headroom v =
+    hi 0xCC4B0000 - lo [0x21F1D08] only 0.5-4.4 MB (f ~ 1 -> threshold ~30 MB). Budget +0x9C pinned at used +0x98
+    (12-24 MB, was 40 MB = 0x02800000 before gameplay) -> every new want evicts -> the thrash. Not a leak (flat in
+    gameplay). Open: is ~200 MB RSX-local in use real (hardware would thrash too?) or inflated by us. Next: census
+    of the gmm allocator by caller: PPU_WWATCH=0x021F1D08 (allocator lo, static EA) with lr; writer names from
+    terminal A: alloc 00BE5604 (writes +0x14 at 00BE570C), free 00BE5934 (00BE59AC), resize 00BE59D0 (00BE5A48),
+    tiled 00BE5804/00BE5908, display/RT 00BE442C/00BE44A0; callers UnMemAlloc 001C0B00, UnMemReAlloc 001C0C44,
+    Geometry 00BAB7F8/00BAB950, VertexBuffer 00BDDD50, IndexBuffer 00BDE7B8, CubeTextureData 00BDEC00,
+    TextureData 00BDF234, VolumeTexture 00BDF6E4, SectionConfigInfo 00BECCA8/00BECD5C, SPURingBuffer 00BED64C,
+    AnimBundleData 013DB7C0, IndexChunkAllocator 016EE2BC. cellGcmGetTiledPitchSize upstream looks right.
   - USER REPORT 2026-11-28: the cutscene STUTTERS (seen live on the 2nd monitor). Suspects: log spam
     (~1.6M stderr lines/run), PPM dumps, interpreted SPU code. Check with a clean run (no diag env) after the stall.
   - [session A] FRAME PACING (2026-11-28): src/compat/frametime.cpp, BLACKLIST_FRAMETIME="from,to" polls
@@ -984,22 +1003,23 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
   5. DP2A/DST/STR/REFL/BEM are emitted as "TODO: unhandled" (not used by Blacklist); NRM .w = 1 (RPCS3 .xyzz,
      w never read here). PK2 rounding matches (f32tof16 truncates like RPCS3 clamp16).
   Run: see tools/fp_check/README.md (synth/corpus/check/triage-build/triage-report/bisect).
-- [terminal C] FP DECOMPILER FIXES 1-4 (2026-11-29): src/compat/fp_decompiler/bl_fp_fix.inc + fp_patch.cmake, applied
-  by bl_patch_upstream in the root CMakeLists.txt AND by tools/fp_check + tools/bl_shader_precompile (same patch list,
-  patched copy in <build>/patched/; -DBL_FP_UNPATCHED=ON for an upstream baseline). BL_FP_FIX=0 at run time = upstream.
-  1. dest precision: sat, else HALF on fp32 (|x|>=65536 -> inf), FIXED12/FIXED9 clamps (NaN -> 0), RPCS3 exempt ops.
-  4. every h write = _rsx_q16 (mantissa truncated to 10 bits, then half).
-  2. aliasing: programs that write one view and read the other (incl. exports, depth r1.z) get uint4 u[48] = bit image
-     of r; each write updates the other view (h(2n)/h(2n+1) = halves of r(n)).
-  3. packed denormals = FXC compile-time fold: asuint(asfloat(w)) -> 0 when FXC proves w < 2^16 (disasm: mov o0, 0).
-     Packs store their raw word in u[], MOV r<-r copies u, unpacks of r read u via _rsx_up*_u(uint). Never via float.
-  Extra: SRC2 abs (w3 bit 18) was decoded as off (decode_src(w3, 0, ..)); corpus 0309 constant term off by 2. Always on.
-  Corpus (2139, same job): alias model 1209 pass / 338 fail -> 1486 / 7; no-alias 1254/291 -> 1384/115 (alias is the
-  target now). harness_error 0, synth 309 -> 325 (rest = finding 5 ops + NRM .w), --mutate still collapses, dark-frame
-  programs 0644/0648/0196/1274/0267 pass. nan_only 127 -> 181: all 59 new ones were real fails before, now NaN lanes only.
-  Left 7: 1054/1061/1065/1070/1073 = reference NaN artifact (Python max(nan, x) keeps NaN, GPU max drops it; r0 = NaN
-  from fp16 inf - inf), 1994 NaN-fed DIV, 1445 TXP on unit 14 (pre-existing, not 1-4). Every PS HLSL changes:
-  shader disk cache goes cold on the first run after B relinks.
+- [terminal C] FP DECOMPILER FIXES (2026-11-29, 42a63d3 + 423d22c + a98436b): src/compat/fp_decompiler/bl_fp_fix.inc +
+  fp_patch.cmake, applied by bl_patch_upstream in the root CMakeLists.txt AND by tools/fp_check +
+  tools/bl_shader_precompile (same patch list, copy in <build>/patched/; -DBL_FP_UNPATCHED=ON = upstream baseline).
+  BL_FP_FIX mask (unset = 15, 0 = upstream): 1 dest precision (sat, else HALF on fp32 -> inf at 65536, FIXED12/FIXED9
+  clamps, RPCS3 exempt ops); 2 every h write = _rsx_q16 (10 mantissa bits truncated, then half); 4 h/r aliasing via
+  uint4 u[48] bit image of r (only programs that cross views, exports/depth included) + raw packed words (FXC folds
+  asuint(asfloat(w)) -> 0 when it proves w < 2^16: packs keep bits in u[], MOV r<-r copies u, unpacks read u);
+  8 IFE/LOOP/REP/BRK branch on ANY cond-swizzled CC lane (RPCS3; upstream used lane 0). Always on: SRC2 abs (w3 bit 18).
+  Corpus with session E fpref incl. flow control (934dab7): unpatched 1536 pass / 589 fail -> 2066 / 6 (WARP),
+  RTX identical (BL_FP_FIX=7 on RTX: 2065 / 8). 0 decompile/compile failures, incl. the live entry point with
+  shadow/gamma/expand/vol masks (max HLSL 190 KB < 256 KB). Dark-frame programs pass. Left 6: 1054/1061/1065/1070/1073
+  (NaN from fp16 inf-inf reaching a DIV-sat lane), 1445 (TXP unit 14, pre-existing). Shader disk cache is keyed by
+  HLSL hash + memcmp, so stale blobs cannot load.
+  Game (B): fb_run67 fixes ON: lower half brighter; a blue/purple rock at frame 14400 (run62/64/66: grey noise) is the
+  only regression candidate, unreproduced since (sector streaming makes resident meshes random per run; runs 69/70 show
+  no rock). The HUD white box / lower-right grey box are pre-existing (fb_run62). If the rock returns: same camera with
+  BL_FP_FIX=15 vs 7 vs 3 vs 1 + LD_HLSL_DUMP isolates the part. Per-draw 69-vs-70 A/B is useless (inputs differ).
 
 ## Known gaps (provisional: generated NID table vs imports, 261/380)
 Not in gen table: cellFiber (7), cellSpursJq (9), cellSpurs trace/join2, sys_net (26), cellHttp (11),
