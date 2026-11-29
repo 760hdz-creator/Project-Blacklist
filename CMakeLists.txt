@@ -146,6 +146,8 @@ bl_patch_upstream(libs/video/cellGcmSys.c
         # report reads come from the guest record; ZPASS reports carry a rising counter.
         "static u32 gcm_io2ea(u32 io)"
         "#include \"${CMAKE_CURRENT_SOURCE_DIR}/src/compat/gcm_reports/bl_report_main.inc\"\nstatic u32 gcm_io2ea(u32 io)"
+        "if (m == 0x1A8) s_report_dma = v@SEMI@"
+        "if (m == 0x17C8u) bl_zpass_clear(v)@SEMI@  /* Project Blacklist: CLEAR_REPORT_VALUE */\n    if (m == 0x1A8) s_report_dma = v@SEMI@"
         "const u32 val = (v >> 24) == 1u ? 0xFFFFu : 0u@SEMI@"
         "const u32 val = (v >> 24) == 1u ? bl_zpass_value() : 0u@SEMI@  /* Project Blacklist: rising ZPASS count */"
         "u32 cellGcmGetReportDataLocation(u32 index, u32 location)"

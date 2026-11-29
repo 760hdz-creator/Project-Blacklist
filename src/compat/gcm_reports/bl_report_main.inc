@@ -34,13 +34,37 @@ static int bl_report_ts_on(void)
     return on;
 }
 
+/* ZPASS value. Hardware: CLEAR_REPORT_VALUE(1) (NV4097 0x17C8) zeroes the pass counter, and a
+ * GET_REPORT type 1 returns the samples since then. We do not count samples, so each type-1 report
+ * advances a fake counter by 0x100. Default (terminal A interim, after fb_run83's sky sprites): report
+ * the counter RELATIVE to the last clear, so an end-only read returns a small count (0x100 * reports
+ * since the clear) instead of an absolute value that made every flare/corona fully visible.
+ * Pairs (end - begin) are unchanged. BLACKLIST_ZPASS=abs keeps the absolute counter (3d116a8). */
+static u32 s_bl_zp_n = 0x10000u, s_bl_zp_clear = 0x10000u;
+
+static int bl_zpass_abs(void)
+{
+    static int a = -1;
+    if (a < 0) { const char* e = getenv("BLACKLIST_ZPASS"); a = e && !strcmp(e, "abs"); }
+    return a;
+}
+
+static void bl_zpass_clear(u32 v)
+{
+    static int n = 0;
+    if (v != 1u) return;   /* CELL_GCM_ZPASS_PIXEL_CNT = 1; others are zcull stats */
+    s_bl_zp_clear = s_bl_zp_n;
+    if (n < 4) { n++; printf("[gcm-report] CLEAR_REPORT_VALUE(ZPASS) at counter 0x%X\n", s_bl_zp_n); }
+}
+
 static u32 bl_zpass_value(void)
 {
-    static u32 n = 0x10000u;
     if (!bl_zpass_on()) return 0xFFFFu;
-    n += 0x100u;
-    if (n < 0x10000u) n = 0x10000u; /* after a wrap: stay non-zero and above the old fixed value */
-    return n;
+    s_bl_zp_n += 0x100u;
+    if (s_bl_zp_n < 0x10000u) s_bl_zp_n = 0x10000u; /* after a wrap: stay non-zero */
+    if (bl_zpass_abs()) return s_bl_zp_n;
+    const u32 rel = s_bl_zp_n - s_bl_zp_clear;
+    return rel ? rel : 0x100u;
 }
 
 /* EA of main-memory report record `index` (16 bytes: u64 timer, u32 value, u32 pad), or 0. */
