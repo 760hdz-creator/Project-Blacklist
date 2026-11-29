@@ -1,0 +1,892 @@
+#!/usr/bin/env python3
+"""Recover function names for the lifted EBOOT and symbolize run logs.
+
+Two modes:
+
+  symbolize.py build [--elf PATH] [--gen DIR] [--out PATH]
+      Analyse game/PS3_GAME/USRDIR/EBOOT.elf plus the lifted tables in
+      src/gen/ppu and write out/symbols/symbols.json (game-derived, never
+      commit it).
+
+  symbolize.py [--symbols PATH] [--keep-addr] [--coverage] LOG [LOG...]
+      Rewrite func_XXXXXXXX+0xNN, lr/addr/cia/pc 0xXXXXXXXX and the
+      "< 0xXXXXXXXX" links of [PROF] chains into name+offset, to stdout.
+      --coverage prints how many hot [PROF]/[GSTACK] addresses got a name
+      to stderr instead of the rewritten log.
+
+Name sources (strongest first, a weaker one never overrides a stronger one):
+  strong  import stubs (NID name), lv2 syscall wrappers, UnrealScript native
+          tables (name string + member pointer), C++ RTTI vtable slots
+  medium  __PRETTY_FUNCTION__-style strings, source-file strings plus a hint,
+          strings referenced by exactly one function
+  weak    call-graph propagation: thin wrappers, sole-caller helpers,
+          functions that only reach a few imports
+
+Python stdlib only. Run with .venv/Scripts/python -I.
+"""
+import argparse
+import bisect
+import collections
+import json
+import os
+import re
+import struct
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEF_ELF = os.path.join(ROOT, "game", "PS3_GAME", "USRDIR", "EBOOT.elf")
+DEF_GEN = os.path.join(ROOT, "src", "gen", "ppu")
+DEF_OUT = os.path.join(ROOT, "out", "symbols", "symbols.json")
+DEF_IMPORTS = os.path.join(ROOT, "out", "lift", "EBOOT.imports.json")
+SYSCALL_H = os.path.join(ROOT, "external", "ps3recomp", "runtime", "syscalls", "lv2_syscall_table.h")
+
+RANK = {"strong": 3, "medium": 2, "weak": 1}
+
+
+# --------------------------------------------------------------------------- ELF
+
+class Elf:
+    def __init__(self, path):
+        d = self.d = open(path, "rb").read()
+        if d[:4] != b"\x7fELF" or d[4] != 2 or d[5] != 2:
+            raise SystemExit(f"{path}: not a big-endian ELF64")
+        phoff, shoff = struct.unpack(">QQ", d[0x20:0x30])
+        phnum, = struct.unpack(">H", d[0x38:0x3A])
+        shnum, shstrndx = struct.unpack(">HH", d[0x3C:0x40])
+        self.segs = []
+        for i in range(phnum):
+            p_type, p_flags, off, va, _pa, fsz, msz, _al = struct.unpack(
+                ">IIQQQQQQ", d[phoff + i * 56:phoff + i * 56 + 56])
+            if p_type == 1 and fsz:
+                self.segs.append((va, off, fsz, p_flags))
+        self.sections = []
+        if shnum:
+            raw = [struct.unpack(">IIQQQQIIQQ", d[shoff + i * 64:shoff + i * 64 + 64])
+                   for i in range(shnum)]
+            so = raw[shstrndx][4]
+            for s in raw:
+                name = d[so + s[0]:d.index(b"\0", so + s[0])].decode("latin-1")
+                # name, type, flags, addr, offset, size
+                self.sections.append((name, s[1], s[2], s[3], s[4], s[5]))
+
+    def off(self, va, n=1):
+        for sva, off, fsz, _f in self.segs:
+            if sva <= va and va + n <= sva + fsz:
+                return off + va - sva
+        return None
+
+    def u32(self, va):
+        o = self.off(va, 4)
+        return struct.unpack_from(">I", self.d, o)[0] if o is not None else None
+
+    def cstr(self, va, maxlen=400):
+        """Printable NUL-terminated string at va (va may point into a merged tail)."""
+        o = self.off(va)
+        if o is None:
+            return None
+        d = self.d
+        end = d.find(b"\0", o, o + maxlen + 1)
+        if end < 0 or end - o < 4:
+            return None
+        s = d[o:end]
+        for b in s:
+            if not (0x20 <= b < 0x7F or b in (9, 10, 13)):
+                return None
+        return s.decode("ascii")
+
+
+# ---------------------------------------------------------------- generated code
+
+def load_function_table(gen):
+    path = os.path.join(gen, "ppu_recomp_table.cpp")
+    starts = set()
+    with open(path, encoding="latin-1") as f:
+        for line in f:
+            m = re.match(r"\s*\{ 0x([0-9A-Fa-f]+)ULL, func_", line)
+            if m:
+                starts.add(int(m.group(1), 16))
+    return starts
+
+
+def load_hle_nids(gen):
+    names = {}
+    pat = re.compile(r'ps3_hle_register\(0x([0-9A-Fa-f]+)u, "([^"]+)"')
+    with open(os.path.join(gen, "ppu_hle_nids.cpp"), encoding="latin-1") as f:
+        for line in f:
+            m = pat.search(line)
+            if m:
+                names.setdefault(int(m.group(1), 16), m.group(2))
+    return names
+
+
+def load_stubs(gen):
+    """func address -> NID for every lifted import stub (ps3_hle_call)."""
+    stubs = {}
+    cur = None
+    fpat = re.compile(r"^void func_([0-9A-F]{8})\(ppu_context\* ctx\)")
+    for fn in sorted(os.listdir(gen)):
+        if not fn.startswith("ppu_recomp_") or not fn.endswith(".cpp"):
+            continue
+        path = os.path.join(gen, fn)
+        # Only the last chunks hold stubs; check cheaply before line parsing.
+        with open(path, "rb") as f:
+            data = f.read()
+        if b"ps3_hle_call(0x" not in data:
+            continue
+        for line in data.decode("latin-1").splitlines():
+            m = fpat.match(line)
+            if m:
+                cur = int(m.group(1), 16)
+                continue
+            m = re.search(r"ps3_hle_call\(0x([0-9A-Fa-f]+)u, ctx\)", line)
+            if m and cur is not None:
+                stubs[cur] = int(m.group(1), 16)
+    return stubs
+
+
+def load_imports_json(path):
+    out = {}
+    if os.path.exists(path):
+        for e in json.load(open(path)):
+            out[int(e["stub"], 16)] = (e.get("library", "?"), int(e["nid"], 16))
+    return out
+
+
+def load_syscalls(path):
+    names = {}
+    if os.path.exists(path):
+        for line in open(path, encoding="latin-1"):
+            m = re.match(r"#define\s+SYS_(\w+)\s+(\d+)\b", line)
+            if m:
+                names.setdefault(int(m.group(2)), "sys_" + m.group(1).lower())
+    return names
+
+
+# ------------------------------------------------------------------ helpers
+
+def demangle_ti(s):
+    """'12hkBaseObject' / 'N5Storm4CoreE' -> 'hkBaseObject' / 'Storm::Core'."""
+    nested = s.startswith("N") and s.endswith("E")
+    if nested:
+        s = s[1:-1]
+    parts, i = [], 0
+    while i < len(s):
+        m = re.match(r"\d+", s[i:])
+        if not m:
+            return None
+        n = int(m.group())
+        i += len(m.group())
+        if n == 0 or i + n > len(s):
+            return None
+        p = s[i:i + n]
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", p):
+            return None
+        parts.append(p)
+        i += n
+    if not parts or (len(parts) > 1 and not nested):
+        return None
+    return "::".join(parts)
+
+
+IDENT = re.compile(r"[A-Za-z_][A-Za-z_0-9]*(::[A-Za-z_~][A-Za-z_0-9]*)*")
+SRCFILE = re.compile(r"[\w./\\:-]*\.(cpp|cc|c|h|hpp|inl)$", re.I)
+PRETTY = re.compile(r"((?:[A-Za-z_][A-Za-z_0-9]*::)+~?[A-Za-z_][A-Za-z_0-9]*)\s*\(")
+
+
+def wordy(s):
+    """Reject printable byte runs that are not text (e.g. 'hjltzL')."""
+    letters = [c for c in s if c.isalpha()]
+    if len(letters) < 5:
+        return False
+    vowels = sum(c in "aeiouyAEIOUY" for c in letters)
+    return vowels * 5 >= len(letters)
+
+
+def snippet(s, n=40):
+    s = re.sub(r"%[-+ #0-9.]*[a-zA-Z]", "", s)
+    s = re.sub(r"[^A-Za-z0-9_:]+", "_", s).strip("_")
+    return s[:n].rstrip("_") or None
+
+
+# ------------------------------------------------------------------ analysis
+
+class Builder:
+    def __init__(self, elf_path, gen, imports_path):
+        print("[sym] reading ELF", file=sys.stderr)
+        self.elf = Elf(elf_path)
+        print("[sym] reading lifted tables", file=sys.stderr)
+        self.table = load_function_table(gen)
+        self.nid_names = load_hle_nids(gen)
+        self.stubs = load_stubs(gen)
+        self.imports = load_imports_json(imports_path)
+        self.sysnames = load_syscalls(SYSCALL_H)
+        starts = set(self.table) | set(self.stubs) | set(self.imports)
+        self.starts = sorted(starts)
+        self.start_set = starts
+        self.find_code_and_opd()
+        self.names = {}  # addr -> dict(name, confidence, source, evidence)
+        self.stats = collections.Counter()
+
+    # -- layout
+    def find_code_and_opd(self):
+        e = self.elf
+        best = None
+        for name, _t, flags, addr, off, size in e.sections:
+            if size < 64 or size % 8 or addr == 0:
+                continue
+            c = collections.Counter()
+            n = min(size // 8, 4096)
+            for i in range(n):
+                c[e.u32(addr + i * 8 + 4)] += 1
+            toc, cnt = c.most_common(1)[0]
+            if toc and cnt > n * 0.9 and (best is None or size > best[2]):
+                best = (addr, toc, size)
+        if not best:
+            raise SystemExit("no .opd section found")
+        self.opd_lo, self.toc, sz = best
+        self.opd_hi = self.opd_lo + sz
+        execs = [(a, a + s) for _n, _t, fl, a, _o, s in e.sections if fl & 4 and a]
+        self.code_lo = min(a for a, _ in execs)
+        self.code_hi = max(b for _, b in execs)
+        print(f"[sym] code {self.code_lo:#x}-{self.code_hi:#x} opd {self.opd_lo:#x}-{self.opd_hi:#x}"
+              f" toc {self.toc:#x}, {len(self.starts)} functions", file=sys.stderr)
+
+    def func_end(self, i):
+        return self.starts[i + 1] if i + 1 < len(self.starts) else self.code_hi
+
+    def containing(self, a):
+        i = bisect.bisect_right(self.starts, a) - 1
+        if i < 0 or a >= self.func_end(i) or a >= self.code_hi:
+            return None
+        return self.starts[i]
+
+    def opd_target(self, p):
+        # Any {code address, TOC} pair is a function descriptor; most live in
+        # .opd but some sit in neighbouring sections.
+        if p % 4 or not (0x10000 <= p < 0x80000000):
+            return None
+        if self.elf.u32(p + 4) != self.toc:
+            return None
+        t = self.elf.u32(p)
+        if t is not None and self.code_lo <= t < self.code_hi:
+            return t
+        return None
+
+    def put(self, addr, name, conf, source, evidence):
+        cur = self.names.get(addr)
+        if cur and RANK[cur["confidence"]] >= RANK[conf]:
+            return False
+        self.names[addr] = {"name": name, "confidence": conf, "source": source, "evidence": evidence}
+        return True
+
+    # -- pass 1: decode every function once
+    def scan_code(self):
+        print("[sym] decoding code", file=sys.stderr)
+        e, d = self.elf, self.elf.d
+        toc = self.toc
+        self.calls = {}      # func -> set(callee starts)
+        self.callers = collections.defaultdict(set)
+        self.consts = {}     # func -> set(constant addresses built in it)
+        self.ninsn = {}
+        self.syscalls = {}   # func -> list of syscall numbers
+        u32 = e.u32
+        unpack = struct.unpack_from
+        starts = self.starts
+        for i, fa in enumerate(starts):
+            fe = self.func_end(i)
+            o = e.off(fa, 4)
+            if o is None:
+                continue
+            n = (fe - fa) // 4
+            self.ninsn[fa] = n
+            reg = {}
+            consts = set()
+            calls = set()
+            scs = []
+            for k in range(n):
+                w = unpack(">I", d, o + 4 * k)[0]
+                op = w >> 26
+                rd_ = (w >> 21) & 31
+                ra = (w >> 16) & 31
+                if op in (12, 13, 14, 15):  # addic / addic. / addi / addis
+                    imm = w & 0xFFFF
+                    if imm & 0x8000:
+                        imm -= 0x10000
+                    if op == 15:
+                        imm <<= 16
+                    if ra == 0 and op >= 14:
+                        v = imm & 0xFFFFFFFF
+                    elif ra == 2:
+                        v = (toc + imm) & 0xFFFFFFFF
+                    elif ra in reg:
+                        v = (reg[ra] + imm) & 0xFFFFFFFF
+                    else:
+                        reg.pop(rd_, None)
+                        continue
+                    reg[rd_] = v
+                    if op != 15 or ra == 2:
+                        consts.add(v)
+                elif op == 24 or op == 25:  # ori / oris: rA = rS | uimm
+                    if rd_ in reg:
+                        v = reg[rd_] | ((w & 0xFFFF) << (16 if op == 25 else 0))
+                        reg[ra] = v
+                        consts.add(v)
+                    else:
+                        reg.pop(ra, None)
+                elif op == 32 or op == 58:  # lwz / ld (ds form xo 0)
+                    if op == 58 and (w & 3) != 0:
+                        reg.pop(rd_, None)
+                        continue
+                    imm = w & (0xFFFF if op == 32 else 0xFFFC)
+                    if imm & 0x8000:
+                        imm -= 0x10000
+                    base = toc if ra == 2 else reg.get(ra)
+                    if base is not None:
+                        ea = (base + imm) & 0xFFFFFFFF
+                        v = u32(ea + (4 if op == 58 else 0))
+                        if v is not None:
+                            reg[rd_] = v
+                            consts.add(v)
+                            continue
+                    reg.pop(rd_, None)
+                elif op == 18:  # b / bl
+                    li = w & 0x03FFFFFC
+                    if li & 0x02000000:
+                        li -= 0x04000000
+                    t = (li if w & 2 else fa + 4 * k + li) & 0xFFFFFFFF
+                    if w & 1 or not (fa <= t < fe):
+                        c = t if t in self.start_set else self.containing(t)
+                        if c is not None and c != fa:
+                            calls.add(c)
+                    if w & 1:
+                        for r in (0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12):
+                            reg.pop(r, None)
+                elif w == 0x44000002:  # sc
+                    scs.append(reg.get(11))
+                elif op == 31:
+                    xo = (w >> 1) & 0x3FF
+                    rb = (w >> 11) & 31
+                    if xo == 444 and rd_ == rb:  # mr rA, rS
+                        if rd_ in reg:
+                            reg[ra] = reg[rd_]
+                        else:
+                            reg.pop(ra, None)
+                    elif xo in (151, 215, 149, 181, 150, 214, 663, 727, 759, 695, 983):
+                        pass  # stores: no GPR written (update forms ignored)
+                    else:
+                        reg.pop(rd_, None)
+                        reg.pop(ra, None)
+                elif op in (36, 37, 38, 39, 44, 45, 52, 53, 54, 55, 62, 47, 16, 19, 10, 11):
+                    pass  # stores, stfs, branches, cmp: no GPR result we track
+                else:
+                    reg.pop(rd_, None)
+                    if op in (20, 21, 23, 26, 27, 28, 29, 30):
+                        reg.pop(ra, None)
+            self.consts[fa] = consts
+            self.calls[fa] = calls
+            for c in calls:
+                self.callers[c].add(fa)
+            if scs:
+                self.syscalls[fa] = scs
+
+    # -- compiler register save/restore helpers (_savegpr0_N etc.)
+    def name_helpers(self):
+        e, d = self.elf, self.elf.d
+        self.helpers = set()
+        kinds = {62: "_savegpr", 58: "_restgpr", 54: "_savefpr", 50: "_restfpr"}
+        for fa in self.starts:
+            o = e.off(fa, 4)
+            if o is None:
+                continue
+            first = None
+            ok = False
+            for k in range(64):
+                w = struct.unpack_from(">I", d, o + 4 * k)[0]
+                op, rt, ra = w >> 26, (w >> 21) & 31, (w >> 16) & 31
+                if w == 0x4E800020:  # blr
+                    ok = first is not None
+                    break
+                if op in kinds and ra in (1, 11, 12) and (op not in (58, 62) or (w & 3) == 0):
+                    if first is None:
+                        first = (op, rt, ra)
+                    continue
+                if w in (0x7C0803A6, 0x7C0802A6):  # mtlr r0 / mflr r0
+                    continue
+                if op == 14 and ra in (1, 11, 12) and rt in (0, 11, 12):  # addi rX,r11/r12,-N
+                    continue
+                if op == 31 and ((w >> 1) & 0x3FF) in (231, 103) and ((w >> 11) & 31) in (0, 11, 12):
+                    if first is None:
+                        first = (231 if ((w >> 1) & 0x3FF) == 231 else 103, rt, 0)
+                    continue
+                if op == 31 and ((w >> 1) & 0x3FF) == 444 and ra == 1:  # mr r1,r11
+                    continue
+                break
+            if not ok:
+                continue
+            op, rt, ra = first
+            if op in (231, 103):
+                nm = ("_savevr_" if op == 231 else "_restvr_") + str(rt)
+            else:
+                nm = kinds[op] + ("1_" if ra == 12 else "0_") + str(rt)
+            self.helpers.add(fa)
+            self.put(fa, nm, "strong", "pattern", "register save/restore sequence ending in blr")
+        self.stats["pattern"] = len(self.helpers)
+        # functions whose descriptor (OPD) address is built in code: indirect edges
+        self.fnptr_refs = collections.defaultdict(set)
+        for fa, cs in self.consts.items():
+            for v in cs:
+                t = self.opd_target(v) if 0x10000 <= v < 0x80000000 else None
+                if t is not None and t != fa:
+                    self.fnptr_refs[t].add(fa)
+        for fa in self.calls:
+            self.calls[fa] = {c for c in self.calls[fa] if c not in self.helpers}
+        for h in self.helpers:
+            self.callers.pop(h, None)
+        print(f"[sym] save/restore helpers {len(self.helpers)}", file=sys.stderr)
+
+    # -- strong sources
+    def name_imports(self):
+        for fa, nid in self.stubs.items():
+            nm = self.nid_names.get(nid)
+            lib = self.imports.get(fa, ("?",))[0]
+            if nm is None:
+                nm = f"{lib}:{nid:#010x}"
+            self.put(fa, nm, "strong", "import", f"import stub, NID {nid:#010x}, library {lib}")
+            self.stats["import"] += 1
+        for fa, (lib, nid) in self.imports.items():
+            if fa not in self.stubs:
+                nm = self.nid_names.get(nid, f"{lib}:{nid:#010x}")
+                if self.put(fa, nm, "strong", "import", f"EBOOT.imports.json stub, NID {nid:#010x}, library {lib}"):
+                    self.stats["import"] += 1
+
+    def name_syscalls(self, small_only):
+        for fa, scs in self.syscalls.items():
+            known = sorted({s for s in scs if s is not None})
+            if not known:
+                continue
+            labels = [self.sysnames.get(s, f"syscall_{s}") for s in known]
+            if self.ninsn.get(fa, 999) <= 32 and len(known) == 1:
+                self.put(fa, "lv2:" + labels[0], "strong", "syscall",
+                         f"sc with r11={known[0]} in a {self.ninsn[fa]}-instruction function")
+                self.stats["syscall"] += 1
+            elif not small_only:
+                self.put(fa, "uses_lv2:" + "+".join(labels[:3]), "medium", "syscall",
+                         f"sc with r11={known} in a {self.ninsn.get(fa)}-instruction function")
+                self.stats["syscall_body"] += 1
+
+    def name_native_tables(self):
+        """{char* name, OPD* fn, 0} member-pointer tables (UnrealScript natives etc.)."""
+        e = self.elf
+        found = 0
+        hits = 0
+        for sva, off, fsz, flags in e.segs:
+            words = struct.unpack_from(f">{fsz // 4}I", e.d, off)
+            for k in range(len(words) - 2):
+                if self.code_lo <= sva + 4 * k < self.code_hi:
+                    continue
+                p, f = words[k], words[k + 1]
+                if f & 3 or words[k + 2] != 0 or f < 0x10000:
+                    continue
+                s = e.cstr(p)
+                if not s or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{3,}", s):
+                    continue
+                t = self.opd_target(f)
+                if t is None:
+                    continue
+                found += 1
+                if t in self.start_set:
+                    hits += 1
+                m = re.fullmatch(r"int([A-Z][A-Za-z0-9_]*?)(exec[A-Za-z0-9_]+)", s)
+                nm = f"{m.group(1)}::{m.group(2)}" if m else s
+                if self.put(t, nm, "strong", "native_table",
+                            f"native table at {sva + 4 * k:#x}: name \"{s}\", OPD {f:#x}"):
+                    self.stats["native_table"] += 1
+        print(f"[sym] native table entries {found}, exact function starts {hits}", file=sys.stderr)
+
+    def name_rtti(self):
+        e = self.elf
+        # typeinfo name strings
+        tinames = {}
+        for m in re.finditer(rb"(?<=\x00)N?\d+[A-Za-z_][A-Za-z_0-9]*E?(?=\x00)", e.d):
+            s = m.group().decode()
+            cls = demangle_ti(s)
+            if cls:
+                for sva, off, fsz, _f in e.segs:
+                    if off <= m.start() < off + fsz:
+                        tinames[sva + m.start() - off] = cls
+        # index all aligned data words -> positions
+        datawords = collections.defaultdict(list)
+        for sva, off, fsz, flags in e.segs:
+            words = struct.unpack_from(f">{fsz // 4}I", e.d, off)
+            for k, w in enumerate(words):
+                if self.code_lo <= sva + 4 * k < self.code_hi:
+                    continue
+                if w in tinames or w > 0x10000:
+                    datawords[w].append(sva + 4 * k)
+        self._datawords = datawords
+        slots_of = collections.defaultdict(list)  # func -> [(class, slot, nslots)]
+        vtables = 0
+        for nva, cls in tinames.items():
+            for ref in datawords.get(nva, ()):
+                ti = ref - 4
+                for vref in datawords.get(ti, ()):
+                    slots = []
+                    a = vref + 4
+                    if e.u32(a) == 0:  # SNC layout: {typeinfo, 0, slot0, ...}
+                        a += 4
+                    while True:
+                        w = e.u32(a)
+                        t = self.opd_target(w) if w is not None else None
+                        if t is None:
+                            break
+                        slots.append(t)
+                        a += 4
+                    if not slots:
+                        continue
+                    vtables += 1
+                    for i, t in enumerate(slots):
+                        slots_of[t].append((cls, i, len(slots)))
+        named = 0
+        for t, lst in slots_of.items():
+            classes = {c for c, _, _ in lst}
+            if len(classes) > 12:
+                continue  # __cxa_pure_virtual or a shared stub
+            cls, i, _n = min(lst, key=lambda x: (x[2], x[0]))
+            ev = f"vtable slot {i} of {cls}"
+            if len(classes) > 1:
+                ev += f" (also in {len(classes) - 1} other vtables)"
+            if self.put(t, f"{cls}::vf{i}", "strong", "rtti", ev):
+                named += 1
+        self.stats["rtti"] += named
+        print(f"[sym] typeinfo names {len(tinames)}, vtables {vtables}, slots named {named}", file=sys.stderr)
+
+    # -- medium: strings
+    def name_strings(self):
+        e = self.elf
+        strs = {}  # func -> list of strings
+        refcount = collections.Counter()
+        for fa, cs in self.consts.items():
+            lst = []
+            for v in cs:
+                if self.code_lo <= v < self.code_hi:
+                    continue
+                s = e.cstr(v)
+                if not s:
+                    continue
+                o = e.off(v)
+                # A pointer into the middle of a run must still look like text
+                # (tail merging gives '.cpp' etc.); random byte runs do not.
+                if (o and e.d[o - 1] != 0 or len(s) < 6) and not wordy(s) and not SRCFILE.fullmatch(s):
+                    continue
+                lst.append((v, s))
+            if lst:
+                strs[fa] = lst
+                for v, _s in lst:
+                    refcount[v] += 1
+        self.func_strings = strs
+        for fa, lst in strs.items():
+            uniq = [(v, s) for v, s in lst if refcount[v] == 1]
+            # 1. __PRETTY_FUNCTION__ / "Class::Method()" text
+            best = None
+            for v, s in uniq:
+                m = PRETTY.search(s)
+                if m and (best is None or len(m.group(1)) > len(best[1])):
+                    best = (v, m.group(1), s)
+            if best:
+                self.put(fa, best[1], "medium", "string_funcname",
+                         f"unique string at {best[0]:#x}: {best[2][:120]!r}")
+                self.stats["string_funcname"] += 1
+                continue
+            # 2. source file + hint
+            files = [(v, s) for v, s in lst if SRCFILE.fullmatch(s) and len(s) > 6]
+            if files:
+                files.sort(key=lambda x: (not x[1].lower().endswith((".cpp", ".c", ".cc")), x[1]))
+                fv, fs = files[0]
+                base = re.split(r"[/\\]", fs)[-1]
+                hint, hv = None, None
+                for v, s in sorted(uniq, key=lambda x: x[1]):
+                    if SRCFILE.fullmatch(s):
+                        continue
+                    if IDENT.fullmatch(s) and ("::" in s or 4 <= len(s) <= 48):
+                        hint, hv = s, v
+                        break
+                if hint is None:
+                    for v, s in sorted(uniq, key=lambda x: len(x[1])):
+                        if not SRCFILE.fullmatch(s) and snippet(s):
+                            hint, hv = snippet(s, 32), v
+                            break
+                nm = f"{base}:{hint if hint else f'{fa:08X}'}"
+                ev = f"source file string at {fv:#x}: {fs!r}"
+                if hint:
+                    ev += f"; hint string at {hv:#x}"
+                self.put(fa, nm, "medium", "string_file", ev)
+                self.stats["string_file"] += 1
+                continue
+            # 3. any string referenced only by this function
+            cand = [(v, s) for v, s in uniq if snippet(s) and len(snippet(s)) >= 6 and wordy(s)]
+            if cand:
+                cand.sort(key=lambda x: (not IDENT.fullmatch(x[1]), -min(len(x[1]), 40)))
+                v, s = cand[0]
+                self.put(fa, "s:" + snippet(s, 40), "medium", "string_unique",
+                         f"unique string at {v:#x}: {s[:120]!r}")
+                self.stats["string_unique"] += 1
+                continue
+            # 4. a rare string shared by at most 4 functions (weak)
+            cand = [(refcount[v], v, s) for v, s in lst
+                    if refcount[v] <= 4 and snippet(s) and len(snippet(s)) >= 6 and wordy(s)]
+            if cand:
+                cand.sort(key=lambda x: (x[0], not IDENT.fullmatch(x[2]), -min(len(x[2]), 40)))
+                n, v, s = cand[0]
+                self.put(fa, "s:" + snippet(s, 40), "weak", "string_shared",
+                         f"string at {v:#x} shared by {n} functions: {s[:120]!r}")
+
+    # -- weak: call-graph propagation
+    def propagate(self, rounds=3):
+        base = lambda n: re.sub(r"(_wrapper\d*|_callee\d*|_caller|_fnptr)$", "", n)
+        for r in range(rounds):
+            new = {}
+            for fa in self.starts:
+                if fa in self.names:
+                    continue
+                calls = self.calls.get(fa, ())
+                n = self.ninsn.get(fa, 0)
+                named = [c for c in calls if c in self.names]
+                # thin wrapper: small body, one callee
+                if len(calls) == 1 and named and n <= 24:
+                    c = named[0]
+                    nm = self.names[c]["name"]
+                    new[fa] = (base(nm) + ("_wrapper" if r == 0 else f"_wrapper{r + 1}"),
+                               f"{n}-instruction wrapper around {c:08X} ({nm})")
+                    continue
+                # few imports only
+                imps = [c for c in named if self.names[c]["source"] == "import"]
+                if imps and len(imps) == len(calls) and len(imps) <= 3:
+                    nms = sorted({self.names[c]["name"] for c in imps})
+                    new[fa] = ("uses:" + "+".join(nms),
+                               f"only calls import stubs {', '.join(nms)}")
+                    continue
+                # one named callee among a few
+                strong_named = [c for c in named if self.names[c]["confidence"] != "weak"]
+                if len(strong_named) == 1 and len(calls) <= 3 and n <= 64:
+                    c = strong_named[0]
+                    nm = self.names[c]["name"]
+                    new[fa] = (base(nm) + "_caller",
+                               f"{n}-instruction function whose only named callee of {len(calls)} is {c:08X} ({nm})")
+                    continue
+                # sole caller is named
+                cs = self.callers.get(fa, ())
+                if len(cs) == 1:
+                    (c,) = cs
+                    if c in self.names and self.names[c]["confidence"] != "weak":
+                        nm = self.names[c]["name"]
+                        new[fa] = (base(nm) + ("_callee" if r == 0 else f"_callee{r + 1}"),
+                                   f"only caller is {c:08X} ({nm})")
+            for fa in self.starts:
+                if fa in self.names or fa in new or self.callers.get(fa):
+                    continue
+                refs = self.fnptr_refs.get(fa, ())
+                if len(refs) == 1:
+                    (c,) = refs
+                    if c in self.names and self.names[c]["confidence"] != "weak":
+                        nm = self.names[c]["name"]
+                        new[fa] = (base(nm) + "_fnptr",
+                                   f"no direct callers; its descriptor address is only taken in {c:08X} ({nm})")
+            for fa, (nm, ev) in new.items():
+                self.put(fa, nm, "weak", "propagated", ev)
+                self.stats["propagated"] += 1
+            if not new:
+                break
+
+    def dedupe(self):
+        seen = collections.Counter(v["name"] for v in self.names.values())
+        idx = collections.Counter()
+        for fa in sorted(self.names):
+            v = self.names[fa]
+            if seen[v["name"]] > 1 and v["source"] != "import":
+                idx[v["name"]] += 1
+                v["name"] = f"{v['name']}~{idx[v['name']]}"
+
+    def build(self):
+        self.scan_code()
+        self.name_helpers()
+        self.name_imports()
+        self.name_native_tables()
+        self.name_rtti()
+        self.name_syscalls(small_only=True)
+        self.name_strings()
+        self.name_syscalls(small_only=False)
+        self.propagate()
+        self.dedupe()
+        conf = collections.Counter(v["confidence"] for v in self.names.values())
+        src = collections.Counter(v["source"] for v in self.names.values())
+        total = len(self.starts)
+        print(f"[sym] named {len(self.names)}/{total} functions "
+              f"({100.0 * len(self.names) / total:.1f}%): " +
+              ", ".join(f"{k} {conf[k]}" for k in ("strong", "medium", "weak")), file=sys.stderr)
+        print("[sym] by source: " + ", ".join(f"{k} {v}" for k, v in src.most_common()), file=sys.stderr)
+        return {
+            "format": 1,
+            "elf_size": len(self.elf.d),
+            "toc": f"{self.toc:#x}",
+            "code": [f"{self.code_lo:#x}", f"{self.code_hi:#x}"],
+            "functions": [f"{a:08X}" for a in self.starts],
+            "names": {f"{a:08X}": v for a, v in sorted(self.names.items())},
+            "stats": {"total": total, "named": len(self.names), "by_confidence": dict(conf),
+                      "by_source": dict(src)},
+        }
+
+
+# --------------------------------------------------------------- symbolizer
+
+class Symbols:
+    def __init__(self, path):
+        if not os.path.exists(path):
+            raise SystemExit(f"{path} missing: run 'symbolize.py build' first")
+        j = json.load(open(path))
+        self.starts = [int(a, 16) for a in j["functions"]]
+        self.starts.sort()
+        self.code_hi = int(j["code"][1], 16)
+        self.names = {int(a, 16): v for a, v in j["names"].items()}
+
+    def func_of(self, a):
+        i = bisect.bisect_right(self.starts, a) - 1
+        if i < 0 or a >= self.code_hi:
+            return None
+        return self.starts[i]
+
+    def name_at(self, fa):
+        v = self.names.get(fa)
+        return v["name"] if v else None
+
+
+TOKEN = re.compile(
+    r"func_(?P<f>[0-9A-Fa-f]{8})(?P<o>\+0x[0-9A-Fa-f]+)?"
+    r"|(?P<kw>\blr=|\blr |\baddr=|\baddr |\bcia=|\bpc=|\bpc |< )0x(?P<a>[0-9A-Fa-f]{8})\b")
+
+
+def rewrite(line, sym, keep):
+    def sub(m):
+        if m.group("f"):
+            fa = int(m.group("f"), 16)
+            nm = sym.name_at(fa)
+            if not nm:
+                return m.group(0)
+            return nm + (m.group("o") or "") + (f"[{fa:08X}]" if keep else "")
+        a = int(m.group("a"), 16)
+        kw = m.group("kw")
+        if a == 0:
+            return m.group(0)
+        # lr and PROF chain links are return addresses: look up lr-4.
+        ret = kw.startswith(("lr", "<"))
+        fa = sym.func_of(a - 4 if ret else a)
+        nm = sym.name_at(fa) if fa is not None else None
+        if not nm:
+            return m.group(0)
+        return f"{kw}{nm}+{a - fa:#x}" + (f"[{a:08X}]" if keep else "")
+    return TOKEN.sub(sub, line)
+
+
+def coverage(paths, sym):
+    """Unique hot addresses and sample-weighted share named, split by confidence."""
+    pct_line = re.compile(r"\[PROF\]\s+([0-9.]+)%\s+(.*)")
+    uniq = {}            # func addr -> weight
+    hle_w = 0.0
+    total_w = 0.0
+    for p in paths:
+        for line in open(p, encoding="utf-8", errors="replace"):
+            if "[PROF]" in line:
+                m = pct_line.search(line)
+                if not m:
+                    continue
+                w = float(m.group(1))
+                body = m.group(2)
+                total_w += w
+                if body.startswith("HLE"):
+                    hle_w += w
+                    continue
+                m2 = re.match(r"lr 0x([0-9A-Fa-f]{8})", body)
+                if not m2:
+                    continue
+                a = int(m2.group(1), 16)
+                fa = sym.func_of(a - 4)
+                if fa is not None:
+                    uniq[fa] = uniq.get(fa, 0.0) + w
+                for c in re.findall(r"< 0x([0-9A-Fa-f]{8})", body):
+                    a = int(c, 16)
+                    if a:
+                        fa = sym.func_of(a - 4)
+                        if fa is not None:
+                            uniq.setdefault(fa, 0.0)
+            elif "[GSTACK" in line:
+                for f in re.findall(r"func_([0-9A-Fa-f]{8})", line):
+                    uniq.setdefault(int(f, 16), 0.0)
+                m = re.search(r"\blr=0x([0-9A-Fa-f]{8})", line)
+                if m and int(m.group(1), 16):
+                    fa = sym.func_of(int(m.group(1), 16) - 4)
+                    if fa is not None:
+                        uniq.setdefault(fa, 0.0)
+    leaf = {fa for fa, w in uniq.items() if w > 0}
+    lnamed = sum(1 for fa in leaf if fa in sym.names)
+    lstrong = sum(1 for fa in leaf if sym.names.get(fa, {}).get("confidence") in ("strong", "medium"))
+    by = collections.Counter()
+    byw = collections.Counter()
+    for fa, w in uniq.items():
+        v = sym.names.get(fa)
+        c = v["confidence"] if v else "none"
+        by[c] += 1
+        byw[c] += w
+    n = len(uniq)
+    wsum = sum(uniq.values())
+    out = [f"hot functions: {n} unique (from [PROF] lr/chain and [GSTACK] frames)"]
+    for c in ("strong", "medium", "weak", "none"):
+        out.append(f"  {c:6s} {by[c]:5d} ({100.0 * by[c] / max(n, 1):5.1f}%)  "
+                   f"sample weight {100.0 * byw[c] / max(wsum, 1e-9):5.1f}%")
+    named = n - by["none"]
+    out.append(f"  named: {named}/{n} unique ({100.0 * named / max(n, 1):.1f}%), "
+               f"{100.0 * (wsum - byw['none']) / max(wsum, 1e-9):.1f}% of non-HLE PROF samples")
+    out.append(f"  [PROF] leaf lr functions: {lnamed}/{len(leaf)} named "
+               f"({lstrong} strong/medium)")
+    out.append(f"  HLE samples (not in the denominator): {100.0 * hle_w / max(total_w, 1e-9):.1f}% of PROF weight")
+    return "\n".join(out)
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "build":
+        ap = argparse.ArgumentParser(prog="symbolize.py build")
+        ap.add_argument("--elf", default=DEF_ELF)
+        ap.add_argument("--gen", default=DEF_GEN)
+        ap.add_argument("--imports", default=DEF_IMPORTS)
+        ap.add_argument("--out", default=DEF_OUT)
+        a = ap.parse_args(sys.argv[2:])
+        res = Builder(a.elf, a.gen, a.imports).build()
+        os.makedirs(os.path.dirname(a.out), exist_ok=True)
+        with open(a.out, "w") as f:
+            json.dump(res, f, indent=0)
+        print(f"[sym] wrote {os.path.relpath(a.out, ROOT)}", file=sys.stderr)
+        return
+    ap = argparse.ArgumentParser(prog="symbolize.py")
+    ap.add_argument("logs", nargs="+")
+    ap.add_argument("--symbols", default=DEF_OUT)
+    ap.add_argument("--keep-addr", action="store_true", help="append [XXXXXXXX] after each name")
+    ap.add_argument("--coverage", action="store_true", help="print hot-address coverage only")
+    a = ap.parse_args()
+    sym = Symbols(a.symbols)
+    if a.coverage:
+        print(coverage(a.logs, sym), file=sys.stderr)
+        return
+    out = sys.stdout
+    try:
+        for p in a.logs:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    out.write(rewrite(line, sym, a.keep_addr))
+        out.flush()
+    except (BrokenPipeError, OSError):  # reader (head, less) closed the pipe
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    main()
