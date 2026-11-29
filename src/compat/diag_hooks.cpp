@@ -14,6 +14,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <math.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -146,8 +148,91 @@ static DWORD WINAPI stream_diag_thread(void*)
     return 0;
 }
 
+/* BLACKLIST_DIAG_PROPS=1 (terminal A, static map in docs/SECTOR_STREAMING.md section 10): wraps
+ * vt[D3DRenderer_DepthMaterialProps]::vf29 (01235D08, reached through the vtable) and, once per second,
+ * prints the visible-prop list the frame is about to sort and LOD-fade (0128ED7C):
+ *   R = r3 (renderer), X = [R+0x54E8] (render context: +0xC settings, +0x2454 camera position, or
+ *   [X+0x20C8]+0x150 when byte X+0x24A4 is set), L = [R+0x44] (prop list: +0x34 entries of 0x18 B,
+ *   +0x38 count; entry +0 = prop). Prop +0xD0 position, +0x14A / +0x14C fade bytes (0x14A == 0 = not
+ *   drawn), +0xFC LOD info. Settings (reflection schema 00BED854, ctor 00BF1210): +0x204
+ *   screen_cull_scale (1.0), +0x2AC lod_size_1 (0.18), +0x2B0 lod_size_2 (0.045), +0x2A9 LOD-fade enable.
+ * Overrides, written into the settings on every call (one-run tests):
+ *   BLACKLIST_CULL_SCALE=<float>  settings+0x204;  BLACKLIST_LOD_SIZE=<float>  +0x2AC and +0x2B0. */
+static float rdf(uint32_t ea) { uint32_t u = rd32(ea); float f; memcpy(&f, &u, 4); return f; }
+static void wrf(uint32_t ea, float f) { uint32_t u; memcpy(&u, &f, 4); if (guest_ok(ea, 4)) vm_write32(ea, u); }
+
+static void props_census(uint32_t R, unsigned t, const char* ph)
+{
+    const uint32_t X = rd32(R + 0x54E8);
+    if (!X || X == 0xDEADDEADu) { fprintf(stderr, "[diag-props] %s t=%u R=0x%08X no render context\n", ph, t, R); return; }
+    const uint32_t S = rd32(X + 0xC);
+    const uint32_t view = rd32(X + 0x20C8);
+    const bool alt = guest_ok(X + 0x24A4, 1) && vm_base[X + 0x24A4];
+    const uint32_t cam = alt ? view + 0x150 : X + 0x2454;
+    const float cx = rdf(cam), cy = rdf(cam + 4), cz = rdf(cam + 8);
+    fprintf(stderr, "[diag-props] %s t=%u R=0x%08X X=0x%08X S=0x%08X cull=%g lod1=%g lod2=%g fade_en=%u cam%s=(%.0f,%.0f,%.0f)"
+                    " view150=(%.0f,%.0f,%.0f) lodskip=%u\n",
+            ph, t, R, X, S, rdf(S + 0x204), rdf(S + 0x2AC), rdf(S + 0x2B0), guest_ok(S + 0x2A9, 1) ? vm_base[S + 0x2A9] : 0xFF,
+            alt ? "(view)" : "", cx, cy, cz, rdf(view + 0x150), rdf(view + 0x154), rdf(view + 0x158),
+            [&] { const uint32_t p = rd32(X + 0x14); return p && p != 0xDEADDEADu && guest_ok(p + 4, 1) ? vm_base[p + 4] : 0xFFu; }());
+    const uint32_t L = rd32(R + 0x44);
+    if (!L || L == 0xDEADDEADu) return;
+    const uint32_t arr = rd32(L + 0x34);
+    int n = (int)rd32(L + 0x38);
+    if (n < 0 || n > 100000 || !guest_ok(arr, (uint32_t)n * 0x18)) { fprintf(stderr, "[diag-props]   list L=0x%08X bad n=%d\n", L, n); return; }
+    static const float edge[] = { 500, 1000, 2000, 4500, 10000, 1e30f };
+    int hist[6] = {}, fade0 = 0, fadefull = 0;
+    struct Near { float d; uint32_t p; } nr[6]; int nn = 0;
+    for (int i = 0; i < n; i++) {
+        const uint32_t p = rd32(arr + (uint32_t)i * 0x18);
+        if (!p || !guest_ok(p, 0x150)) continue;
+        const float dx = rdf(p + 0xD0) - cx, dy = rdf(p + 0xD4) - cy, dz = rdf(p + 0xD8) - cz;
+        const float d = sqrtf(dx * dx + dy * dy + dz * dz);
+        int b = 0; while (d >= edge[b]) b++;
+        hist[b]++;
+        if (vm_base[p + 0x14A] == 0) fade0++; else if (vm_base[p + 0x14A] == 0xFF) fadefull++;
+        int k = nn < 6 ? nn++ : 5;
+        if (k == 5 && nn == 6 && d >= nr[5].d) continue;
+        nr[k] = { d, p };
+        for (; k > 0 && nr[k].d < nr[k - 1].d; k--) { Near tmp = nr[k]; nr[k] = nr[k - 1]; nr[k - 1] = tmp; }
+    }
+    int subs = (int)rd32(L + 0x198);
+    fprintf(stderr, "[diag-props]   list L=0x%08X n=%d sublists=%d dist<500:%d <1000:%d <2000:%d <4500:%d <10000:%d more:%d"
+                    " fade14A=0:%d =255:%d\n", L, n, subs, hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], fade0, fadefull);
+    for (int k = 0; k < nn; k++) {
+        const uint32_t p = nr[k].p;
+        fprintf(stderr, "[diag-props]   near d=%.0f prop=0x%08X pos=(%.0f,%.0f,%.0f) fade=%u/%u lodinfo=0x%08X\n", nr[k].d, p,
+                rdf(p + 0xD0), rdf(p + 0xD4), rdf(p + 0xD8), vm_base[p + 0x14A], vm_base[p + 0x14C], rd32(p + 0xFC));
+    }
+}
+
+static void props_vf29_wrap(ppu_context* c)
+{
+    static const char* cs = getenv("BLACKLIST_CULL_SCALE");
+    static const char* ls = getenv("BLACKLIST_LOD_SIZE");
+    static const bool census = getenv("BLACKLIST_DIAG_PROPS") != nullptr;
+    static DWORD last = 0;
+    static unsigned t = 0;
+    const uint32_t R = (uint32_t)c->gpr[3];
+    if (cs || ls) {
+        const uint32_t X = rd32(R + 0x54E8);
+        const uint32_t S = X && X != 0xDEADDEADu ? rd32(X + 0xC) : 0;
+        if (S && S != 0xDEADDEADu) {
+            if (cs) wrf(S + 0x204, (float)atof(cs));
+            if (ls) { wrf(S + 0x2AC, (float)atof(ls)); wrf(S + 0x2B0, (float)atof(ls)); }
+        }
+    }
+    const DWORD now = GetTickCount();
+    const bool show = census && now - last >= 1000;
+    if (show) { last = now; props_census(R, t, "pre"); }
+    func_01235D08(c); /* body done; only a tail branch (epilogue) may be left in g_trampoline_fn */
+    if (show) { props_census(R, t++, "post"); fflush(stderr); }
+}
+
 static void diag_start(const char*)
 {
+    if (getenv("BLACKLIST_DIAG_PROPS") || getenv("BLACKLIST_CULL_SCALE") || getenv("BLACKLIST_LOD_SIZE"))
+        ppu_register_function(0x01235D08, props_vf29_wrap);
     if (getenv("BLACKLIST_DIAG_STREAM")) CreateThread(nullptr, 0, stream_diag_thread, nullptr, 0, nullptr);
     if (getenv("BLACKLIST_DIAG_ZLIB")) ppu_register_function(0x001906FC, zlib_uncompress_wrap);
     if (getenv("BLACKLIST_DIAG_JQ")) diag_jq_install();

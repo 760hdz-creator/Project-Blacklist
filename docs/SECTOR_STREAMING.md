@@ -270,3 +270,37 @@ distance sign problem, or an overflow.
    EA to force 0 (cull off) as a one-run test.
 2. Find the per-mesh test: follow the `VisibilityPass.DepthProps` section (`01288150`, called from
    `01233BF8`) and its callees to the projected-size compare.
+
+## 10. Cull/LOD settings and the per-frame prop list (terminal A, 2026-11-29)
+
+**Settings object.** The reflection schema `00BED854` registers l3d render settings by field offset
+(`013B8454` = float, `013B73E8` = bool, `013B748C` = int). The object is 0x510 bytes, built by
+`00BF1210` (heap, factories `016FC2BC` / `016FC540`). Defaults:
+- +0x204 `screen_cull_scale` = 1.0
+- +0x2AC `lod_size_1` = 0.18, +0x2B0 `lod_size_2` = 0.045 (screen-size thresholds)
+- +0x2A9 bool (gates the LOD fade below), +0x3DE `spu_edge_processing`, +0x3DC bool, +0x3EC `tone`
+No PPU code reads +0x204 through the settings pointer (only the ctor writes it). It is probably copied
+into an SPU job parameter block, or read by code that caches the pointer elsewhere. Open.
+(`01272F24` reads a +0x204 float of a DIFFERENT object, [view+0x2D0]: post-process constants.)
+
+**Frame path.** `vt[D3DRenderer_DepthMaterialProps]::vf29` (`01235D08`, r3 = renderer R) runs per
+frame and calls `0128ED7C` (r3 = R+0x54E8, r4 = prop list) for the main list L = [R+0x44] and for the
+sublists [L+0x1A0+4i] (count [L+0x198]). `0128ED7C`:
+1. recomputes each entry's 64-bit sort key (`012945C0` with [X+0x20C8]+0x50) and sorts (`0128ED50`);
+2. skips every prop whose fade byte +0x14A is 0;
+3. unless byte [[X+0x14]+4] is set, runs the LOD fade `012455C8`: distance from prop +0xD0 to the
+   camera (X+0x2454, or [X+0x20C8]+0x150 when byte X+0x24A4 is set), thresholds lod_size_1/2 from
+   [X+0xC], writes fade bytes +0x14C / +0x14A (0xFF = opaque) and the LOD index +0x14D.
+X = [R+0x54E8] = the render context. L entries: 0x18 bytes, +0 prop pointer, +8 sort key. The list is
+filled before this point, so it is the visibility result.
+
+**Runtime check (needs a relink, for B).** `BLACKLIST_DIAG_PROPS=1` (diag_hooks.cpp) wraps vf29 and
+prints `[diag-props] pre|post` once per second: R, X, settings values, the cull camera, the list size,
+a distance histogram (units: <500, <1000, <2000, <4500, <10000, more), the fade-byte census, and the 6
+nearest props (distance, position, fade bytes, LOD info).
+Decision:
+- Near props (< 4500) are MISSING from the list: the visibility pass drops them, upstream of
+  `0128ED7C` (SPU or PPU visibility; next follow `012336C0` -> `01233BF8` -> `01288150`).
+- Near props are present with fade 0, or cam differs from the Edge census camera (-19465, -1841, -235):
+  a bad camera or LOD input. Then try `BLACKLIST_LOD_SIZE=0` / `BLACKLIST_CULL_SCALE=0` (overrides
+  written into the settings on every vf29 call; any one run, also usable without the census).
