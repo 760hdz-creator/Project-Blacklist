@@ -4,7 +4,7 @@ Debug output (watchdog `[GSTACK]`, `BLACKLIST_PROF` `[PROF]`, crash logs) prints
 `scripts/symbolize.py` recovers names from the EBOOT and the lifted tables, and rewrites logs.
 
 ```
-.venv/Scripts/python -I scripts/symbolize.py build              # ~6 s,  writes out/symbols/symbols.json
+.venv/Scripts/python -I scripts/symbolize.py build              # ~12 s,  writes out/symbols/symbols.json
 .venv/Scripts/python -I scripts/symbolize.py out/m5/run.log      # rewritten log on stdout
 .venv/Scripts/python -I scripts/symbolize.py --keep-addr LOG     # name+0xNN[XXXXXXXX]
 .venv/Scripts/python -I scripts/symbolize.py --coverage LOG...   # hot-address coverage on stderr
@@ -14,14 +14,21 @@ Debug output (watchdog `[GSTACK]`, `BLACKLIST_PROF` `[PROF]`, crash logs) prints
 Inputs: `game/PS3_GAME/USRDIR/EBOOT.elf`, `src/gen/ppu/ppu_recomp_table.cpp` (function starts),
 `src/gen/ppu/ppu_hle_nids.cpp` (NID names), the `ps3_hle_call` stubs in `src/gen/ppu`,
 `out/lift/EBOOT.imports.json` (fallback `library:0xNID`) and the syscall numbers in
-`external/ps3recomp/runtime/syscalls/lv2_syscall_table.h`.
+`external/ps3recomp/runtime/syscalls/lv2_syscall_table.h`. LLE PRX modules: `src/gen/prx/<mod>`
+(function starts, import stubs, export table, TOC) plus the image `out/prx/<mod>/<mod>_image.bin`.
+
+The lifter also starts a function at some internal branch targets. A start that no `bl` reaches,
+no `{code, TOC}` descriptor points at, that is not a stub, and that the previous instruction falls
+into (not `blr`/`bctr`/`b`) is merged into the function before it (6,124 in the EBOOT, 84 of 191 in
+libspurs_jq). Bodies, call graphs and lookups use the merged functions.
 
 ## Rewriting rules
-- `func_XXXXXXXX+0xNN` becomes `name+0xNN` (the offset is kept as printed).
+- `func_XXXXXXXX+0xNN` becomes `name+0xNN`. For a merged fragment the offset is from the real
+  function start.
 - `lr=`/`lr `/`< ` (PROF chain links) are return addresses: the function is looked up at `addr-4`
   so a `bl` in the last slot of a function does not resolve to the next one.
 - `addr`, `cia=`, `pc` are looked up at the address itself. `0x00000000` and addresses outside the
-  EBOOT code (for example LLE libspurs_jq at 0x481xxxxx) stay unchanged.
+  EBOOT code and the LLE PRX images stay unchanged. LLE libspurs_jq (0x48100000) is resolved.
 - Duplicate names get a `~N` suffix so each name maps to one function.
 
 ## Name sources and confidence
@@ -50,6 +57,10 @@ A weaker source never replaces a stronger one.
 | weak | `near` | translation-unit locality: the nearest keyed functions on both sides (same .cpp file or same class) agree: `<key>:sub_XXXXXXXX`. Leave-one-out precision on keyed functions: 97% |
 | weak | `vtable` | slot of a table of descriptors whose address code builds (classes without RTTI or UE3 registration): `vt[<label>]::vfN`, label = .cpp file/class of the functions that build it, else one of their names |
 | weak | `string_shared` | rarest text string shared by at most 4 functions |
+| strong | `prx_export` | LLE PRX export: NID matched by hashing public `cellSpursJq` API names (62/63; the unknown one is `cellSpursJq:0xNID`), descriptor -> code |
+| strong | `prx_import` | LLE PRX import stub, NID name |
+| medium | `prx_assert` | PRX function whose SDK assertion `printf("... line %u, function \"%s\"")` names one function (TOC-loaded r8): `eventflag_reserveBit`, `tryToWait`; several names = inlined, weak `<file>:<a+b>` |
+| weak | `prx_local` | other PRX functions: `<mod>:sub_XXXXXXXX` (PRX `_callee`/`_wrapper`/`uses:` rules give `propagated`) |
 | weak | `propagated` | `_wrapper` (<=24 instructions, one callee), `_caller` (one named callee of <=3), `_callee` (sole caller is named), `_fnptr` (no direct callers, descriptor address taken in one named function), `uses:` (only calls a few imports), `_caller` also for the most specific named callee (called from at most 50 functions); 3 rounds |
 
 Vtables sit back to back in .rodata, so a table ends at the next address that code builds as a table start.
@@ -58,13 +69,16 @@ Address constants are tracked per function through `lis`/`addis`/`addi`/`addic`/
 `lwz`/`ld` from r2, and `mr`. The game uses `lis` + `addic` for many string addresses.
 
 ## Coverage (2026-11-28, build of EBOOT v01.00)
-- 62,842 of 108,319 functions named (58.0%): strong 2,814, medium 28,885, weak 31,143.
-  2,777 UE3 classes with vtables (1,913 parent links); 17,401 UE3 vtable slots (78 with method
-  names), 25 event thunks, 3,775 other tables.
-- out/m5/cc_run2.log: 578/970 hot functions named (59.6%; strong 36, medium 194, weak 348, none 392).
+- 60,888 of 102,383 functions named (59.5%; 108,319 lifter starts minus 6,124 fragments): strong
+  2,814, medium 28,918, weak 29,156. 2,778 UE3 classes with vtables (1,913 parent links); 17,441 UE3
+  vtable slots (79 with method names), 25 event thunks, 3,776 other tables.
+- LLE libspurs_jq: 107 functions, 83 strong (62 exports, 21 import stubs), 2 medium (assertions),
+  22 weak. The hot GSTACK frame `lr=0x481030D8` (4,328 x in cc_run2, 7,487 x in fb_run49) is
+  `eventflag_reserveBit+0xc0`, called from cellSpursJobQueueSemaphoreAcquire/TryAcquire.
+- out/m5/cc_run2.log: 577/966 hot functions named (59.7%; strong 36, medium 195, weak 346, none 389).
   `[PROF]` leaf lr functions 39/51 named (5 strong/medium). 99.8% of non-HLE `[PROF]` sample weight is
   named, but 94.7% of it is weak: idle-thread lv2 wait loops (`uses_lv2:...`).
-- out/m5/fb_run49.log: 622/1049 hot functions named (59.3%; strong 42, medium 188, weak 392, none 427);
+- out/m5/fb_run49.log: 624/1045 hot functions named (59.7%; strong 42, medium 190, weak 392, none 421);
   leaf lr functions 32/39 (6 strong/medium).
 - Before the UE3/locality/table passes (commit f11116c): 29.0% overall, 31.9% / 34.0% of hot functions.
 - Spot checks: func_00BDE8B8 = `lv2:sys_timer_usleep~9` (30 instructions, `li r11,141; sc`, a usleep
@@ -84,5 +98,6 @@ Address constants are tracked per function through `lis`/`addis`/`addi`/`addic`/
   fuller map would need the UnrealScript packages (function names + native indices) from the game data.
   Classes whose vtable has fewer than 20 slots are treated as mismatches and skipped.
 - Weak names (`near`, `vtable`, `_caller`) give location context, not identity.
-- LLE libspurs_jq (0x48100000) and SPU code are not covered.
+- SPU code is not covered. Only LLE PRX modules with an image in `out/prx/<mod>` are named.
+- A real function reached only by a tail `b` right after a noreturn call would be merged as a fragment.
 - Names from strings are hints, not proofs. Check `evidence` before relying on a medium/weak name.

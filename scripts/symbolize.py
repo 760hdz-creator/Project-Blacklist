@@ -27,6 +27,7 @@ Python stdlib only. Run with .venv/Scripts/python -I.
 import argparse
 import bisect
 import collections
+import hashlib
 import json
 import os
 import re
@@ -37,6 +38,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEF_ELF = os.path.join(ROOT, "game", "PS3_GAME", "USRDIR", "EBOOT.elf")
 DEF_GEN = os.path.join(ROOT, "src", "gen", "ppu")
 DEF_OUT = os.path.join(ROOT, "out", "symbols", "symbols.json")
+DEF_GEN_PRX = os.path.join(ROOT, "src", "gen", "prx")
+DEF_OUT_PRX = os.path.join(ROOT, "out", "prx")
 DEF_IMPORTS = os.path.join(ROOT, "out", "lift", "EBOOT.imports.json")
 SYSCALL_H = os.path.join(ROOT, "external", "ps3recomp", "runtime", "syscalls", "lv2_syscall_table.h")
 
@@ -162,6 +165,251 @@ def load_syscalls(path):
     return names
 
 
+# ---------------------------------------------------------------- LLE PRX modules
+
+NID_SUFFIX = bytes.fromhex("6759659904250490566427499489741A")
+
+
+def nid_of(name):
+    return struct.unpack("<I", hashlib.sha1(name.encode() + NID_SUFFIX).digest()[:4])[0]
+
+
+def jq_candidate_names():
+    """Public cellSpursJq API names (SDK naming scheme). Export NIDs are matched by hashing."""
+    objs = ("JobQueue", "JobQueuePort", "JobQueuePort2", "JobQueueAttribute", "JobQueueSemaphore")
+    verbs = """Initialize Finalize Create Destroy Open Close Sync TrySync PushSync PushFlush GetJobQueue
+        GetSpurs GetHandleCount GetError GetMaxSizeJobDescriptor GetSuspendedJobSize SetWaitingMode SendSignal
+        Acquire TryAcquire SetMaxGrab SetSubmitWithEntryLock SetDoBusyWaiting SetIsHaltOnError
+        SetIsJobTypeMemoryCheck SetMaxSizeJobDescriptor SetGrabParameters SetExceptionEventHandler
+        SetExceptionEventHandler2 UnsetExceptionEventHandler AllocateJobDescriptor InitializeWithDescriptorBuffer
+        PushJobListBody PushJobBody PushJobBody2 PushJob2Body PushAndReleaseJobBody PushBody CopyPushJobBody
+        CopyPushJobBody2 CopyPushBody""".split()
+    out = set()
+    for o in objs:
+        for v in verbs:
+            out.add("cellSpurs" + o + v)
+            out.add("_cellSpurs" + o + v)
+    for x in ("CreateJobQueue", "CreateJobQueueWithJobDescriptorPool", "JoinJobQueue", "ShutdownJobQueue",
+              "GetJobQueueId"):
+        out.add("cellSpurs" + x)
+        out.add("_cellSpurs" + x)
+    return out
+
+
+def build_prx(gen_prx, out_prx, hle_names):
+    """Name the functions of LLE-lifted PRX modules (src/gen/prx/<mod>): exports by NID
+    (strong), import stubs by NID (strong), the rest through the module's call graph (weak).
+    Needs the module image in out/prx/<mod>/<mod>_image.bin."""
+    mods = []
+    if not os.path.isdir(gen_prx):
+        return mods
+    cand = {nid_of(n): n for n in jq_candidate_names()}
+    for nid, n in hle_names.items():
+        cand.setdefault(nid, n)
+    for mod in sorted(os.listdir(gen_prx)):
+        mdir = os.path.join(gen_prx, mod)
+        mcpp = os.path.join(mdir, f"{mod}_module.cpp")
+        img_path = os.path.join(out_prx, mod, f"{mod}_image.bin")
+        if not (os.path.exists(mcpp) and os.path.exists(img_path)):
+            continue
+        src = open(mcpp, encoding="latin-1").read()
+        m = re.search(r'prx_module m = \{ "[^"]+", 0x([0-9A-Fa-f]+)u', src)
+        if not m:
+            continue
+        base = int(m.group(1), 16)
+        img = open(img_path, "rb").read()
+
+        def u32(a):
+            o = a - base
+            return struct.unpack_from(">I", img, o)[0] if 0 <= o <= len(img) - 4 else None
+
+        exports = [(int(a, 16), int(b, 16), lib) for a, b, lib in
+                   re.findall(r"\{ 0x([0-9A-Fa-f]+)u, 0x([0-9A-Fa-f]+)u \},\s*/\* (\S+) \*/", src)]
+        starts, stubs, cur = set(), {}, None
+        fpat = re.compile(r"^void " + re.escape(mod) + r"_func_([0-9A-F]{8})\(ppu_context\* ctx\)")
+        for fn in sorted(os.listdir(mdir)):
+            if not fn.endswith(".cpp") or fn == f"{mod}_module.cpp":
+                continue
+            for line in open(os.path.join(mdir, fn), encoding="latin-1"):
+                mm = fpat.match(line)
+                if mm:
+                    cur = int(mm.group(1), 16)
+                    starts.add(cur)
+                    continue
+                mm = re.search(r"ps3_hle_call\(0x([0-9A-Fa-f]+)u, ctx\)", line)
+                if mm and cur is not None:
+                    stubs[cur] = int(mm.group(1), 16)
+        st = sorted(starts)
+        if not st:
+            continue
+        end = base + len(img)
+        mt = re.search(r"TOC 0x([0-9A-Fa-f]+)", src)
+        toc = int(mt.group(1), 16) if mt else None
+        # The lifter also starts a "function" at internal branch targets. Keep real entries
+        # only: bl targets, {code, TOC} descriptor targets, import stubs, the first start.
+        entries = {st[0]} | set(stubs)
+        for o in range(0, len(img) - 7, 4):
+            c, t = struct.unpack_from(">II", img, o)
+            if c in starts and (toc is None or t == toc):
+                entries.add(c)
+            w = c
+            if w >> 26 == 18 and w & 3 == 1:
+                li = w & 0x03FFFFFC
+                if li & 0x02000000:
+                    li -= 0x04000000
+                tgt = (base + o + li) & 0xFFFFFFFF
+                if tgt in starts:
+                    entries.add(tgt)
+        starts = entries
+        st = sorted(starts)
+        names = {}
+
+        def put(a, nm, conf, source, ev):
+            if a in starts and (a not in names or RANK[conf] > RANK[names[a]["confidence"]]):
+                names[a] = {"name": nm, "confidence": conf, "source": source, "evidence": ev}
+
+        for nid, off, lib in exports:
+            if lib.startswith("!"):
+                continue
+            desc = base + off
+            code = u32(desc)
+            if code is None:
+                continue
+            nm = cand.get(nid)
+            if nm:
+                put(code, nm, "strong", "prx_export",
+                    f"{mod} export {lib} NID {nid:#010x} (descriptor {desc:08X}) = {nm}")
+            else:
+                put(code, f"{lib}:{nid:#010x}", "strong", "prx_export",
+                    f"{mod} export {lib} NID {nid:#010x} (descriptor {desc:08X}), name unknown")
+        for a, nid in stubs.items():
+            nm = hle_names.get(nid)
+            put(a, nm or f"nid:{nid:#010x}", "strong", "prx_import",
+                f"{mod} import stub, ps3_hle_call({nid:#010x})" + (f" = {nm}" if nm else ""))
+        # call graph from bl inside the image
+        calls, callers = {}, collections.defaultdict(set)
+        for i, fa in enumerate(st):
+            fe = st[i + 1] if i + 1 < len(st) else end
+            cs = set()
+            for a in range(fa, fe, 4):
+                w = u32(a)
+                if w is None:
+                    break
+                t = None
+                if w >> 26 == 18 and not w & 2:  # bl, or b = tail call
+                    li = w & 0x03FFFFFC
+                    if li & 0x02000000:
+                        li -= 0x04000000
+                    t = (a + li) & 0xFFFFFFFF
+                elif w >> 26 == 16 and not w & 2:  # bc(l) into another function = tail call
+                    bd = w & 0xFFFC
+                    if bd & 0x8000:
+                        bd -= 0x10000
+                    t = (a + bd) & 0xFFFFFFFF
+                if t is not None and t in starts and t != fa:
+                    cs.add(t)
+            calls[fa] = cs
+            for c in cs:
+                callers[c].add(fa)
+
+        # SDK assertions: printf("... file %s, line %u, function \"%s\"", ..., r6=file, r8=function)
+        # with every argument loaded from the TOC. One distinct function string names the function.
+        def cstr(a):
+            o = (a or 0) - base
+            if not 0 <= o < len(img):
+                return None
+            e = img.find(b"\0", o, o + 200)
+            return img[o:e].decode("latin-1") if e > o else None
+
+        printf = {a for a, nid in stubs.items() if hle_names.get(nid) in ("_sys_printf", "printf")}
+        asserts = collections.defaultdict(set)
+        for i, fa in enumerate(st):
+            if toc is None or not printf:
+                break
+            fe = st[i + 1] if i + 1 < len(st) else end
+            reg = {}
+            for a in range(fa, fe, 4):
+                w = u32(a)
+                if w is None:
+                    break
+                op, rt, ra = w >> 26, (w >> 21) & 31, (w >> 16) & 31
+                if op == 32 and ra == 2:  # lwz rt, d(r2)
+                    d = w & 0xFFFF
+                    reg[rt] = u32(toc + (d - 0x10000 if d & 0x8000 else d))
+                elif op == 18 and w & 1:
+                    li = w & 0x03FFFFFC
+                    if li & 0x02000000:
+                        li -= 0x04000000
+                    if (a + li) & 0xFFFFFFFF in printf:
+                        fmt = cstr(reg.get(3)) or ""
+                        fn, fl = cstr(reg.get(8)), cstr(reg.get(6))
+                        if "ASSERTION" in fmt and fn and IDENT.fullmatch(fn):
+                            asserts[fa].add((fn, fl or "?"))
+                    reg = {}
+                elif op not in (36, 37, 38, 39, 44, 45, 52, 53, 54, 55, 62, 47, 10, 11, 16, 19):
+                    reg.pop(rt, None)
+        for fa, s in asserts.items():
+            fns = {f for f, _ in s}
+            if len(fns) == 1:
+                (fn,) = fns
+                fl = sorted({f for _, f in s})[0]
+                put(fa, fn, "medium", "prx_assert",
+                    f"SDK assertion names function \"{fn}\" in {fl}")
+            else:
+                fls = sorted({f for _, f in s})
+                put(fa, f"{fls[0]}:{'+'.join(sorted(fns))[:60]}", "weak", "prx_assert",
+                    f"SDK assertions name {len(fns)} functions (inlined): {', '.join(sorted(fns))}")
+
+        def strip(n):
+            return re.sub(r"(_callee\d*|_wrapper\d*)+$", "", n)
+
+        for r in range(4):
+            new = {}
+            for fa in st:
+                if fa in names:
+                    continue
+                cs = [c for c in callers.get(fa, ()) if c in names]
+                if cs and len(cs) == len(callers[fa]):
+                    nms = sorted({strip(names[c]["name"]) for c in cs})
+                    if len(nms) == 1:
+                        new[fa] = (nms[0] + "_callee",
+                                   f"only called from {', '.join(f'{c:08X}' for c in sorted(cs))} ({nms[0]})")
+                        continue
+                named = [c for c in calls[fa] if c in names and names[c]["source"] != "prx_import"]
+                if len(calls[fa]) == 1 and named:
+                    nm = strip(names[named[0]]["name"])
+                    new[fa] = (nm + "_wrapper", f"only callee is {named[0]:08X} ({nm})")
+                    continue
+                imps = [c for c in calls[fa] if c in names and names[c]["source"] == "prx_import"]
+                if imps and len(imps) == len(calls[fa]) and len(imps) <= 3:
+                    nms = sorted({names[c]["name"] for c in imps})
+                    new[fa] = ("uses:" + "+".join(nms), f"only calls import stubs {', '.join(nms)}")
+            for fa, (nm, ev) in new.items():
+                put(fa, nm, "weak", "propagated", ev)
+            if not new:
+                break
+        for fa in st:
+            if fa not in names:
+                users = sorted({strip(names[c]["name"]) for c in callers.get(fa, ()) if c in names})
+                ev = "no name source" + (f"; called from {', '.join(users[:4])}" if users else "")
+                put(fa, f"{mod}:sub_{fa:08X}", "weak", "prx_local", ev)
+        seen = collections.Counter(v["name"] for v in names.values())
+        idx = collections.Counter()
+        for fa in sorted(names):
+            v = names[fa]
+            if seen[v["name"]] > 1:
+                idx[v["name"]] += 1
+                v["name"] = f"{v['name']}~{idx[v['name']]}"
+        conf = collections.Counter(v["confidence"] for v in names.values())
+        print(f"[sym] prx {mod} @ {base:08X}: {len(st)} functions, exports "
+              f"{sum(1 for v in names.values() if v['source'] == 'prx_export')}, stubs {len(stubs)}, "
+              + ", ".join(f"{k} {conf[k]}" for k in ("strong", "medium", "weak")), file=sys.stderr)
+        mods.append({"module": mod, "base": f"{base:#x}", "end": f"{end:#x}",
+                     "functions": [f"{a:08X}" for a in st],
+                     "names": {f"{a:08X}": v for a, v in sorted(names.items())}})
+    return mods
+
+
 # ------------------------------------------------------------------ helpers
 
 def demangle_ti(s):
@@ -264,6 +512,31 @@ class Builder:
         self.code_hi = max(b for _, b in execs)
         print(f"[sym] code {self.code_lo:#x}-{self.code_hi:#x} opd {self.opd_lo:#x}-{self.opd_hi:#x}"
               f" toc {self.toc:#x}, {len(self.starts)} functions", file=sys.stderr)
+
+    def merge_fragments(self):
+        """The lifter also starts a function at some internal branch targets. A start that
+        no bl reaches, no {code, TOC} descriptor points at, that is not a stub, and that the
+        previous instruction falls into (not blr/bctr/b) is a fragment of the function before
+        it. Drop those starts so bodies, call graphs and lookups use the real function."""
+        e, d = self.elf, self.elf.d
+        st = self.start_set
+        desc = set()
+        for o in range(0, len(d) - 7, 4):
+            c, t = struct.unpack_from(">II", d, o)
+            if t == self.toc and c in st:
+                desc.add(c)
+        frag = set()
+        for a in self.starts:
+            if a in self.callers or a in desc or a in self.stubs or a in self.imports:
+                continue
+            w = e.u32(a - 4)
+            if w is None or w in (0x4E800020, 0x4E800420) or (w >> 26 == 18 and not w & 1):
+                continue
+            frag.add(a)
+        self.fragments = frag
+        self.starts = [a for a in self.starts if a not in frag]
+        self.start_set = set(self.starts)
+        print(f"[sym] fragments merged into the previous function: {len(frag)}", file=sys.stderr)
 
     def func_end(self, i):
         return self.starts[i + 1] if i + 1 < len(self.starts) else self.code_hi
@@ -1318,6 +1591,8 @@ class Builder:
 
     def build(self):
         self.scan_code()
+        self.merge_fragments()
+        self.scan_code()
         self.name_helpers()
         self.name_imports()
         self.name_native_tables()
@@ -1346,6 +1621,7 @@ class Builder:
             "code": [f"{self.code_lo:#x}", f"{self.code_hi:#x}"],
             "functions": [f"{a:08X}" for a in self.starts],
             "names": {f"{a:08X}": v for a, v in sorted(self.names.items())},
+            "prx": build_prx(DEF_GEN_PRX, DEF_OUT_PRX, self.nid_names),
             "stats": {"total": total, "named": len(self.names), "by_confidence": dict(conf),
                       "by_source": dict(src)},
         }
@@ -1362,12 +1638,30 @@ class Symbols:
         self.starts.sort()
         self.code_hi = int(j["code"][1], 16)
         self.names = {int(a, 16): v for a, v in j["names"].items()}
+        self.prx = []    # (base, end, sorted starts)
+        for m in j.get("prx", ()):
+            st = sorted(int(x, 16) for x in m["functions"])
+            self.prx.append((int(m["base"], 16), int(m["end"], 16), st))
+            self.names.update({int(x, 16): v for x, v in m["names"].items()})
 
     def func_of(self, a):
+        """Function start for an EBOOT address (None outside the EBOOT code)."""
         i = bisect.bisect_right(self.starts, a) - 1
         if i < 0 or a >= self.code_hi:
             return None
         return self.starts[i]
+
+    def prx_func_of(self, a):
+        """Function start for an address inside an LLE PRX module (None otherwise)."""
+        for base, end, st in self.prx:
+            if base <= a < end:
+                i = bisect.bisect_right(st, a) - 1
+                return st[i] if i >= 0 else None
+        return None
+
+    def any_func_of(self, a):
+        fa = self.func_of(a)
+        return fa if fa is not None else self.prx_func_of(a)
 
     def name_at(self, fa):
         v = self.names.get(fa)
@@ -1382,18 +1676,22 @@ TOKEN = re.compile(
 def rewrite(line, sym, keep):
     def sub(m):
         if m.group("f"):
-            fa = int(m.group("f"), 16)
+            fr = int(m.group("f"), 16)
+            fa = sym.func_of(fr)          # a lifter fragment maps to its function
+            if fa is None:
+                fa = fr
             nm = sym.name_at(fa)
             if not nm:
                 return m.group(0)
-            return nm + (m.group("o") or "") + (f"[{fa:08X}]" if keep else "")
+            off = fr - fa + (int(m.group("o")[1:], 16) if m.group("o") else 0)
+            return nm + (f"+{off:#x}" if off or m.group("o") else "") + (f"[{fr:08X}]" if keep else "")
         a = int(m.group("a"), 16)
         kw = m.group("kw")
         if a == 0:
             return m.group(0)
         # lr and PROF chain links are return addresses: look up lr-4.
         ret = kw.startswith(("lr", "<"))
-        fa = sym.func_of(a - 4 if ret else a)
+        fa = sym.any_func_of(a - 4 if ret else a)
         nm = sym.name_at(fa) if fa is not None else None
         if not nm:
             return m.group(0)
@@ -1407,6 +1705,7 @@ def coverage(paths, sym):
     uniq = {}            # func addr -> weight
     hle_w = 0.0
     outside_w = 0.0
+    prx_w = {}            # LLE PRX func -> weight
     total_w = 0.0
     for p in paths:
         for line in open(p, encoding="utf-8", errors="replace"):
@@ -1429,6 +1728,9 @@ def coverage(paths, sym):
                     uniq[fa] = uniq.get(fa, 0.0) + w
                 else:
                     outside_w += w
+                    pf = sym.prx_func_of(a - 4)
+                    if pf is not None:
+                        prx_w[pf] = prx_w.get(pf, 0.0) + w
                 for c in re.findall(r"< 0x([0-9A-Fa-f]{8})", body):
                     a = int(c, 16)
                     if a:
@@ -1437,12 +1739,17 @@ def coverage(paths, sym):
                             uniq.setdefault(fa, 0.0)
             elif "[GSTACK" in line:
                 for f in re.findall(r"func_([0-9A-Fa-f]{8})", line):
-                    uniq.setdefault(int(f, 16), 0.0)
+                    fa = sym.func_of(int(f, 16))
+                    uniq.setdefault(fa if fa is not None else int(f, 16), 0.0)
                 m = re.search(r"\blr=0x([0-9A-Fa-f]{8})", line)
                 if m and int(m.group(1), 16):
                     fa = sym.func_of(int(m.group(1), 16) - 4)
                     if fa is not None:
                         uniq.setdefault(fa, 0.0)
+                    else:
+                        pf = sym.prx_func_of(int(m.group(1), 16) - 4)
+                        if pf is not None:
+                            prx_w.setdefault(pf, 0.0)
     leaf = {fa for fa, w in uniq.items() if w > 0}
     lnamed = sum(1 for fa in leaf if fa in sym.names)
     lstrong = sum(1 for fa in leaf if sym.names.get(fa, {}).get("confidence") in ("strong", "medium"))
@@ -1466,6 +1773,10 @@ def coverage(paths, sym):
                f"({lstrong} strong/medium)")
     out.append(f"  outside the EBOOT (LLE PRX etc., not in the denominator): "
                f"{100.0 * outside_w / max(total_w, 1e-9):.1f}% of PROF weight")
+    if prx_w:
+        pn = sum(1 for fa in prx_w if fa in sym.names and sym.names[fa]["source"] != "prx_local")
+        ps = sum(1 for fa in prx_w if sym.names.get(fa, {}).get("confidence") == "strong")
+        out.append(f"  LLE PRX functions hit: {pn}/{len(prx_w)} named beyond <mod>:sub_X ({ps} strong)")
     out.append(f"  HLE samples (not in the denominator): {100.0 * hle_w / max(total_w, 1e-9):.1f}% of PROF weight")
     return "\n".join(out)
 
