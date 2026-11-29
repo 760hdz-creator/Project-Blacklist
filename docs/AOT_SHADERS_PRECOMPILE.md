@@ -1,0 +1,112 @@
+# AOT shaders, step 2: bl_shader_precompile
+
+Step 2 of `docs/AOT_SHADERS.md`. It turns the corpus from `scripts/shader_extract.py`
+into D3D12 shader disk-cache files that the unmodified runtime loads.
+
+## Build and run
+
+```
+cmake -S tools/bl_shader_precompile -B build/tools -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+      -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_LINKER=lld-link
+cmake --build build/tools
+build\tools\bl_shader_precompile.exe [--corpus out/shaders] [--out out/shader_precompile]
+                                     [--ref scratch/rsx_shader_cache_v2] [--threads N] [--no-compile]
+```
+
+Run cmake from a vcvars64 environment. The tool has its own CMakeLists, so the root
+CMakeLists.txt is untouched. It links upstream's `rsx_vp_decompiler.c` and
+`rsx_fp_decompiler.c` straight from `external/ps3recomp`, without copying or editing
+them. A full run takes about 90 s: decompiling and sweeping takes about 65 s on one
+thread, and D3DCompile of 2,877 shaders takes 23 s on 24 threads.
+
+Output, all under `out/` (ignored, game-derived):
+- `out/shader_precompile/cache/*.bin`: cache files for the guessed base variant of
+  every program, plus every swept variant whose name is in `--ref`. To use them,
+  copy them into `scratch\rsx_shader_cache_v2\` or point `RSX_SHADER_CACHE_DIR` at
+  the folder.
+- `out/shader_precompile/hlsl/{vp,fp}/<id>.hlsl`: the base variant's text.
+- `out/shader_precompile/report.txt`, `report.json`: counts, failure categories,
+  matched variants and the details for each program.
+
+The tool refuses to write into `--ref`, the cache directory of a live run.
+
+## What the runtime does (and the tool copies)
+
+D3D12 has no draw-engine backend, so every guest draw goes through `get_pso()` /
+`build_pso()` in `rsx_live_draw.c`. That is the only path with a disk cache. It runs
+under the defaults: `RSX_VERTEX_MODE=C` (compact) and `RSX_FP_CONSTANT_MODE=buffered`.
+- VS: `rsx_vp_set_branch_base(start slot)`, `rsx_vp_set_branch_bits(reg 0x1FF8 if
+  the program uses BRB/CLB)`, then `rsx_vp_decompile_compact_ex(vtex_mask,
+  input_mask)`. `input_mask` comes from `rsx_vp_analyze_inputs` on the microcode
+  alone (`ld_current_vertex_layout`), so it needs no register state.
+- PS: `rsx_fp_decompile_buffered_ex(ctrl = SHADER_CONTROL, cube_mask)`, then
+  `rsx_fp_apply_alpha_test_buffered(alpha_func)` if alpha test is on, then
+  `rsx_fp_apply_unnorm_scale`.
+- `D3DCompile(src, len, "xvs"/"xps", NULL, NULL, "main", "vs_5_0"/"ps_5_0", 0, 0)`.
+- File `<V|P>_<fnv1a64(HLSL)>_<len>.bin`: a 32-byte header (`YZSC`, version 2, stage,
+  source length, blob length, 0, hash), then the HLSL, then the DXBC. The runtime
+  loads a file only when the embedded HLSL equals its own text byte for byte.
+
+Word order: the CGB records store VP microcode as big-endian words, and the VP
+decompiler reads little-endian words (the runtime's transform-program registers), so
+the tool swaps every VP word. FP microcode is passed as stored: it is the guest-memory
+layout, which `rsx_fp_read_word` swaps itself.
+
+## Register state the microcode does not carry (sweeps and guesses)
+
+A name match means byte-identical HLSL, so the tool does not guess state up front.
+It decompiles each program under a sweep and looks every variant up in `--ref`.
+
+| State | Sweep | Base variant (GUESS) | Evidence from the 138 real files |
+|---|---|---|---|
+| SHADER_CONTROL 0x40 (32-bit exports) | 0, 0x40 | clear | every FP hit has it clear |
+| SHADER_CONTROL 0x0E (depth export) | 0, 0x0E | CGB `+0x1B & 0x0E` | 59/59 FP hits agree with the CGB byte |
+| cube_mask | {0, 0x200} x each sampled unit | 0 | 41 hits need 0x200: unit 9 stays bound as a cube map under programs that never sample it |
+| alpha test | off, func 0x200..0x206 | off | no hit had an alpha test (one near miss: GEQUAL) |
+| unnorm sizes | not swept (sizes are baked into the text) | none | none needed |
+| vtex_mask | 0, 0x1, TXL units | 0 | 1 hit needs unit 0 bound under a VP with no TXL |
+| VP branch bits | every combination of the bits that change the text (k <= 12) | 0 | 417/677 VPs use BRB/CLB; 26 hits need specific bit sets (e.g. 0x1FEB) |
+| VP load slot | not swept, slot 0 | 0 | 10 VPs have absolute branches; no hit needed a nonzero slot |
+
+CGB FP header (record +0x00..+0x1F), as far as the evidence goes:
+- `+0x08` u16: microcode size.
+- `+0x0A`: type.
+- `+0x1B`: depth-replace bits 0x0E (confirmed above).
+- `+0x1C`: register count (the SHADER_CONTROL bits 24..31, which the decompiler does
+  not read).
+- `+0x0E` bit 0x40 is NOT the export-width bit. It was the first guess, and it would
+  have made 17 of the first 24 hits wrong.
+- `+0x10`/`+0x12` look like texture/texcoord masks. They are unconfirmed and unused.
+
+VP header `+0x0C` u16 looks like the input mask, and `+0x10` the output mask. The tool
+uses neither: it gets both from the microcode.
+
+## First milestone result (2026-11-28)
+
+- Translation and compile: all 677 unique VPs and all 2,139 unique FPs decompile, and
+  the base variant of each compiles with D3DCompile. There are 0 failures.
+- 117 of the 138 cache files written by real runs are reproduced exactly: VS 59/61,
+  PS 58/77. Every one of the 117 is byte-identical to the runtime's file, including
+  the DXBC blob, so the offline output equals the runtime output.
+- The 21 unmatched files fall into three groups:
+  1. 13 PS: the same program as an archive FP, but the running game's microcode
+     differs. Empty `if (ccN > 0.0) { }` blocks are gone, and there are fewer inline
+     constants (for example 31 against 25). The game seems to patch its FP microcode
+     after load, probably folding static (bool) branches. The archive bytes therefore
+     are not the bytes the RSX runs. One of these also has an alpha test (GEQUAL).
+  2. 6 PS: no close archive program. These are short constant-colour fills, and
+     programs that read WPOS through `_rsx_inv_w`. They are probably built or patched
+     at run time, or come from somewhere other than the two `.sdat` archives.
+  3. 2 VS: no exact archive program; the nearest differs in its instructions
+     (`vp_c[467]`). Same probable causes as group 2.
+- Group 1 is the open question for full coverage. A dev build that dumps the FP
+  microcode with each disk-cache miss (`rsx_live_draw.c` only dumps HLSL through
+  `LD_HLSL_DUMP`) would show the patch, so that the precompiler could apply it.
+
+## Not done yet
+
+- Choosing the variant set to ship. Base variants alone would have hit only 43 of the
+  138 files (25 VS, 18 PS). A good default is cube 0 and 0x200 for every FP, plus the branch-bit sets
+  seen in play. The PSO manifest (step 3 of `AOT_SHADERS.md`) should record the real
+  (program, state) pairs so that the precompiler builds exactly those.
+- Vulkan (SPIR-V) output.
