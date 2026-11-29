@@ -332,6 +332,13 @@ record (value at +8, timer at +0). ZPASS reports carry a rising counter (step 0x
 Side effects to watch: frame timing (`00BE1404`, 3-report ring) and the GPU profiler sections now see
 real timestamps and non-zero counts. Zcull reports (types 2/3) are unchanged (value 0).
 
+**ZPASS relative to CLEAR (f04947e; terminal B A/B, out/m5/zp_rel vs zp_0).** With the absolute counter, an
+end-only read (flares/coronas) was huge, so four big white star sprites filled the sky. ZPASS now
+returns the counter minus its value at the last CLEAR_REPORT_VALUE(1) (NV4097 0x17C8), which the game
+does issue (counter 0x4D2D00, 0x4D2E00, ...). Frame 15120: default = sky sprites gone, small flares on
+street lamps; BLACKLIST_ZPASS=0 = no flares at all; both draw the full scene. BLACKLIST_ZPASS=abs keeps
+the old counter. Real sample counts need D3D12 occlusion queries (renderer lane).
+
 **fb_run77 menu abort (not caused by the report patch).** "abort() is called from 012d61fc" is
 `__cxa_pure_virtual`: OPD 0x01FEF638 -> `012D3F48` (terminate handler, then abort) fills 2338 vtable
 slots. The stack: LoadingFiber body `00C00598` -> `00BFA374` -> USEQInterface `0031AEE4` / vf34

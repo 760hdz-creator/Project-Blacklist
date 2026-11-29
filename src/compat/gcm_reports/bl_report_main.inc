@@ -15,8 +15,9 @@
  * (fb_run75 [diag-props]); the in-engine cinematics do not run vf29 and drew the near world.
  *
  * Fix: MAIN reads come from the guest record (value at +8, timestamp at +0); ZPASS reports
- * carry a rising counter (step 0x100, never 0) so end - begin > 0 and end-only reads are
- * non-zero, i.e. "visible" as upstream intended. BLACKLIST_ZPASS=0 restores upstream. */
+ * carry a rising counter (step 0x100, never 0) so end - begin > 0, reported relative to the last
+ * CLEAR_REPORT_VALUE so end-only reads (flares) stay small (B A/B: sky sprites gone).
+ * BLACKLIST_ZPASS=0 restores upstream. */
 static u32 gcm_io2ea(u32 io);
 
 static int bl_zpass_on(void)
