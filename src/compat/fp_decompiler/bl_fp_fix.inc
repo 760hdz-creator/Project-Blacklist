@@ -29,7 +29,8 @@
  *
  * BL_FP_FIX=0 turns all of it off (upstream output, for A/B runs); any other
  * value is a mask of the parts kept: 1 = destination precision (1), 2 = fp16
- * rounding (4), 4 = aliasing and raw packed words (2, 3). Unset = 7. The SRC2
+ * rounding (4), 4 = aliasing and raw packed words (2, 3), 8 = flow-control
+ * condition on any lane (below). Unset = 15. The SRC2
  * abs decode fix in fp_patch.cmake is a plain decode correction and stays on.
  */
 
@@ -41,7 +42,7 @@ typedef struct {
 static int bl_fp_fix_enabled(void)
 {
     const char* e = ps3_env_once("BL_FP_FIX");
-    return (e && e[0]) ? (int)(strtoul(e, NULL, 0) & 7u) : 7;
+    return (e && e[0]) ? (int)(strtoul(e, NULL, 0) & 15u) : 15;
 }
 
 static int bl_fp_is_pack(u32 op)
@@ -321,4 +322,18 @@ static void bl_fp_preamble(Out* p, const char* body)
         "float4 _rsx_up2us_u(uint u) { return float4(u & 65535u, u >> 16, u & 65535u, u >> 16) / 65535.0; }\n");
     if (strstr(body, "_rsx_up2h_u(")) out_puts(p,
         "float4 _rsx_up2h_u(uint u) { return float4(f16tof32(u & 65535u), f16tof32(u >> 16), f16tof32(u & 65535u), f16tof32(u >> 16)); }\n");
+}
+
+/* Flow control (IFE/LOOP/REP/BRK): RPCS3 takes the branch when ANY of the four
+ * cond-swizzled CC lanes passes the exec_if test (FragmentProgramDecompiler
+ * GetRawCond/GetCond, GLSLInterpreter FragmentInterpreter.glsl check_cond, rev
+ * 37ef9308; found by session E). Upstream tested lane 0 of the swizzle only, so an
+ * IFE with a non-broadcast condition swizzle whose lanes disagree took the wrong
+ * side. "!=" (LT|GT) stays true on NaN, as in RPCS3. Mask bit 8 of BL_FP_FIX. */
+static void bl_fp_branch_cond(char* cond, size_t n, u32 cc_read, const char* cswz, const char* cmp_op)
+{
+    if (bl_fp_fix_enabled() & 8)
+        snprintf(cond, n, "any(cc%u.%s %s (float4)0.0)", cc_read, cswz, cmp_op);
+    else
+        snprintf(cond, n, "cc%u.%c %s 0.0", cc_read, cswz[0], cmp_op);
 }

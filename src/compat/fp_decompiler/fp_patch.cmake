@@ -27,6 +27,9 @@ static int rsx_fp_decompile_internal("
     # MAD h0, h0, c.xyxx, |c.x| added c.x itself (corpus 0309, a constant term off by 2).
     "        decode_src(w3, 0,                &s2)@SEMI@"
     "        decode_src(w3, w3 & (1u << 18),  &s2)@SEMI@  /* Project Blacklist: SRC2 abs */"
+    # Flow-control condition on any cond-swizzled CC lane (bl_fp_branch_cond, mask bit 8).
+    "                snprintf(cond, sizeof cond, \"cc%u.%c %s 0.0\", cc_read, cswz[0], cmp_op)@SEMI@"
+    "                bl_fp_branch_cond(cond, sizeof cond, cc_read, cswz, cmp_op)@SEMI@"
     # Helper functions the new body calls.
     "    if (uses_pack) out_puts(&p,"
     "    bl_fp_preamble(&p, o.p)@SEMI@
