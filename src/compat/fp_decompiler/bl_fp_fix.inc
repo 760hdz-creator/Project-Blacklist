@@ -27,7 +27,9 @@
  *     and unpacks of an r register read u[] through uint helpers; the word
  *     never round-trips through a float.
  *
- * BL_FP_FIX=0 turns all of it off (upstream output, for A/B runs). The SRC2
+ * BL_FP_FIX=0 turns all of it off (upstream output, for A/B runs); any other
+ * value is a mask of the parts kept: 1 = destination precision (1), 2 = fp16
+ * rounding (4), 4 = aliasing and raw packed words (2, 3). Unset = 7. The SRC2
  * abs decode fix in fp_patch.cmake is a plain decode correction and stays on.
  */
 
@@ -39,7 +41,7 @@ typedef struct {
 static int bl_fp_fix_enabled(void)
 {
     const char* e = ps3_env_once("BL_FP_FIX");
-    return !(e && e[0] == '0' && e[1] == '\0');
+    return (e && e[0]) ? (int)(strtoul(e, NULL, 0) & 7u) : 7;
 }
 
 static int bl_fp_is_pack(u32 op)
@@ -127,7 +129,7 @@ static void bl_fp_prescan(const u8* ucode, u32 max_bytes, u32 ctrl, BlFpProg* bp
     int alias = 0;
     for (int n = 0; n < 64; n++)
         if ((wh[n] & rr[n]) || (wr[n] & rh[n])) alias = 1;
-    bp->need_bits = alias || up_r;
+    bp->need_bits = (bp->on & 4) && (alias || up_r);
 }
 
 static void bl_fp_body_init(Out* o, const BlFpProg* bp)
@@ -174,7 +176,9 @@ static int bl_fp_emit_write(Out* o, const BlFpProg* bp, int handled, int has_des
      * fp16 rounding on an h destination. */
     char mods[160] = "";
     if (has_dest) {
-        if (w0 & FP_OUT_SAT) {
+        if (!(bp->on & 1)) {
+            if (w0 & FP_OUT_SAT) strcat(mods, " _v = saturate(_v);");
+        } else if (w0 & FP_OUT_SAT) {
             strcat(mods, " _v = saturate(_v);");
         } else {
             const u32 dprec = (w0 >> 22) & 3u;
@@ -191,7 +195,7 @@ static int bl_fp_emit_write(Out* o, const BlFpProg* bp, int handled, int has_des
                 else if (prec == 3u)         strcat(mods, " _v = _rsx_dp_clamp(_v, 1.0);");
             }
         }
-        if (dst_half) strcat(mods, " _v = _rsx_q16(_v);");
+        if (dst_half && (bp->on & 2)) strcat(mods, " _v = _rsx_q16(_v);");
     }
 
     /* Finding 3: an unpack of an r register reads its raw word. */
