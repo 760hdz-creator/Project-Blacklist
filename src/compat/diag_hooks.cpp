@@ -14,6 +14,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 
 extern "C" void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
 
@@ -26,8 +28,14 @@ static void hex(const char* tag, uint32_t ea, uint32_t n)
 
 static void zlib_uncompress_wrap(ppu_context* c)
 {
+    /* BLACKLIST_DIAG_ZLIB_FROM=N (terminal B): skip the first N calls (boot), then
+     * log 24, to reach the level streaming (.asstrm) decompresses. Calls past the
+     * window only update the per-result tally printed every 512 calls. */
     static int n = 0;
-    const int show = n++ < 24;
+    static const int from = getenv("BLACKLIST_DIAG_ZLIB_FROM") ? atoi(getenv("BLACKLIST_DIAG_ZLIB_FROM")) : 0;
+    static long ok = 0, bad = 0;
+    const int show = n >= from && n < from + 24;
+    n++;
     const uint32_t src = (uint32_t)c->gpr[4], slen = (uint32_t)c->gpr[5];
     const uint32_t dst = (uint32_t)c->gpr[6], dlen = (uint32_t)c->gpr[7];
     if (show) {
@@ -36,6 +44,8 @@ static void zlib_uncompress_wrap(ppu_context* c)
         hex("src", src, 16);
     }
     func_001906FC(c);
+    if ((uint32_t)c->gpr[3] == 0) ok++; else bad++;
+    if ((n & 511) == 0) fprintf(stderr, "[diag-zlib] calls %d r3==0 %ld r3!=0 %ld\n", n, ok, bad);
     if (show) {
         fprintf(stderr, "[diag-zlib] #%d -> r3=0x%X\n", n, (uint32_t)c->gpr[3]);
         hex("dst", dst, 32);
@@ -98,8 +108,42 @@ static void diag_jq_install()
     }
 }
 
+/* BLACKLIST_DIAG_STREAM=1 (terminal B, from terminal A's static map, docs/SECTOR_STREAMING.md
+ * section 6): once per second a host thread prints the LEAD::Stream budget inputs. Read-only.
+ *   stream = [[0x20030BC]+0xC]: +0x98 bytes in use/in flight, +0x9C budget, +0xA4 slack term
+ *   gmm = [0x20033EC] (GraphicsMemoryMan): +0x14 free RSX-local bytes as the game counts them
+ *   v = [[0x21F1D24]+0x14] - [0x21F1D08] (gmm allocator 0x21F1BFC), drives the threshold
+ * The budget rule (00BCAEB0): free = gmm+0x14 - 7 MB + stream+0xA4; threshold 12..30 MB. */
+static bool guest_ok(uint32_t ea, uint32_t n)
+{
+    if (ea < 0x10000u || ea > 0xFFFFFFF0u - n) return false;
+    MEMORY_BASIC_INFORMATION mi;
+    if (!VirtualQuery(vm_base + ea, &mi, sizeof mi)) return false;
+    return mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
+           (uint8_t*)mi.BaseAddress + mi.RegionSize >= vm_base + ea + n;
+}
+static uint32_t rd32(uint32_t ea) { return guest_ok(ea, 4) ? vm_read32(ea) : 0xDEADDEADu; }
+
+static DWORD WINAPI stream_diag_thread(void*)
+{
+    for (unsigned t = 0;; t++) {
+        Sleep(1000);
+        const uint32_t eng = rd32(0x020030BC);
+        const uint32_t st = eng != 0xDEADDEADu && eng ? rd32(eng + 0xC) : 0;
+        const uint32_t gmm = rd32(0x020033EC);
+        const uint32_t alc = rd32(0x021F1D24);
+        const uint32_t v_hi = alc && alc != 0xDEADDEADu ? rd32(alc + 0x14) : 0, v_lo = rd32(0x021F1D08);
+        if (!st || st == 0xDEADDEADu) { if (t % 30 == 0) fprintf(stderr, "[diag-stream] t=%u no stream object yet\n", t); continue; }
+        fprintf(stderr, "[diag-stream] t=%u used=0x%08X budget=0x%08X a4=0x%08X gmm_free=0x%08X v=0x%08X (hi 0x%08X lo 0x%08X)\n",
+                t, rd32(st + 0x98), rd32(st + 0x9C), rd32(st + 0xA4),
+                gmm && gmm != 0xDEADDEADu ? rd32(gmm + 0x14) : 0xDEADDEADu, v_hi - v_lo, v_hi, v_lo);
+    }
+    return 0;
+}
+
 static void diag_start(const char*)
 {
+    if (getenv("BLACKLIST_DIAG_STREAM")) CreateThread(nullptr, 0, stream_diag_thread, nullptr, 0, nullptr);
     if (getenv("BLACKLIST_DIAG_ZLIB")) ppu_register_function(0x001906FC, zlib_uncompress_wrap);
     if (getenv("BLACKLIST_DIAG_JQ")) diag_jq_install();
 }
