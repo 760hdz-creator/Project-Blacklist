@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import argparse
 import io
+import random
 import sys
 import tempfile
 import unittest
@@ -15,6 +17,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import log_slice
+from log_classes import CELL_ERROR, NUMBER, SPURS, WAIT, class_key
 
 
 SAMPLE_LOG = "\n".join(
@@ -34,6 +37,43 @@ SAMPLE_LOG = "\n".join(
 ) + "\n"
 
 
+def make_benchmark_log(path: Path, size: int) -> None:
+    """Write a deterministic runtime-like mix with varied values and no real data."""
+    rows = (
+        (390, "[WAIT] event_queue_receive(q={q} timeout=0) tid={tid} cia=0x{pc:08X} lr=0x{lr:08X}"),
+        (38, "[WAIT] semaphore_wait(sem={q} timeout={timeout})"),
+        (200, "[spurs-job] job 0x{pc:08X} RETURNED rc={rc}"),
+        (200, "[spurs-job] dispatch HIT fp=0x{fp:016X} image={image} job=0x{pc:08X}"),
+        (77, "[RSX null] set_viewport({x},{y} {w}x{h})"),
+        (74, "[RSX null] set_render_target(format={fmt}, {w}x{h})"),
+        (60, "[evt] port_send(port={q} data=0x{pc:X}/0x{lr:X}/0x{data:X})"),
+        (60, "[evt] port_send(port={q}): queue {queue} FULL -> EBUSY"),
+        (6, "[GSTACK:flagwait] tid={tid} lr=0x{lr:08X} " + " ".join(
+            f"r{reg}={{{'fp' if reg % 2 else 'regs'}:016X}}" for reg in range(12)
+        )),
+        (3, "R[WAIT] event_queue_receive(q={q} timeout={timeout}) tid={tid} cia=0x{pc:08X} lr=0x{lr:08X}"),
+        (3, "[RSX null] set_viewport(0,[WAIT] event_queue_receive(q={q} timeout=0) tid={tid} cia=0x{pc:08X} lr=0x{lr:08X}"),
+        (20, "[live-draw] frame {i} submitted={q} drops={rc}"),
+        (3, "[cellGame] error: GetParamString -> 0x{error:08X} (tid={tid})"),
+    )
+    schedule = [template for weight, template in rows for _ in range(weight)]
+    random.Random(42).shuffle(schedule)
+    with path.open("wb") as out:
+        for i in range(size):  # The byte budget also bounds the record count.
+            pc = 0x10000000 + (i * 53 & 0xFFFFFFF)
+            lr = 0x120000 + (i * 17 & 0xFFFFF)
+            line = schedule[i % len(schedule)].format(
+                i=i, q=i % 120, tid=i % 83, pc=pc, lr=lr, fp=i * 443576591 + 0x12345678,
+                regs=i * 41257, timeout=i % 12000, rc=i % 3 - 1, image=i * 1897 % 1000000,
+                x=i % 37 - 6, y=i % 13 - 3, w=1280 if i % 7 else 640, h=720 if i % 7 else 360,
+                fmt=i % 16, data=i % 10000, queue=i % 129, error=0x8002CB22 + i % 3,
+            ).encode("ascii") + b"\n"
+            out.write(line[:size])
+            size -= len(line)
+            if size <= 0:
+                break
+
+
 class TestLogSlice(unittest.TestCase):
     def test_normalization(self) -> None:
         norm = log_slice.normalize_line(
@@ -45,6 +85,50 @@ class TestLogSlice(unittest.TestCase):
             "[WAIT] event_queue_receive(q=27 timeout=0) tid=36 cia=0x01FDB1A8"
         )
         self.assertEqual(norm_tid, "[WAIT] event_queue_receive(q=# timeout=#) tid=# cia=#")
+
+    def test_class_keys_match_before_optimization(self):
+        def previous_key(line):
+            line = line.rstrip(b"\r\n")
+            if WAIT.fullmatch(line):
+                return b"[WAIT] event_queue_receive(q=# timeout=#) tid=# cia=# lr=#"
+            if SPURS.fullmatch(line):
+                return b"[spurs-job] dispatch HIT fp=# image=# job=#"
+
+            def mask(match):
+                token = match[0]
+                return token if CELL_ERROR.fullmatch(token) else b"#"
+
+            return b" ".join(NUMBER.sub(mask, line).split())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mix.log"
+            make_benchmark_log(path, 200_003)
+            self.assertEqual(path.stat().st_size, 200_003)
+            rows = path.read_bytes().splitlines(keepends=True)
+
+        rows.extend((
+            b"[spurs-job] job 0x8002CB24 RETURNED rc=0\r\n",
+            b"[spurs-job] job 99 RETURNED rc=80012345",
+            b"[WAIT] semaphore_wait(sem=80012345 timeout=80012345)",
+            b"[WAIT] event_queue_receive(q=0 timeout=0) tid=1 cia=0x8002CB24 lr=0xDEADBEEF",
+            b"[evt] port_send(port=1 data=0x8002cb24/0x80/0x8002cb22)",
+            b"[RSX null] set_viewport(0,0 1280x80012345)",
+            b"[RSX null] set_render_target(format=12, 1280x720) tid=1",
+            b"[GSTACK:flagwait] r0=00000000FFFFFFFF r1=8002CB24",
+            b"\xff WARNING -> 0X8002CB24",
+            b"   [x] note 1.25e4 \r\n",
+        ))
+        for row in rows:
+            self.assertEqual(class_key(row), previous_key(row), row)
+
+    def test_unresolved_nid_class_keys(self):
+        for nid in (b"0x9638F766", b"0x1234ABCD"):
+            line = b"[hle] UNRESOLVED NID " + nid + b" tid=51 lr=0x10002400 rc=0x8002CB24"
+            self.assertEqual(class_key(line),
+                             b"[hle] UNRESOLVED NID " + nid + b" tid=# lr=# rc=0x8002CB24")
+        self.assertEqual(class_key(b"R[hle] unresolved nid\t0X1234ABCD, caller=99"),
+                         b"R[hle] unresolved nid 0X1234ABCD, caller=#")
+        self.assertEqual(class_key(b"[hle] resolved NID 0x1234ABCD"), b"[hle] resolved NID #")
 
     def test_census_ordering_and_counts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -186,4 +270,13 @@ class TestLogSlice(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:2] == ["--bench-log"]:
+        parser = argparse.ArgumentParser(description="Generate a synthetic census benchmark log.")
+        parser.add_argument("--bench-log", type=Path, required=True)
+        parser.add_argument("--bytes", type=int, default=500_000_000)
+        args = parser.parse_args()
+        if args.bytes < 1:
+            parser.error("--bytes must be positive")
+        make_benchmark_log(args.bench_log, args.bytes)
+    else:
+        unittest.main()

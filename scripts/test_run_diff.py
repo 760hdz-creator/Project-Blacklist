@@ -76,6 +76,18 @@ class RunDiffTest(unittest.TestCase):
         self.assertEqual(report["divergence"]["context"],
                          [line.rstrip() for line in (MENU + MARK + MISS + PAD + FRAME).splitlines()])
 
+    def test_new_cell_error_fails_gate(self):
+        error = "[cellGame] error: GetParamString -> 0x8002CB24 (tid=3)\n"
+        result = self.run_diff(MENU + error, MENU + error.replace("CB24", "CB22"))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("0x8002CB22", self.report()["divergence"]["reason"])
+
+    def test_new_unresolved_nid_fails_gate(self):
+        error = "[hle] UNRESOLVED NID 0x9638F766 -> faking CELL_OK (unregistered import)\n"
+        result = self.run_diff(MENU + error, MENU + error + error.replace("9638F766", "1234ABCD"))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("0x1234ABCD", self.report()["divergence"]["reason"])
+
     def test_lost_progress(self):
         for a, b in ((MENU + PAD, MENU), (MENU + FRAME, MENU + FRAME.replace("100", "90"))):
             with self.subTest(a=a, b=b):
