@@ -182,3 +182,32 @@ Object: stream = [[0x20030BC]+0xC]. [0x20030BC] is the l3d engine singleton (`00
 **fb_run67 measurements:**
 - Per second: obj+0x98, obj+0x9C, gmm+0x14, [0x21F1D08], [[0x21F1D24]+0x14].
 - A write watch on gmm+0x14 (with lr) to see who allocates.
+
+## 7. Patch points and the gmm allocator (for fb_run72+)
+
+**Budget data constants.** Each is read only by the function named (all code refs checked):
+- 0x00BCAEA8 f32 18874368.0 (18 MB pressure term),
+- 0x00BCAEAC f32 12582912.0 (12 MB base),
+- 0x01ABE270 u32 0x02800000 (40 MB cap), all in `00BCAEB0`,
+- 0x00BD92EC f32 7340032.0 / 0x00BD92F0 f32 0.0 / 0x00BD92F4 f32 1/7 MB, in `00BD92F8`.
+
+The 7 MB in `00BE5BA0` is an immediate (`lis r5,0x70`).
+
+Terminal B's `BLACKLIST_STREAM_BUDGET=1` (game_patches.cpp) zeroes the 12 MB and 18 MB constants. Then
+budget = min(used + free, cap). `BLACKLIST_STREAM_CAP` raises the cap. `00BCAEB0` (from tick `00BCB56C`)
+and the evictor `00BCA910` (from pusher `00BCAB90`) are both direct bl calls.
+
+**gmm (SDK sample allocator).** Partial map:
+- Two allocators, stride 0xFC: A0 = 0x21F1BFC, A1 = 0x21F1CF8.
+- A+0x10 = linear bump pointer (A1: 0x21F1D08).
+- A1+0x2C = 0x21F1D24 = top/tile block list (its +0x14 = lowest tile address).
+- A1+0x34 = 0x21F1D2C = free-list head (next pointer at +0x24).
+- 0x21F1E04 = fence label EA; 0x21F1E08 = last seen label value; byte 0x20032AE = fence-wait enable.
+- Block layout:
+  - +0 flags (0x40 = freed), +1 bit 0x40 = tile,
+  - +2 bits 5-6 = allocator index,
+  - +4 = size<<5 | flags,
+  - +0xC = fence,
+  - +0x14 address, +0x18 prev, +0x1C next, +0x24 next-free.
+- Free `00BD8FE0` is synchronous: it spins with usleep(100) until the label reaches the block's fence.
+  Freed blocks below the bump pointer do not lower it.
