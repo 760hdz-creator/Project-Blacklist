@@ -24,6 +24,12 @@ swizzle -> (precision SATURATE: clamp 0..1) -> abs -> other precision clamp (HAL
 FIXED12: [-2,2], FIXED9: [-1,1]; NaN/-0/denormals flush to +0 first) -> negate.
 fp16 TEMP sources with HALF precision are left alone.
 
+## MIN / MAX and NaN
+MIN/MAX use the IEEE-754 minNum/maxNum rule: if exactly one operand is NaN the result is the other
+operand; both NaN gives NaN. This is what HLSL min/max do on D3D12 (the backend under test) and what
+the GPU returned for the fp16 inf - inf cases (programs 1054/1061/1065/1070/1073 in the alias-model
+corpus). Python's min/max are order-dependent with NaN and must not be used directly.
+
 ## Destination
 skip if no exec_if bit set; scale; saturate (flushes NaN) else dest precision clamp
 (dest prec or fp16 dest; NRM/MAX/MIN/COS/SIN/REFL/FRC/LIT/LIF/LG2 exempt); fp16 dest rounds by

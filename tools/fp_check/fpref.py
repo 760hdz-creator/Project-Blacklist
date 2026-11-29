@@ -28,6 +28,26 @@ import sys
 # --------------------------------------------------------------------------
 # numeric helpers
 
+def fminnum(a, b):
+    """MIN with IEEE-754 minNum NaN rule: one NaN operand yields the other operand.
+    Python's min() is order-dependent with NaN (min(nan, x) = nan, min(x, nan) = x);
+    HLSL min/max on D3D12 follow minNum/maxNum, and so does the GPU under test."""
+    if math.isnan(a):
+        return b
+    if math.isnan(b):
+        return a
+    return min(a, b)
+
+
+def fmaxnum(a, b):
+    """MAX with IEEE-754 maxNum NaN rule (see fminnum)."""
+    if math.isnan(a):
+        return b
+    if math.isnan(b):
+        return a
+    return max(a, b)
+
+
 def f32(x: float) -> float:
     try:
         return struct.unpack("<f", struct.pack("<f", x))[0]
@@ -353,8 +373,8 @@ class Machine:
         elif op == 0x38: d = S(0)[0] * S(1)[0] + S(0)[1] * S(1)[1]; r = [d] * 4
         elif op == 0x2E: d = S(0)[0] * S(1)[0] + S(0)[1] * S(1)[1] + S(2)[0]; r = [d] * 4
         elif op == 0x07: a, b = S(0), S(1); r = [1.0, a[1] * b[1], a[2], b[3]]
-        elif op == 0x08: r = [min(a, b) for a, b in zip(S(0), S(1))]
-        elif op == 0x09: r = [max(a, b) for a, b in zip(S(0), S(1))]
+        elif op == 0x08: r = [fminnum(a, b) for a, b in zip(S(0), S(1))]
+        elif op == 0x09: r = [fmaxnum(a, b) for a, b in zip(S(0), S(1))]
         elif op in (0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F):
             f = {0x0A: lambda a, b: a < b, 0x0B: lambda a, b: a >= b, 0x0C: lambda a, b: a <= b,
                  0x0D: lambda a, b: a > b, 0x0E: lambda a, b: a != b, 0x0F: lambda a, b: a == b}[op]
