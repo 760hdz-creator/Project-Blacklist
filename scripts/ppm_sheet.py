@@ -1,32 +1,38 @@
 #!/usr/bin/env python3
-"""CLI utility for inspecting binary PPM (P6) frame dumps from PS3 static recompilation.
+"""CLI utility for inspecting and converting P6 PPM frame dumps from PS3 static recompilation.
 
 Usage:
     python3 scripts/ppm_sheet.py png IN.ppm [-o OUT.png] [--scale N]
     python3 scripts/ppm_sheet.py sheet DIR -o OUT.png [--every K] [--first A] [--last B] [--cols C] [--thumb W] [--glob PATTERN]
     python3 scripts/ppm_sheet.py stats DIR [--glob PATTERN]
+    python3 scripts/ppm_sheet.py motion DIR [--glob P] [--freeze-thr T] [--freeze-min N] [--cut-thr C] [--json OUT]
 
 Subcommands:
     png     Convert a single P6 PPM image to a standard RGB PNG (filter type 0),
             with optional integer box-filter downscaling (--scale N).
     sheet   Stream matching PPM frames from a directory sorted by frame number
-            (first integer following 'f' in the filename), downscale via area
-            averaging, render a contact sheet grid with 2px dark-grey gutters,
-            and stamp each frame number beneath its thumbnail using a 2x-scaled
-            3x5 bitmap font.
+            (first integer following 'f' or 'frame_' in the filename), downscale
+            via area averaging, render a contact sheet grid with 2px dark-grey
+            gutters, and stamp each frame number beneath its thumbnail using a
+            2x-scaled 3x5 bitmap font.
     stats   Analyze matching PPM frames (subsampling every 4th pixel of every 4th
             row), printing per-frame luma and black-pixel metrics followed by a
             summary of total frames, black frames, and first/last non-black frames.
+    motion  Detect frozen non-black runs, black runs, resolution/size changes,
+            and scene cuts across consecutive frames on the 1-in-4 sampling
+            grid while keeping only two sampled frames in memory at a time.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import re
 import struct
 import sys
 import zlib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
@@ -44,7 +50,6 @@ FONT_3X5: dict[str, tuple[int, int, int, int, int]] = {
     "9": (0b111, 0b101, 0b111, 0b001, 0b111),
 }
 
-# f0001260.ppm, draw_f0001260_i0042_....ppm (LD_DRAW_DUMP) and frame_000030.ppm (LD_FRAME_DUMP)
 FRAME_RE = re.compile(r"(?:^|_)f(?:rame_)?(\d+)", re.IGNORECASE)
 
 
@@ -53,10 +58,10 @@ class PPMError(ValueError):
 
 
 def extract_frame_number(path: Path) -> int:
-    """Frame number from 'f<digits>' or 'frame_<digits>' at the start or after '_'."""
+    """Extract the first frame integer from filenames like f0001260.ppm or frame_000030.ppm."""
     match = FRAME_RE.search(path.name)
     if not match:
-        raise PPMError(f"Filename does not contain a frame number ('f<digits>' or 'frame_<digits>'): {path.name}")
+        raise PPMError(f"Filename does not contain a frame number: {path.name}")
     return int(match.group(1))
 
 
@@ -74,9 +79,6 @@ def _read_header_tokens(fp: BinaryIO, count: int) -> list[bytes]:
                 tokens.append(bytes(current))
                 current.clear()
                 if len(tokens) == count:
-                    # Still consume the rest of the comment line? No: in P6, the single
-                    # whitespace character terminating maxval starts raster data immediately.
-                    # A comment after maxval is non-standard, so stop once 4 tokens are read.
                     break
             while True:
                 c = fp.read(1)
@@ -141,7 +143,7 @@ def encode_png_rgb(width: int, height: int, rgb: bytes | bytearray | memoryview)
     for y in range(height):
         dst_off = y * (1 + row_stride)
         src_off = y * row_stride
-        raw_rows[dst_off] = 0  # Filter type 0 (None)
+        raw_rows[dst_off] = 0
         raw_rows[dst_off + 1 : dst_off + 1 + row_stride] = view[src_off : src_off + row_stride]
 
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
@@ -204,7 +206,6 @@ def downscale_area(width: int, height: int, rgb: bytes, target_w: int) -> tuple[
     if target_w >= width:
         if target_w == width:
             return width, height, rgb
-        # Nearest/bilinear upscale fallback if target_w > width, keeping aspect ratio
         target_h = max(1, round(height * (target_w / width)))
         out = bytearray(target_w * target_h * 3)
         for oy in range(target_h):
@@ -220,7 +221,6 @@ def downscale_area(width: int, height: int, rgb: bytes, target_w: int) -> tuple[
     out = bytearray(target_w * target_h * 3)
     in_stride = width * 3
 
-    # Precompute horizontal source intervals and weights for each output column.
     x_spans: list[tuple[int, int, list[tuple[int, float]]]] = []
     scale_x = width / target_w
     for ox in range(target_w):
@@ -282,7 +282,6 @@ def draw_label_on_canvas(
     scale: int = 2,
 ) -> None:
     """Fill a black strip at (x0, y0, strip_w, strip_h) and draw white 3x5 digits at `scale`."""
-    # Fill strip with pure black (0, 0, 0)
     for dy in range(strip_h):
         yy = y0 + dy
         if yy < 0 or yy >= canvas_h:
@@ -374,13 +373,12 @@ def cmd_sheet(args: argparse.Namespace) -> int:
     if not frames:
         raise PPMError("No matching PPM frames found for contact sheet.")
 
-    # Peek at the first frame to establish thumbnail aspect ratio.
     first_w, first_h, _ = read_ppm(frames[0][1])
     thumb_w = args.thumb
     thumb_h = max(1, round(first_h * (thumb_w / first_w)))
 
     font_scale = 2
-    label_h = 5 * font_scale + 4  # 10px glyph height + 2px top/bottom padding = 14px black strip
+    label_h = 5 * font_scale + 4
     gutter = 2
     gutter_rgb = bytes((32, 32, 32))
 
@@ -393,14 +391,12 @@ def cmd_sheet(args: argparse.Namespace) -> int:
     canvas_w = cols * cell_w + (cols - 1) * gutter
     canvas_h = rows * cell_h + (rows - 1) * gutter
 
-    # Initialize entire canvas with 2px dark grey gutters (32, 32, 32).
     canvas = bytearray(gutter_rgb * (canvas_w * canvas_h))
 
-    # Stream one PPM at a time into the canvas so full-size frames are never held in memory.
     for idx, (frame_num, path) in enumerate(frames):
         w, h, rgb = read_ppm(path)
         tw, th, thumb_rgb = downscale_area(w, h, rgb, thumb_w)
-        del rgb  # Release full-size frame immediately
+        del rgb
 
         row = idx // cols
         col = idx % cols
@@ -497,6 +493,258 @@ def cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+@dataclass
+class SampledFrame:
+    """Subsampled every-4th-pixel/every-4th-row RGB buffer plus luma metadata."""
+
+    frame_num: int
+    width: int
+    height: int
+    sub_w: int
+    sub_h: int
+    samples: bytes
+    mean_luma: float
+    is_black: bool
+
+
+def extract_sampled_frame(frame_num: int, width: int, height: int, rgb: bytes) -> SampledFrame:
+    """Extract every 4th pixel of every 4th row into a compact RGB buffer and compute luma."""
+    stride = width * 3
+    sub_w = (width + 3) // 4
+    sub_h = (height + 3) // 4
+    buf = bytearray(sub_w * sub_h * 3)
+    luma_sum = 0.0
+    sample_count = 0
+
+    out_idx = 0
+    for y in range(0, height, 4):
+        row_off = y * stride
+        for x in range(0, width, 4):
+            px = row_off + x * 3
+            r = rgb[px]
+            g = rgb[px + 1]
+            b = rgb[px + 2]
+            buf[out_idx] = r
+            buf[out_idx + 1] = g
+            buf[out_idx + 2] = b
+            out_idx += 3
+            luma_sum += 0.299 * r + 0.587 * g + 0.114 * b
+            sample_count += 1
+
+    mean_luma = luma_sum / sample_count if sample_count else 0.0
+    return SampledFrame(
+        frame_num=frame_num,
+        width=width,
+        height=height,
+        sub_w=sub_w,
+        sub_h=sub_h,
+        samples=bytes(buf),
+        mean_luma=mean_luma,
+        is_black=mean_luma < 2.0,
+    )
+
+
+def mean_abs_rgb_diff(a: SampledFrame, b: SampledFrame) -> float:
+    """Mean absolute RGB difference across two equally dimensioned sampled frames."""
+    buf_a = a.samples
+    buf_b = b.samples
+    n = len(buf_a)
+    if n == 0:
+        return 0.0
+    total = 0
+    for i in range(n):
+        d = buf_a[i] - buf_b[i]
+        total += d if d >= 0 else -d
+    return total / n
+
+
+@dataclass
+class RunEvent:
+    start_frame: int
+    end_frame: int
+    pairs: int
+    kind: str  # "frozen" or "black"
+
+
+def cmd_motion(args: argparse.Namespace) -> int:
+    if args.freeze_thr < 0:
+        raise PPMError(f"--freeze-thr must be >= 0, got {args.freeze_thr}.")
+    if args.freeze_min < 1:
+        raise PPMError(f"--freeze-min must be >= 1, got {args.freeze_min}.")
+    if args.cut_thr < 0:
+        raise PPMError(f"--cut-thr must be >= 0, got {args.cut_thr}.")
+
+    frames = collect_sorted_frames(Path(args.dir), args.glob)
+    if not frames:
+        raise PPMError("No matching PPM frames found for motion analysis.")
+
+    frame_numbers = [f for f, _ in frames]
+    total_frames = len(frame_numbers)
+    # Last 20% of frames by index (at least 1 frame when non-empty)
+    tail_start_idx = max(0, math.floor(total_frames * 0.8))
+    tail_frame_set = set(frame_numbers[tail_start_idx:])
+
+    size_changes: list[dict[str, object]] = []
+    cuts: list[dict[str, object]] = []
+    frozen_runs: list[RunEvent] = []
+    black_runs: list[RunEvent] = []
+
+    active_kind: str | None = None
+    active_start: int | None = None
+    active_end: int | None = None
+    active_pairs = 0
+
+    def close_active_run() -> None:
+        nonlocal active_kind, active_start, active_end, active_pairs
+        if active_kind is not None and active_start is not None and active_end is not None:
+            if active_pairs >= args.freeze_min:
+                ev = RunEvent(
+                    start_frame=active_start,
+                    end_frame=active_end,
+                    pairs=active_pairs,
+                    kind=active_kind,
+                )
+                if active_kind == "frozen":
+                    frozen_runs.append(ev)
+                elif active_kind == "black":
+                    black_runs.append(ev)
+        active_kind = None
+        active_start = None
+        active_end = None
+        active_pairs = 0
+
+    prev_sampled: SampledFrame | None = None
+
+    for frame_num, path in frames:
+        w, h, rgb = read_ppm(path)
+        curr_sampled = extract_sampled_frame(frame_num, w, h, rgb)
+        del rgb
+
+        if prev_sampled is not None:
+            if (prev_sampled.width, prev_sampled.height) != (curr_sampled.width, curr_sampled.height):
+                close_active_run()
+                size_changes.append(
+                    {
+                        "from_frame": prev_sampled.frame_num,
+                        "to_frame": curr_sampled.frame_num,
+                        "from_size": [prev_sampled.width, prev_sampled.height],
+                        "to_size": [curr_sampled.width, curr_sampled.height],
+                    }
+                )
+                cuts.append(
+                    {
+                        "from_frame": prev_sampled.frame_num,
+                        "to_frame": curr_sampled.frame_num,
+                        "reason": "size_change",
+                    }
+                )
+            else:
+                diff = mean_abs_rgb_diff(prev_sampled, curr_sampled)
+                if diff > args.cut_thr:
+                    cuts.append(
+                        {
+                            "from_frame": prev_sampled.frame_num,
+                            "to_frame": curr_sampled.frame_num,
+                            "diff": round(diff, 4),
+                        }
+                    )
+
+                if diff < args.freeze_thr:
+                    pair_kind = "black" if (prev_sampled.is_black and curr_sampled.is_black) else "frozen"
+                    if active_kind == pair_kind:
+                        active_end = curr_sampled.frame_num
+                        active_pairs += 1
+                    else:
+                        close_active_run()
+                        active_kind = pair_kind
+                        active_start = prev_sampled.frame_num
+                        active_end = curr_sampled.frame_num
+                        active_pairs = 1
+                else:
+                    close_active_run()
+
+        prev_sampled = curr_sampled
+
+    close_active_run()
+
+    # Check if any reported non-black frozen run touches the last 20% of frames
+    frozen_in_tail: list[RunEvent] = [
+        run
+        for run in frozen_runs
+        if any(fn in tail_frame_set for fn in range(run.start_frame, run.end_frame + 1))
+        or run.end_frame in tail_frame_set
+    ]
+
+    if frozen_in_tail:
+        earliest_frozen_frame = min(run.start_frame for run in frozen_in_tail)
+        verdict = f"FROZEN since frame {earliest_frozen_frame}"
+        exit_code = 1
+    else:
+        verdict = "LIVE"
+        exit_code = 0
+
+    print("Frozen runs (non-black):")
+    if frozen_runs:
+        for r in frozen_runs:
+            print(f"  {r.start_frame}..{r.end_frame} (len={r.pairs})")
+    else:
+        print("  none")
+
+    print("Black runs:")
+    if black_runs:
+        for r in black_runs:
+            print(f"  {r.start_frame}..{r.end_frame} (len={r.pairs})")
+    else:
+        print("  none")
+
+    print("Size changes:")
+    if size_changes:
+        for sc in size_changes:
+            print(
+                f"  SIZE {sc['from_frame']}->{sc['to_frame']}: "
+                f"{sc['from_size'][0]}x{sc['from_size'][1]} -> {sc['to_size'][0]}x{sc['to_size'][1]}"
+            )
+    else:
+        print("  none")
+
+    print("Cuts:")
+    if cuts:
+        for c in cuts:
+            if "diff" in c:
+                print(f"  {c['from_frame']}->{c['to_frame']} (diff={c['diff']:.2f})")
+            else:
+                print(f"  {c['from_frame']}->{c['to_frame']} (SIZE)")
+    else:
+        print("  none")
+
+    print(verdict)
+
+    if args.json:
+        report = {
+            "verdict": verdict,
+            "live": exit_code == 0,
+            "frame_count": total_frames,
+            "frozen_runs": [
+                {"start": r.start_frame, "end": r.end_frame, "length": r.pairs}
+                for r in frozen_runs
+            ],
+            "black_runs": [
+                {"start": r.start_frame, "end": r.end_frame, "length": r.pairs}
+                for r in black_runs
+            ],
+            "size_changes": size_changes,
+            "cuts": cuts,
+        }
+        json_path = Path(args.json)
+        try:
+            json_path.parent.mkdir(parents=True, exist_ok=True)
+            json_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        except OSError as exc:
+            raise PPMError(f"Failed to write {json_path}: {exc}") from exc
+
+    return exit_code
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ppm_sheet.py",
@@ -533,6 +781,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_stats.add_argument("dir", help="Directory containing PPM frames.")
     p_stats.add_argument("--glob", default="*.ppm", help="Filename glob pattern (default: *.ppm).")
     p_stats.set_defaults(func=cmd_stats)
+
+    # 4. motion subcommand
+    p_motion = subparsers.add_parser("motion", help="Detect frozen runs, black runs, size changes, and cuts.")
+    p_motion.add_argument("dir", help="Directory containing PPM frames.")
+    p_motion.add_argument("--glob", default="*.ppm", help="Filename glob pattern (default: *.ppm).")
+    p_motion.add_argument(
+        "--freeze-thr",
+        type=float,
+        default=0.5,
+        help="Max mean absolute RGB diff for frozen pair (default: 0.5).",
+    )
+    p_motion.add_argument(
+        "--freeze-min",
+        type=int,
+        default=10,
+        help="Minimum consecutive pairs to report a frozen/black run (default: 10).",
+    )
+    p_motion.add_argument(
+        "--cut-thr",
+        type=float,
+        default=40.0,
+        help="Min mean absolute RGB diff for a scene cut (default: 40.0).",
+    )
+    p_motion.add_argument("--json", default=None, help="Optional path to write JSON report.")
+    p_motion.set_defaults(func=cmd_motion)
 
     return parser
 

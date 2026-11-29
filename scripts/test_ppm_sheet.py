@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import io
+import json
 import struct
 import sys
 import tempfile
@@ -12,7 +13,6 @@ import zlib
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-# Allow importing ppm_sheet whether invoked from repo root or scripts/
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -97,7 +97,6 @@ class TestPPMSheet(unittest.TestCase):
             ppm_path = tmpdir / "f0000001.ppm"
             png_path = tmpdir / "out.png"
 
-            # 4x2 image with distinct RGB pixels and header comments/whitespace
             pixels = bytes(
                 [
                     10, 20, 30,    40, 50, 60,    100, 110, 120,   200, 210, 220,
@@ -106,27 +105,22 @@ class TestPPMSheet(unittest.TestCase):
             )
             write_ppm(ppm_path, 4, 2, pixels, header_comments=True)
 
-            # 1:1 conversion
             rc = ppm_sheet.main(["png", str(ppm_path), "-o", str(png_path)])
             self.assertEqual(rc, 0)
             w, h, decoded = decode_png_rgb(png_path.read_bytes())
             self.assertEqual((w, h), (4, 2))
             self.assertEqual(decoded, pixels)
 
-            # 2x2 integer box-filter downscale -> 2x1
             scaled_path = tmpdir / "scaled.png"
             rc = ppm_sheet.main(["png", str(ppm_path), "-o", str(scaled_path), "--scale", "2"])
             self.assertEqual(rc, 0)
             sw, sh, sdecoded = decode_png_rgb(scaled_path.read_bytes())
             self.assertEqual((sw, sh), (2, 1))
-            # Left 2x2 block average: R=(10+40+50+80)/4=45, G=(20+50+60+90)/4=55, B=(30+60+70+100)/4=65
-            # Right 2x2 block average: R=(100+200+140+240)/4=170, G=(110+210+150+250)/4=180, B=(120+220+160+255)/4=189
             self.assertEqual(sdecoded, bytes([45, 55, 65, 170, 180, 189]))
 
     def test_sheet_dimensions_for_7_frames_3_cols(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmpdir = Path(tmp)
-            # Create 7 frames of size 16x8
             for i in range(7):
                 px = bytes([(i * 30) % 256, 100, 150]) * (16 * 8)
                 write_ppm(tmpdir / f"draw_f{i:04d}_1A2B3C4D.ppm", 16, 8, px)
@@ -138,18 +132,16 @@ class TestPPMSheet(unittest.TestCase):
             self.assertEqual(rc, 0)
 
             w, h, _ = decode_png_rgb(sheet_path.read_bytes())
-            # 7 frames in 3 columns -> 3 rows; thumb 8x4 + 14px label strip = 18px cell height; 2px gutters
-            expected_w = 3 * 8 + 2 * 2   # 28
-            expected_h = 3 * 18 + 2 * 2  # 58
+            expected_w = 3 * 8 + 2 * 2
+            expected_h = 3 * 18 + 2 * 2
             self.assertEqual((w, h), (expected_w, expected_h))
 
     def test_frame_ordering_by_number_not_string(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmpdir = Path(tmp)
-            # Lexical order would be f100, f2, f20; numeric order must be 2, 20, 100
             names = [
                 "draw_f100_i0001_AABBCCDD.ppm",
-                "draw_f2_i0002_11223344.ppm",
+                "frame_000002.ppm",
                 "draw_f20_i0003_55667788.ppm",
             ]
             for idx, name in enumerate(names):
@@ -171,11 +163,8 @@ class TestPPMSheet(unittest.TestCase):
     def test_stats_flags_black_frame(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmpdir = Path(tmp)
-            # Frame 10: all black (8x8)
             write_ppm(tmpdir / "f0000010.ppm", 8, 8, b"\x00\x00\x00" * (8 * 8))
-            # Frame 11: bright white (8x8)
             write_ppm(tmpdir / "f0000011.ppm", 8, 8, b"\xff\xff\xff" * (8 * 8))
-            # Frame 12: all black (8x8)
             write_ppm(tmpdir / "f0000012.ppm", 8, 8, b"\x00\x00\x00" * (8 * 8))
 
             stdout_buf = io.StringIO()
@@ -207,6 +196,93 @@ class TestPPMSheet(unittest.TestCase):
                 rc = ppm_sheet.main(["png", str(bad_ppm)])
             self.assertEqual(rc, 2)
             self.assertIn("P6", stderr_buf.getvalue())
+
+    def test_motion_frozen_black_cut_and_verdict_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmpdir = Path(tmp)
+            # Build 16 frames (0..15):
+            # - Frames 0..4: bright moving/cut sequence -> frame 4 jumps from dark/low to 200,200,200 (cut)
+            # - Frames 4..7: identical non-black (120, 120, 120) -> 3 pairs (below freeze_min=5)
+            # - Frames 8..13: identical non-black (80, 140, 200) -> 5 pairs (frozen run 8..13, in last 20% -> FROZEN exit 1)
+            # - Frames 13..15: two black frames (0, 0, 0) -> black pair, not frozen
+            for i in range(16):
+                if i < 3:
+                    px = bytes([10 + i * 5, 10, 10]) * (8 * 8)
+                elif i == 3:
+                    px = bytes([20, 20, 20]) * (8 * 8)
+                elif i <= 7:
+                    px = bytes([120, 120, 120]) * (8 * 8)
+                elif i <= 13:
+                    px = bytes([80, 140, 200]) * (8 * 8)
+                else:
+                    px = bytes([0, 0, 0]) * (8 * 8)
+                write_ppm(tmpdir / f"frame_{i:06d}.ppm", 8, 8, px)
+
+            json_out = tmpdir / "motion.json"
+            stdout_buf = io.StringIO()
+            with redirect_stdout(stdout_buf):
+                rc = ppm_sheet.main(
+                    [
+                        "motion",
+                        str(tmpdir),
+                        "--freeze-min",
+                        "5",
+                        "--cut-thr",
+                        "40",
+                        "--json",
+                        str(json_out),
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            out_text = stdout_buf.getvalue()
+            self.assertIn("8..13 (len=5)", out_text)
+            self.assertIn("3->4", out_text)
+            self.assertIn("FROZEN since frame 8", out_text)
+
+            payload = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual(payload["verdict"], "FROZEN since frame 8")
+            self.assertEqual(payload["frozen_runs"], [{"start": 8, "end": 13, "length": 5}])
+
+        # Separate directory where frozen run is early (not in last 20%) and a black run is >= freeze_min -> LIVE exit 0
+        with tempfile.TemporaryDirectory() as tmp2:
+            tmpdir2 = Path(tmp2)
+            for i in range(15):
+                if i <= 5:
+                    # 5 identical non-black pairs (0..5)
+                    px = bytes([90, 90, 90]) * (8 * 8)
+                elif i <= 11:
+                    # black frames 6..11 = 5 identical pairs -> black run, not non-black frozen
+                    px = bytes([0, 0, 0]) * (8 * 8)
+                else:
+                    # Last 20% of 15 frames is frames 12..14; make them distinct/changing so LIVE
+                    px = bytes([(i - 11) * 70, 50, 200]) * (8 * 8)
+                write_ppm(tmpdir2 / f"frame_{i:06d}.ppm", 8, 8, px)
+
+            stdout_live = io.StringIO()
+            with redirect_stdout(stdout_live):
+                rc_live = ppm_sheet.main(
+                    ["motion", str(tmpdir2), "--freeze-min", "5", "--cut-thr", "40"]
+                )
+            self.assertEqual(rc_live, 0)
+            live_text = stdout_live.getvalue()
+            self.assertIn("0..5 (len=5)", live_text)
+            self.assertIn("6..11 (len=5)", live_text)  # black frames are 6..11
+            self.assertIn("\nLIVE\n", live_text)
+
+    def test_motion_size_change_event_and_cut(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmpdir = Path(tmp)
+            write_ppm(tmpdir / "f000001.ppm", 8, 8, b"\x40\x40\x40" * (8 * 8))
+            write_ppm(tmpdir / "f000002.ppm", 12, 8, b"\x40\x40\x40" * (12 * 8))
+            write_ppm(tmpdir / "f000003.ppm", 12, 8, b"\x80\x80\x80" * (12 * 8))
+
+            stdout_buf = io.StringIO()
+            with redirect_stdout(stdout_buf):
+                rc = ppm_sheet.main(["motion", str(tmpdir), "--cut-thr", "200"])
+            self.assertEqual(rc, 0)
+            text = stdout_buf.getvalue()
+            self.assertIn("SIZE 1->2: 8x8 -> 12x8", text)
+            self.assertIn("1->2 (SIZE)", text)
 
 
 class TestFrameNames(unittest.TestCase):
