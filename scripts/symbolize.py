@@ -470,7 +470,7 @@ class Builder:
                          f"sc with r11={known[0]} in a {self.ninsn[fa]}-instruction function")
                 self.stats["syscall"] += 1
             elif not small_only:
-                self.put(fa, "uses_lv2:" + "+".join(labels[:3]), "medium", "syscall",
+                self.put(fa, "uses_lv2:" + "+".join(labels[:3]), "weak", "syscall_body",
                          f"sc with r11={known} in a {self.ninsn.get(fa)}-instruction function")
                 self.stats["syscall_body"] += 1
 
@@ -791,6 +791,7 @@ def coverage(paths, sym):
     pct_line = re.compile(r"\[PROF\]\s+([0-9.]+)%\s+(.*)")
     uniq = {}            # func addr -> weight
     hle_w = 0.0
+    outside_w = 0.0
     total_w = 0.0
     for p in paths:
         for line in open(p, encoding="utf-8", errors="replace"):
@@ -811,6 +812,8 @@ def coverage(paths, sym):
                 fa = sym.func_of(a - 4)
                 if fa is not None:
                     uniq[fa] = uniq.get(fa, 0.0) + w
+                else:
+                    outside_w += w
                 for c in re.findall(r"< 0x([0-9A-Fa-f]{8})", body):
                     a = int(c, 16)
                     if a:
@@ -846,6 +849,8 @@ def coverage(paths, sym):
                f"{100.0 * (wsum - byw['none']) / max(wsum, 1e-9):.1f}% of non-HLE PROF samples")
     out.append(f"  [PROF] leaf lr functions: {lnamed}/{len(leaf)} named "
                f"({lstrong} strong/medium)")
+    out.append(f"  outside the EBOOT (LLE PRX etc., not in the denominator): "
+               f"{100.0 * outside_w / max(total_w, 1e-9):.1f}% of PROF weight")
     out.append(f"  HLE samples (not in the denominator): {100.0 * hle_w / max(total_w, 1e-9):.1f}% of PROF weight")
     return "\n".join(out)
 

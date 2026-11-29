@@ -4,7 +4,7 @@ Debug output (watchdog `[GSTACK]`, `BLACKLIST_PROF` `[PROF]`, crash logs) prints
 `scripts/symbolize.py` recovers names from the EBOOT and the lifted tables, and rewrites logs.
 
 ```
-.venv/Scripts/python -I scripts/symbolize.py build              # ~15 s, writes out/symbols/symbols.json
+.venv/Scripts/python -I scripts/symbolize.py build              # ~6 s,  writes out/symbols/symbols.json
 .venv/Scripts/python -I scripts/symbolize.py out/m5/run.log      # rewritten log on stdout
 .venv/Scripts/python -I scripts/symbolize.py --keep-addr LOG     # name+0xNN[XXXXXXXX]
 .venv/Scripts/python -I scripts/symbolize.py --coverage LOG...   # hot-address coverage on stderr
@@ -38,7 +38,7 @@ A weaker source never replaces a stronger one.
 | medium | `string_funcname` | unique string with `Class::Method(` text |
 | medium | `string_file` | references a source-file path: `<file>:<hint>` (hint = unique identifier-like string, else the address) |
 | medium | `string_unique` | references a text string no other function references: `s:<text>` |
-| medium | `syscall` | larger function with inline `sc`: `uses_lv2:sys_a+sys_b` (lowest medium, applied after strings) |
+| weak | `syscall_body` | larger function with inline `sc` (SDK inline syscalls): `uses_lv2:sys_a+sys_b`, applied after strings |
 | weak | `string_shared` | rarest text string shared by at most 4 functions |
 | weak | `propagated` | `_wrapper` (<=24 instructions, one callee), `_caller` (one named callee of <=3), `_callee` (sole caller is named), `_fnptr` (no direct callers, descriptor address taken in one named function), `uses:` (only calls a few imports); 3 rounds |
 
@@ -46,13 +46,18 @@ Address constants are tracked per function through `lis`/`addis`/`addi`/`addic`/
 `lwz`/`ld` from r2, and `mr`. The game uses `lis` + `addic` for many string addresses.
 
 ## Coverage (2026-11-28, build of EBOOT v01.00)
-- 31,778 of 108,319 functions named (29.3%): strong 2,814, medium 11,990, weak 16,974.
-- out/m5/cc_run2.log: 317/970 hot functions named (32.7%; strong 36, medium 160, weak 121).
-  `[PROF]` leaf lr functions 36/51 named (19 strong/medium). 99.9% of non-HLE `[PROF]` sample weight
-  is named, but that weight is mostly idle-thread lv2 wait loops (`uses_lv2:...`).
-- out/m5/fb_run49.log: 373/1049 hot functions named (35.6%); leaf lr functions 29/39 (18 strong/medium).
+- 31,401 of 108,319 functions named (29.0%): strong 2,814, medium 11,532, weak 17,055.
+- out/m5/cc_run2.log: 309/970 hot functions named (31.9%; strong 36, medium 115, weak 158, none 661).
+  `[PROF]` leaf lr functions 32/51 named (4 strong/medium). 97.9% of non-HLE `[PROF]` sample weight is
+  named, but 92.8% of it is weak: idle-thread lv2 wait loops (`uses_lv2:...`).
+- out/m5/fb_run49.log: 357/1049 hot functions named (34.0%; strong 42, medium 126, weak 189, none 692);
+  leaf lr functions 27/39 (5 strong/medium).
+- Spot checks: func_00BDE8B8 = `lv2:sys_timer_usleep~9` (30 instructions, `li r11,141; sc`, a usleep
+  back-off spin); func_00BDE7E0 = `uses_lv2:sys_timer_usleep~136` (the ldarx wait loop from STATE uses
+  syscall 141, sys_timer_usleep); func_00192A08 = `s:MemArcAlloc~3` (weak); func_001906FC unnamed.
 - "Hot functions" = functions of `[PROF]` lr and chain addresses plus every `[GSTACK]` frame.
-  `HLE ...` samples are excluded (about 9% of `[PROF]` weight).
+  `HLE ...` samples (about 9% of `[PROF]` weight) and addresses outside the EBOOT (LLE PRX, 0.2%)
+  are reported separately and are not in the denominator.
 
 ## Known gaps
 - Most unnamed hot functions are mid-stack frames with no strings and with callers that are unnamed too.
