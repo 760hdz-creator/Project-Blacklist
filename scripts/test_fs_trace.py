@@ -39,6 +39,7 @@ SYNTHETIC_LOG = "\n".join(
         "[fs] stat '/dev_hdd0/game/BLUS/USRDIR/no_such_dir' -> ENOENT",
         "[fs] SdataOpen FAIL '/dev_hdd0/game/BLUS/USRDIR/locked.sdat' -> 'EACCES'",
         "[fs] opendir '/dev_hdd0/game/BLUS/USRDIR/empty_dir' -> ENOENT",
+        "[WATCHDOG] ---- 20 s ----",
         "[WATCHDOG] ---- 60 s ----",
         "[spurs-job] dispatch HIT fp=0x103A738E23E89EB5 image=870882997 job=0x117E5680",
     ]
@@ -143,11 +144,11 @@ class TestFsTrace(unittest.TestCase):
             self.assertEqual(rc, 0)
 
             rows = json.loads(json_path.read_text(encoding="utf-8"))
-            # audio.dat was opened and read at 10s, remains open, last watchdog is 60s -> gap 50s >= 30s
+            # Last read was between 10s and 20s, so the 60s mark proves at least 40s idle.
             # stream.pak was closed, so not stalled
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["path"], "/dev_hdd0/game/BLUS/USRDIR/audio.dat")
-            self.assertEqual(rows[0]["gap_sec"], 50.0)
+            self.assertEqual(rows[0]["gap_sec"], 40.0)
 
     def test_missing_file_exits_2(self) -> None:
         err = io.StringIO()
@@ -176,6 +177,56 @@ class TestFsreadLines(unittest.TestCase):
         self.assertEqual(rc, 0)
         text = out.getvalue()
         self.assertIn("reads=3 bytes=250 unique=150", text)
+
+
+    def test_fsdbg_pair_and_fd_generations(self):
+        log = (
+            "[fs] open 'old' -> fd 3\n"
+            "[fsread] fd=3 want=100 got=50 pos=0\n"
+            "[FSDBG] fd=3 raw_nbytes=0x64 clamped=0x64 buf=0x1234 fpos_before=0 n=50 eof=1 err=0\n"
+            "[fs] read fd=3 nbytes=100 -> 50 (magic=00000000, total=50)\n"
+            "[fsread] fd=3 want=99 got=50 pos=50\n"
+            "[fs] read fd=3 nbytes=100 -> 50 (magic=00000000, total=150)\n"
+            "[fs] open 'new' -> fd 3\n"
+            "[fs] open 'new' -> fd 4\n"
+            "[fs] read@ fd=3 off=0 size=20 -> 20\n"
+            "[fs] read@ fd=4 off=0 size=20 -> 20\n"
+            "[fs] lseek fd=3 off=-1 whence=2\n"
+            "[fs] read fd=3 nbytes=1 -> 1 (magic=00000000, total=151)\n"
+            "[fs] SdataOpen 'broken' NPD decrypt FAILED (unsupported EDAT/needs license); returning success without a handle\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            path.write_text(log, encoding="utf-8")
+            events = []
+            summary = fs_trace.parse_trace(str(path), events.append)
+        self.assertEqual(summary.paths["old"].reads, 3)
+        self.assertFalse(summary.paths["old"].still_open)
+        self.assertEqual([e.motion for e in events if e.kind == "read@"], ["SEQ", "SEQ"])
+        self.assertIsNone(events[-2].offset)
+        self.assertIsNone(events[-2].motion)
+        self.assertEqual(summary.fails["broken"].count, 1)
+
+    def test_timeline_cap_and_stalls_use_live_descriptor(self):
+        log = (
+            "[WATCHDOG] ---- 10 s ----\n"
+            "[fs] open 'a' -> fd 1\n"
+            "[fs] read@ fd=1 off=0 size=1 -> 1\n"
+            "[fs] close fd=1\n"
+            "[fs] open 'a' -> fd 1\n"
+            "[WATCHDOG] ---- 20 s ----\n"
+            "[WATCHDOG] ---- 100 s ----\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            path.write_text(log, encoding="utf-8")
+            dest = Path(tmp) / "report.json"
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(fs_trace.main(["timeline", str(path), "--path", "^a$",
+                                                "--max", "1", "--json", str(dest)]), 0)
+                self.assertEqual([e["line"] for e in json.loads(dest.read_text())], [2])
+                self.assertEqual(fs_trace.main(["stalls", str(path), "--json", str(dest)]), 0)
+                self.assertEqual(json.loads(dest.read_text()), [])
 
 
 if __name__ == "__main__":

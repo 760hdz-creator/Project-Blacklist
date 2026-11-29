@@ -7,11 +7,15 @@ Usage:
     python3 scripts/pad_driver.py run --log LOG --pad-file PAD --plan PLAN [--timeout S] [--poll-ms 100] [--dry-run]
 
 Never starts or kills the game process; only tails LOG and atomically writes PAD.
+PAD commands are hex MASK plus decimal report count. A zero-length file is the
+runtime's admission acknowledgement. Log waits consume through their match;
+goto consumes only its matching line. Presses and sleeps leave log lines unread.
 """
 
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 import sys
@@ -342,6 +346,8 @@ def parse_plan(plan_path: str) -> tuple[list[PlanStep], dict[str, int]]:
                     if idx + 1 >= len(tokens):
                         raise PadDriverError(f"Line {line_no}: 'hold' requires a count.")
                     hold = _parse_positive_int(tokens[idx + 1], "hold", line_no)
+                    if hold > 0x7FFFFFFF:
+                        raise PadDriverError(f"Line {line_no}: hold exceeds the runtime's signed int range.")
                     idx += 2
                 elif opt == "times":
                     if idx + 1 >= len(tokens):
@@ -386,8 +392,7 @@ def parse_plan(plan_path: str) -> tuple[list[PlanStep], dict[str, int]]:
             target = tokens[0]
             if not re.match(r"^[A-Za-z_]\w*$", target):
                 raise PadDriverError(f"Line {line_no}: invalid goto target {target!r}")
-            if_pos = rest.find("if")
-            after_if = rest[if_pos + 2 :].lstrip()
+            after_if = rest.split(maxsplit=2)[2]
             if not after_if.startswith("/"):
                 raise PadDriverError(f"Line {line_no}: expected /REGEX/ after 'if'.")
             reg_str, pat, end_idx = _extract_slash_regex(after_if, 0, line_no)
@@ -411,83 +416,22 @@ def parse_plan(plan_path: str) -> tuple[list[PlanStep], dict[str, int]]:
     return steps, labels
 
 
-def _open_with_win_retry(path: Path, mode: str, retry_s: float = WIN_SHARE_RETRY_S):
-    """Open a file, briefly retrying PermissionError caused by concurrent Windows replace/open."""
-    deadline = time.monotonic() + retry_s
-    while True:
-        try:
-            return path.open(mode)
-        except PermissionError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.01)
-
-
 class LogTailer:
-    """Incrementally tails a growing log file, handling non existence, truncation, and recreation."""
+    """Tail complete lines without keeping a Windows file handle open between polls."""
 
     def __init__(self, log_path: str, recent_limit: int = 5) -> None:
         self.path = Path(log_path)
-        self.fp = None
-        self.inode: tuple[int, int] | None = None
-        self.offset = 0
-        self.partial = bytearray()
-        self.recent_lines: deque[str] = deque(maxlen=recent_limit)
-        self.initialized_baseline = False
-        self.pending: list[str] = []  # lines handed back by unread(), returned first
-        # Only lines already in the log when the driver starts are "old". A log the
-        # game creates after we start is read from its first byte.
-        self.skip_existing = self._safe_stat() is not None
-
-    def _safe_stat(self):
         try:
-            return self.path.stat()
-        except (FileNotFoundError, PermissionError, OSError):
-            return None
-
-    def _try_open_and_seek_end(self) -> bool:
-        st = self._safe_stat()
-        if st is None:
-            return False
-        try:
-            fp = _open_with_win_retry(self.path, "rb", retry_s=0.1)
+            st = self.path.stat()
         except OSError:
-            return False
-        if self.skip_existing:
-            fp.seek(0, os.SEEK_END)
-        self.fp = fp
-        self.inode = (st.st_dev, st.st_ino)
-        self.offset = fp.tell()
-        self.partial.clear()
-        self.initialized_baseline = True
-        return True
-
-    def _check_reopen_or_truncate(self) -> None:
-        st = self._safe_stat()
-        if st is None:
-            return
-
-        if self.fp is None:
-            self._try_open_and_seek_end()
-            return
-
-        current_id = (st.st_dev, st.st_ino)
-        if current_id != self.inode or st.st_size < self.offset:
-            try:
-                self.fp.close()
-            except OSError:
-                pass
-            try:
-                fp = _open_with_win_retry(self.path, "rb", retry_s=0.1)
-            except OSError:
-                self.fp = None
-                self.inode = None
-                self.offset = 0
-                return
-            self.fp = fp
-            self.inode = current_id
-            self.offset = 0
-            self.partial.clear()
+            st = None
+        self.inode = (st.st_dev, st.st_ino) if st else None
+        self.offset = st.st_size if st else 0
+        self.anchor = None
+        self.partial = b""
+        self.discard_partial = False
+        self.recent_lines: deque[str] = deque(maxlen=recent_limit)
+        self.pending: list[str] = []
 
     def unread(self, lines: list[str]) -> None:
         """Hand lines back so the next poll_new_lines() returns them first, in order."""
@@ -501,63 +445,47 @@ class LogTailer:
 
     def _poll_file(self) -> list[str]:
         """Read any newly appended complete lines since the last poll."""
-        if not self.initialized_baseline:
-            if not self._try_open_and_seek_end():
-                return []
-            return []
-
-        self._check_reopen_or_truncate()
-        if self.fp is None:
-            return []
-
         try:
-            chunk = self.fp.read()
-        except PermissionError:
-            # Reopen on Windows if the file was replaced concurrently
-            try:
-                self.fp.close()
-            except OSError:
-                pass
-            self.fp = None
-            self._check_reopen_or_truncate()
-            if self.fp is None:
-                return []
-            try:
-                chunk = self.fp.read()
-            except OSError:
-                return []
+            with self.path.open("rb") as fp:
+                st = os.fstat(fp.fileno())
+                inode = (st.st_dev, st.st_ino)
+                offset = self.offset
+                anchor = b""
+                reset = inode != self.inode or st.st_size < offset
+                if not reset and offset:
+                    fp.seek(max(0, offset - 64))
+                    anchor = fp.read(min(64, offset))
+                    reset = len(anchor) != min(64, offset) or (
+                        self.anchor is not None and anchor != self.anchor
+                    )
+                if reset:
+                    offset = 0
+                    anchor = b""
+                fp.seek(offset)
+                chunk = fp.read()
         except OSError:
+            # The game may be recreating the log or denying a shared open.
             return []
 
-        if not chunk:
-            return []
-
-        self.offset += len(chunk)
-        self.partial.extend(chunk)
-        new_lines: list[str] = []
-
-        while True:
-            nl = self.partial.find(b"\n")
-            if nl == -1:
-                break
-            raw_line = bytes(self.partial[:nl])
-            del self.partial[: nl + 1]
-            decoded = raw_line.rstrip(b"\r").decode("utf-8", errors="replace")
-            self.recent_lines.append(decoded)
-            new_lines.append(decoded)
-
-        return new_lines
-
-    def close(self) -> None:
-        if self.fp is not None:
-            try:
-                self.fp.close()
-            except OSError:
-                pass
-            self.fp = None
+        self.inode = inode
+        self.offset = offset + len(chunk)
+        if reset:
+            self.partial = b""
+            self.discard_partial = False
+        elif self.anchor is None and anchor:
+            self.discard_partial = not anchor.endswith(b"\n")
+        self.anchor = (anchor + chunk[-64:])[-64:]
+        raw_lines = (self.partial + chunk).split(b"\n")
+        self.partial = raw_lines.pop()
+        if self.discard_partial and raw_lines:
+            del raw_lines[0]
+            self.discard_partial = False
+        lines = [line.rstrip(b"\r").decode("utf-8", errors="replace") for line in raw_lines]
+        self.recent_lines.extend(lines)
+        return lines
 
 
-def write_pad_file_atomic(pad_path: Path, mask: int, hold: int) -> None:
+def write_pad_file_atomic(pad_path: Path, mask: int, hold: int, deadline: float | None = None) -> None:
     """Atomically write '0xMASK N' to `pad_path` via a temp file in the same directory + os.replace."""
     pad_path.parent.mkdir(parents=True, exist_ok=True)
     payload = f"0x{mask:04X} {hold}\n".encode("ascii")
@@ -567,15 +495,19 @@ def write_pad_file_atomic(pad_path: Path, mask: int, hold: int) -> None:
             tfp.write(payload)
             tfp.flush()
             os.fsync(tfp.fileno())
-        deadline = time.monotonic() + WIN_SHARE_RETRY_S
+        retry_until = time.monotonic() + WIN_SHARE_RETRY_S
+        if deadline is not None:
+            retry_until = min(retry_until, deadline)
         while True:
+            if time.monotonic() >= retry_until:
+                raise TimeoutError("timed out publishing PAD command")
             try:
                 os.replace(tmp_name, pad_path)
                 break
-            except PermissionError:
-                if time.monotonic() >= deadline:
+            except OSError as exc:
+                if not isinstance(exc, PermissionError) and getattr(exc, "winerror", None) not in (32, 33):
                     raise
-                time.sleep(0.01)
+                time.sleep(max(0, min(0.01, retry_until - time.monotonic())))
     except Exception:
         try:
             if os.path.exists(tmp_name):
@@ -585,17 +517,14 @@ def write_pad_file_atomic(pad_path: Path, mask: int, hold: int) -> None:
         raise
 
 
-def is_pad_file_empty(pad_path: Path) -> bool:
-    """Return True if `pad_path` does not exist or has no non whitespace bytes."""
+def is_pad_file_empty(pad_path: Path, *, missing_ok: bool = False) -> bool:
+    """Check the runtime's zero-length acknowledgement without opening PAD."""
     try:
-        data = pad_path.read_bytes()
+        return pad_path.stat().st_size == 0
     except FileNotFoundError:
-        return True
-    except PermissionError:
-        return False
+        return missing_ok
     except OSError:
         return False
-    return len(data.strip()) == 0
 
 
 def wait_for_regex(
@@ -609,27 +538,27 @@ def wait_for_regex(
 
     Lines after the match in the same batch stay unread for the next step, so a
     burst of log output cannot swallow the next step's trigger. With lookahead
-    (goto ... if /RE/ seen within S) the lines scanned without a match are also
-    put back: the branch test must not hide them from the steps that follow.
+    (goto ... if /RE/ seen within S) only the matching line is consumed.
     """
     scanned: list[str] = []
-    while True:
+    first_poll = True
+    while first_poll or deadline is None or time.monotonic() < deadline:
+        first_poll = False
         batch = tailer.poll_new_lines()
         for i, line in enumerate(batch):
             if pattern.search(line):
                 rest = batch[i + 1:]
-                tailer.unread(rest)
+                tailer.unread(scanned + rest)
                 return line
             if lookahead:
                 scanned.append(line)
         now = time.monotonic()
-        if deadline is not None and now >= deadline:
-            if lookahead:
-                tailer.unread(scanned)
-            return None
         sleep_for = poll_s if deadline is None else min(poll_s, max(0.0, deadline - now))
         if sleep_for > 0:
             time.sleep(sleep_for)
+    if lookahead:
+        tailer.unread(scanned)
+    return None
 
 
 def execute_plan(
@@ -647,7 +576,6 @@ def execute_plan(
     pad_path = Path(pad_file)
 
     tailer = LogTailer(log_path=log_path, recent_limit=5)
-    tailer.poll_new_lines()
 
     def elapsed() -> float:
         return time.monotonic() - start_time
@@ -677,7 +605,6 @@ def execute_plan(
             elif isinstance(step, SleepStep):
                 dl = effective_deadline(step.seconds)
                 while True:
-                    tailer.poll_new_lines()
                     now = time.monotonic()
                     if dl is not None and now >= dl:
                         break
@@ -732,16 +659,20 @@ def execute_plan(
                         raise PlanExecutionError(
                             step.line_no, step.raw, f"Global timeout ({global_timeout_s}s) exceeded."
                         )
-                    write_pad_file_atomic(pad_path, step.mask, step.hold)
+                    if not is_pad_file_empty(pad_path, missing_ok=True):
+                        raise PlanExecutionError(step.line_no, step.raw, f"PAD file {pad_file} is busy.")
                     admit_deadline = effective_deadline(ADMISSION_TIMEOUT_S)
+                    try:
+                        write_pad_file_atomic(pad_path, step.mask, step.hold, admit_deadline)
+                    except OSError as exc:
+                        raise PlanExecutionError(step.line_no, step.raw, f"Cannot publish PAD command: {exc}") from exc
                     admitted = False
                     while True:
-                        tailer.poll_new_lines()
+                        now = time.monotonic()
+                        if now >= admit_deadline:
+                            break
                         if is_pad_file_empty(pad_path):
                             admitted = True
-                            break
-                        now = time.monotonic()
-                        if admit_deadline is not None and now >= admit_deadline:
                             break
                         rem = poll_s if admit_deadline is None else min(poll_s, max(0.0, admit_deadline - now))
                         if rem > 0:
@@ -755,7 +686,6 @@ def execute_plan(
                     if rep + 1 < step.times and step.gap > 0:
                         gap_dl = effective_deadline(step.gap)
                         while True:
-                            tailer.poll_new_lines()
                             now = time.monotonic()
                             if gap_dl is not None and now >= gap_dl:
                                 break
@@ -769,6 +699,7 @@ def execute_plan(
                 pc += 1
 
     except PlanExecutionError as exc:
+        tailer.poll_new_lines()
         print(
             f"FAILED at step line {exc.step_num} ({exc.step_desc}): {exc.message}",
             file=sys.stderr,
@@ -781,8 +712,6 @@ def execute_plan(
         else:
             print("  (none)", file=sys.stderr)
         return 1
-    finally:
-        tailer.close()
 
     return 0
 
@@ -819,8 +748,8 @@ def cmd_encode(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    if args.timeout is not None and args.timeout < 0:
-        raise PadDriverError(f"--timeout must be >= 0, got {args.timeout}")
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout < 0):
+        raise PadDriverError(f"--timeout must be finite and >= 0, got {args.timeout}")
     if args.poll_ms < 1:
         raise PadDriverError(f"--poll-ms must be >= 1, got {args.poll_ms}")
 

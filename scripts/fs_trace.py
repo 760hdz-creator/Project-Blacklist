@@ -18,14 +18,21 @@ Subcommands:
               numbers, watchdog seconds, and SEQ or JUMP +/-delta markers on reads.
     stalls    Find files that were opened and read, remain open, and had no
               filesystem event for at least S watchdog seconds, sorted by gap.
+              Gaps are lower bounds using the first mark after the event.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
+import shutil
 import sys
+import tempfile
+from bisect import bisect_right
+from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -40,12 +47,17 @@ READ_RE = re.compile(
 )
 AT_IO_RE = re.compile(r"^\[fs\] (read@|write@) fd=(\d+) off=(\d+) size=(\d+) -> (\d+)$")
 # PS3_FSLOG_READS=<fd>: every read on one descriptor, with the real file position.
+FSDBG_RE = re.compile(
+    rb"^\[FSDBG\] fd=(\d+) raw_nbytes=0x[0-9A-Fa-f]+ clamped=0x([0-9A-Fa-f]+) "
+    rb"buf=0x[0-9A-Fa-f]+ fpos_before=(-?\d+) n=(\d+) eof=\d+ err=\d+"
+)
 FSREAD_RE = re.compile(r"^\[fsread\] fd=(\d+) want=(\d+) got=(\d+) pos=(-?\d+)$")
 AIO_IO_RE = re.compile(r"^\[fs\] (aio read|aio write) id=(\d+) fd=(\d+) off=(\d+) size=(\d+) -> (\d+)$")
 STAT_OK_RE = re.compile(r"^\[fs\] stat '([^']*)' -> OK \(size=(-?\d+)\)$")
 STAT_ENOENT_RE = re.compile(r"^\[fs\] stat '([^']*)' -> ENOENT$")
 SDATA_OPEN_RE = re.compile(r"^\[fs\] SdataOpen '([^']*)' -> fd (\d+)(?:\s+\(([^)]*)\))?$")
 SDATA_FAIL_RE = re.compile(r"^\[fs\] SdataOpen FAIL '([^']*)' -> '([^']*)'$")
+SDATA_DECRYPT_FAIL_RE = re.compile(r"^\[fs\] SdataOpen '(.*?)' NPD decrypt FAILED (.*)$")
 OPENDIR_RE = re.compile(r"^\[fs\] opendir '([^']*)' -> (OK|ENOENT)$")
 
 
@@ -92,9 +104,7 @@ class PathStats:
     last_wd: float | None = None
     last_line: int | None = None
     open_fds: set[int] = field(default_factory=set)
-    ever_read: bool = False
-    events: list[FsEvent] = field(default_factory=list)
-    prev_read_end: int | None = None
+    read_fds: set[int] = field(default_factory=set)
     chunks: set[tuple[int, int]] = field(default_factory=set)  # distinct (offset, size) reads
 
     @property
@@ -153,6 +163,7 @@ class TraceSummary:
     paths: dict[str, PathStats]
     fails: dict[str, FailRecord]
     max_wd_sec: float | None
+    watchdog_marks: list[tuple[int, float]]
     total_lines: int
 
 
@@ -183,13 +194,15 @@ def _write_json_if_requested(json_out: str | None, payload: object) -> None:
         raise FsTraceError(f"Failed to write JSON output {json_out}: {exc}") from exc
 
 
-def parse_trace(log_path: str) -> TraceSummary:
-    """Stream `log_path` in binary mode and collect per-path stats, failures, and events."""
+def parse_trace(log_path: str, emit: Callable[[FsEvent], None] = lambda event: None) -> TraceSummary:
+    """Collect summaries and emit events in log order without retaining them."""
     path = _validate_log_path(log_path)
 
     fd_to_path: dict[int, str] = {}
     fd_cursor: dict[int, int] = {}
-    last_fsread: dict[int, tuple[int, int]] = {}  # fd -> (line, got) of the last [fsread]
+    prev_read_end: dict[int, int] = {}
+    last_fsread = None  # (line, fd, wanted, got, position) of a possible pair
+    watchdog_marks = []
     paths: dict[str, PathStats] = {}
     fails: dict[str, FailRecord] = {}
     current_wd: float | None = None
@@ -202,6 +215,15 @@ def parse_trace(log_path: str) -> TraceSummary:
             paths[target_path] = st
         return st
 
+    def forget_fd(fd: int) -> str:
+        old = fd_to_path.pop(fd, None)
+        if old is not None:
+            paths[old].open_fds.discard(fd)
+            paths[old].read_fds.discard(fd)
+        fd_cursor.pop(fd, None)
+        prev_read_end.pop(fd, None)
+        return old if old is not None else f"<fd {fd} unknown>"
+
     def record_fail(target_path: str, line_no: int, wd_sec: float | None, reason: str) -> None:
         rec = fails.get(target_path)
         if rec is None:
@@ -212,16 +234,13 @@ def parse_trace(log_path: str) -> TraceSummary:
         if reason not in rec.reasons:
             rec.reasons.append(reason)
 
-    def classify_read_motion(st: PathStats, offset: int, size: int) -> str:
-        if st.prev_read_end is None:
-            motion = "SEQ" if offset == 0 else f"JUMP +{offset}"
-        elif offset == st.prev_read_end:
-            motion = "SEQ"
-        else:
-            delta = offset - st.prev_read_end
-            motion = f"JUMP {delta:+d}"
-        st.prev_read_end = offset + size
-        return motion
+    def classify_read_motion(fd: int, offset: int | None, size: int) -> str | None:
+        if offset is None:
+            prev_read_end.pop(fd, None)
+            return None
+        delta = offset - prev_read_end.get(fd, 0)
+        prev_read_end[fd] = offset + size
+        return "SEQ" if delta == 0 else f"JUMP {delta:+d}"
 
     try:
         fp = path.open("rb")
@@ -236,6 +255,16 @@ def parse_trace(log_path: str) -> TraceSummary:
                 m_wd = WD_RE.match(line_str)
                 if m_wd:
                     current_wd = float(m_wd.group(1))
+                    watchdog_marks.append((line_no, current_wd))
+                continue
+
+            if last_fsread is not None and raw_line.startswith(b"[FSDBG] fd="):
+                dbg = FSDBG_RE.match(raw_line)
+                prev_line, fd, want, got, pos = last_fsread
+                if (dbg and prev_line == line_no - 1
+                        and (int(dbg[1]), int(dbg[2], 16), int(dbg[3]), int(dbg[4]))
+                        == (fd, want, pos, got)):
+                    last_fsread = (line_no, fd, want, got, pos)
                 continue
 
             # Cheap prefix check before any regex; ignore [fs-guard] and non-fs lines.
@@ -247,6 +276,7 @@ def parse_trace(log_path: str) -> TraceSummary:
             m = OPEN_RE.match(line)
             if m:
                 fpath, fd_s, caller = m.group(1), int(m.group(2)), m.group(3)
+                forget_fd(fd_s)
                 fd_to_path[fd_s] = fpath
                 fd_cursor[fd_s] = 0
                 st = get_path_stats(fpath)
@@ -254,7 +284,7 @@ def parse_trace(log_path: str) -> TraceSummary:
                 st.open_fds.add(fd_s)
                 st.touch(line_no, current_wd)
                 detail = f"fd={fd_s}" + (f" (opened by {caller})" if caller is not None else "")
-                st.events.append(
+                emit(
                     FsEvent(
                         line_no=line_no,
                         wd_sec=current_wd,
@@ -273,7 +303,7 @@ def parse_trace(log_path: str) -> TraceSummary:
                 st.open_fails += 1
                 st.touch(line_no, current_wd)
                 detail = f"FAIL -> '{err_str}' (flags=0x{flags_hex})"
-                st.events.append(
+                emit(
                     FsEvent(
                         line_no=line_no,
                         wd_sec=current_wd,
@@ -288,13 +318,11 @@ def parse_trace(log_path: str) -> TraceSummary:
             m = CLOSE_RE.match(line)
             if m:
                 fd_s, caller = int(m.group(1)), m.group(2)
-                fpath = fd_to_path.pop(fd_s, f"<fd {fd_s} unknown>")
-                fd_cursor.pop(fd_s, None)
+                fpath = forget_fd(fd_s)
                 st = get_path_stats(fpath)
-                st.open_fds.discard(fd_s)
                 st.touch(line_no, current_wd)
                 detail = f"close fd={fd_s}" + (f" (by {caller})" if caller is not None else "")
-                st.events.append(
+                emit(
                     FsEvent(
                         line_no=line_no,
                         wd_sec=current_wd,
@@ -313,14 +341,18 @@ def parse_trace(log_path: str) -> TraceSummary:
                 st = get_path_stats(fpath)
                 st.offsets.add(off_v)
                 st.touch(line_no, current_wd)
-                if whence_v == 0:
+                if whence_v == 0 and off_v >= 0:
                     fd_cursor[fd_s] = off_v
-                elif whence_v == 1:
-                    fd_cursor[fd_s] = fd_cursor.get(fd_s, 0) + off_v
+                elif whence_v == 1 and fd_s in fd_cursor:
+                    new_pos = fd_cursor[fd_s] + off_v
+                    if new_pos >= 0:
+                        fd_cursor[fd_s] = new_pos
+                elif whence_v == 2:
+                    fd_cursor.pop(fd_s, None)
                 detail = f"lseek fd={fd_s} off={off_v} whence={whence_v}" + (
                     f" (by {caller})" if caller is not None else ""
                 )
-                st.events.append(
+                emit(
                     FsEvent(
                         line_no=line_no,
                         wd_sec=current_wd,
@@ -338,23 +370,27 @@ def parse_trace(log_path: str) -> TraceSummary:
                 fd_s, want, got, pos = (int(g) for g in m.groups())
                 fpath = fd_to_path.get(fd_s, f"<fd {fd_s} unknown>")
                 st = get_path_stats(fpath)
-                fd_cursor[fd_s] = pos + got
-                last_fsread[fd_s] = (line_no, got)
+                if pos >= 0:
+                    fd_cursor[fd_s] = pos + got
+                    st.offsets.add(pos)
+                    st.chunks.add((pos, got))
+                else:
+                    fd_cursor.pop(fd_s, None)
+                last_fsread = (line_no, fd_s, want, got, pos)
                 st.reads += 1
                 st.bytes_read += got
-                st.offsets.add(pos)
-                st.chunks.add((pos, got))
-                st.ever_read = True
+                if fd_s in st.open_fds:
+                    st.read_fds.add(fd_s)
                 st.touch(line_no, current_wd)
-                motion = classify_read_motion(st, pos, got)
-                st.events.append(
+                motion = classify_read_motion(fd_s, pos if pos >= 0 else None, got)
+                emit(
                     FsEvent(
                         line_no=line_no,
                         wd_sec=current_wd,
                         kind="read",
                         path=fpath,
                         fd=fd_s,
-                        offset=pos,
+                        offset=pos if pos >= 0 else None,
                         size=got,
                         detail=f"fsread fd={fd_s} pos={pos} want={want} -> {got}",
                         motion=motion,
@@ -368,28 +404,30 @@ def parse_trace(log_path: str) -> TraceSummary:
                 nbytes_req = int(m.group(2))
                 ret_bytes = int(m.group(3))
                 # The runtime prints [fsread] (with the true position) right before the
-                # [fs] read line of the same call: count that read once.
-                if last_fsread.get(fd_s) == (line_no - 1, ret_bytes):
+                # [fs] read line, possibly with a matching FSDBG record between them.
+                if last_fsread is not None and last_fsread[:4] == (line_no - 1, fd_s, nbytes_req, ret_bytes):
                     continue
                 magic_hex = m.group(4)
                 total_v = int(m.group(5))
                 suffix = m.group(6)
                 fpath = fd_to_path.get(fd_s, f"<fd {fd_s} unknown>")
                 st = get_path_stats(fpath)
-                off_v = fd_cursor.get(fd_s, 0)
-                fd_cursor[fd_s] = off_v + ret_bytes
+                off_v = fd_cursor.get(fd_s)
+                if off_v is not None:
+                    fd_cursor[fd_s] = off_v + ret_bytes
+                    st.offsets.add(off_v)
+                    st.chunks.add((off_v, ret_bytes))
                 st.reads += 1
                 st.bytes_read += ret_bytes
-                st.offsets.add(off_v)
-                st.chunks.add((off_v, ret_bytes))
-                st.ever_read = True
+                if fd_s in st.open_fds:
+                    st.read_fds.add(fd_s)
                 st.touch(line_no, current_wd)
-                motion = classify_read_motion(st, off_v, ret_bytes)
+                motion = classify_read_motion(fd_s, off_v, ret_bytes)
                 detail = (
                     f"read fd={fd_s} off={off_v} nbytes={nbytes_req} -> {ret_bytes} "
                     f"(magic={magic_hex}, total={total_v}){suffix}"
                 )
-                st.events.append(
+                emit(
                     FsEvent(
                         line_no=line_no,
                         wd_sec=current_wd,
@@ -421,9 +459,10 @@ def parse_trace(log_path: str) -> TraceSummary:
                     st.reads += 1
                     st.bytes_read += ret_size
                     st.chunks.add((off_v, ret_size))
-                    st.ever_read = True
-                    motion = classify_read_motion(st, off_v, ret_size)
-                    st.events.append(
+                    if fd_s in st.open_fds:
+                        st.read_fds.add(fd_s)
+                    motion = classify_read_motion(fd_s, off_v, ret_size)
+                    emit(
                         FsEvent(
                             line_no=line_no,
                             wd_sec=current_wd,
@@ -437,7 +476,7 @@ def parse_trace(log_path: str) -> TraceSummary:
                         )
                     )
                 else:
-                    st.events.append(
+                    emit(
                         FsEvent(
                             line_no=line_no,
                             wd_sec=current_wd,
@@ -469,9 +508,10 @@ def parse_trace(log_path: str) -> TraceSummary:
                     st.reads += 1
                     st.bytes_read += ret_size
                     st.chunks.add((off_v, ret_size))
-                    st.ever_read = True
-                    motion = classify_read_motion(st, off_v, ret_size)
-                    st.events.append(
+                    if fd_s in st.open_fds:
+                        st.read_fds.add(fd_s)
+                    motion = classify_read_motion(fd_s, off_v, ret_size)
+                    emit(
                         FsEvent(
                             line_no=line_no,
                             wd_sec=current_wd,
@@ -485,7 +525,7 @@ def parse_trace(log_path: str) -> TraceSummary:
                         )
                     )
                 else:
-                    st.events.append(
+                    emit(
                         FsEvent(
                             line_no=line_no,
                             wd_sec=current_wd,
@@ -504,7 +544,7 @@ def parse_trace(log_path: str) -> TraceSummary:
                 fpath, sz_v = m.group(1), int(m.group(2))
                 st = get_path_stats(fpath)
                 st.touch(line_no, current_wd)
-                st.events.append(
+                emit(
                     FsEvent(
                         line_no=line_no,
                         wd_sec=current_wd,
@@ -521,7 +561,7 @@ def parse_trace(log_path: str) -> TraceSummary:
                 fpath = m.group(1)
                 st = get_path_stats(fpath)
                 st.touch(line_no, current_wd)
-                st.events.append(
+                emit(
                     FsEvent(
                         line_no=line_no,
                         wd_sec=current_wd,
@@ -536,6 +576,7 @@ def parse_trace(log_path: str) -> TraceSummary:
             m = SDATA_OPEN_RE.match(line)
             if m:
                 fpath, fd_s, extra = m.group(1), int(m.group(2)), m.group(3)
+                forget_fd(fd_s)
                 fd_to_path[fd_s] = fpath
                 fd_cursor[fd_s] = 0
                 st = get_path_stats(fpath)
@@ -543,7 +584,7 @@ def parse_trace(log_path: str) -> TraceSummary:
                 st.open_fds.add(fd_s)
                 st.touch(line_no, current_wd)
                 detail = f"SdataOpen fd={fd_s}" + (f" ({extra})" if extra is not None else "")
-                st.events.append(
+                emit(
                     FsEvent(
                         line_no=line_no,
                         wd_sec=current_wd,
@@ -561,7 +602,7 @@ def parse_trace(log_path: str) -> TraceSummary:
                 st = get_path_stats(fpath)
                 st.open_fails += 1
                 st.touch(line_no, current_wd)
-                st.events.append(
+                emit(
                     FsEvent(
                         line_no=line_no,
                         wd_sec=current_wd,
@@ -573,12 +614,23 @@ def parse_trace(log_path: str) -> TraceSummary:
                 record_fail(fpath, line_no, current_wd, f"SdataOpen FAIL ({err_str})")
                 continue
 
+            m = SDATA_DECRYPT_FAIL_RE.match(line)
+            if m:
+                fpath, detail = m.groups()
+                st = get_path_stats(fpath)
+                st.open_fails += 1
+                st.touch(line_no, current_wd)
+                detail = "SdataOpen NPD decrypt FAILED " + detail
+                record_fail(fpath, line_no, current_wd, "SdataOpen NPD decrypt FAILED")
+                emit(FsEvent(line_no, current_wd, "sdata_open_fail", fpath, detail=detail))
+                continue
+
             m = OPENDIR_RE.match(line)
             if m:
                 fpath, status = m.group(1), m.group(2)
                 st = get_path_stats(fpath)
                 st.touch(line_no, current_wd)
-                st.events.append(
+                emit(
                     FsEvent(
                         line_no=line_no,
                         wd_sec=current_wd,
@@ -595,6 +647,7 @@ def parse_trace(log_path: str) -> TraceSummary:
         paths=paths,
         fails=fails,
         max_wd_sec=current_wd,
+        watchdog_marks=watchdog_marks,
         total_lines=total_lines,
     )
 
@@ -660,29 +713,39 @@ def cmd_timeline(args: argparse.Namespace) -> int:
     except re.error as exc:
         raise FsTraceError(f"Invalid --path regex: {exc}") from exc
 
-    summary = parse_trace(args.log)
-    matched_events: list[FsEvent] = []
-    for fpath, st in summary.paths.items():
-        if path_pat.search(fpath):
-            matched_events.extend(st.events)
+    count = 0
+    try:
+        staging = tempfile.TemporaryFile(mode="w+", encoding="utf-8") if args.json_out else nullcontext(None)
+        with staging as out:
+            if out is not None:
+                out.write("[")
+            def emit(event: FsEvent) -> None:
+                nonlocal count
+                if (args.max is not None and count >= args.max) or not path_pat.search(event.path):
+                    return
+                motion = f" [{event.motion}]" if event.motion else ""
+                print(f"L{event.line_no} wd={format_wd(event.wd_sec)} {event.path}: {event.detail}{motion}")
+                if out is not None:
+                    out.write(",\n" if count else "\n")
+                    json.dump(event.to_dict(), out)
+                count += 1
 
-    matched_events.sort(key=lambda ev: (ev.line_no, ev.path))
-    if args.max is not None:
-        matched_events = matched_events[: args.max]
+            parse_trace(args.log, emit)
+            if out is not None:
+                out.write("\n]\n")
+                out.seek(0)
+                path = Path(args.json_out)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("w", encoding="utf-8") as dest:
+                    shutil.copyfileobj(out, dest)
+    except OSError as exc:
+        raise FsTraceError(f"Timeline I/O failed: {exc}") from exc
 
-    for ev in matched_events:
-        motion_str = f" [{ev.motion}]" if ev.motion else ""
-        print(
-            f"L{ev.line_no} wd={format_wd(ev.wd_sec)} {ev.path}: "
-            f"{ev.detail}{motion_str}"
-        )
-
-    _write_json_if_requested(args.json_out, [ev.to_dict() for ev in matched_events])
     return 0
 
 
 def cmd_stalls(args: argparse.Namespace) -> int:
-    if args.min_gap < 0:
+    if not math.isfinite(args.min_gap) or args.min_gap < 0:
         raise FsTraceError(f"--min-gap must be >= 0, got {args.min_gap}")
 
     summary = parse_trace(args.log)
@@ -690,10 +753,14 @@ def cmd_stalls(args: argparse.Namespace) -> int:
     stalled_rows: list[dict[str, object]] = []
 
     for fpath, st in summary.paths.items():
-        if not (st.opens > 0 and st.ever_read and st.still_open):
+        if not st.read_fds or summary.max_wd_sec is None:
             continue
-        last_wd = st.last_wd if st.last_wd is not None else 0.0
-        gap = max(0.0, end_wd - last_wd)
+        marks = summary.watchdog_marks
+        next_mark = bisect_right(marks, (st.last_line, math.inf))
+        if next_mark == len(marks):
+            continue
+        # The next mark is the latest possible time of the last event.
+        gap = max(0.0, end_wd - marks[next_mark][1])
         if gap >= args.min_gap:
             stalled_rows.append(
                 {

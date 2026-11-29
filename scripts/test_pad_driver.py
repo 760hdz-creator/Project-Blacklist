@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import io
+import re
 import sys
 import tempfile
 import threading
@@ -11,6 +12,7 @@ import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -243,6 +245,72 @@ class TestPadDriver(unittest.TestCase):
             self.assertEqual(rc, 0, out.getvalue())
             self.assertIn("[x] STAGE_TWO", out.getvalue())
             self.assertNotIn("before start", out.getvalue())
+
+
+    def test_tail_baseline_partial_rewrite_and_recreation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "log"
+            log.write_bytes(b"old partial")
+            tail = pad_driver.LogTailer(str(log))
+            _append_line(log, " suffix\r\nnew\r\nTAIL")
+            self.assertEqual(tail.poll_new_lines(), ["new"])
+            _append_line(log, " done\n")
+            self.assertEqual(tail.poll_new_lines(), ["TAIL done"])
+            log.write_bytes(b"rewritten same file, with enough bytes to reach the old offset\n")
+            self.assertEqual(tail.poll_new_lines(), ["rewritten same file, with enough bytes to reach the old offset"])
+            _append_line(log, "abandoned partial")
+            self.assertEqual(tail.poll_new_lines(), [])
+            other = log.with_name("next")
+            other.write_bytes(b"recreated\n")
+            other.replace(log)
+            self.assertEqual(tail.poll_new_lines(), ["recreated"])
+
+    def test_goto_exact_if_token_and_successful_lookahead(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "plan"
+            plan.write_text("goto shift if /GO/ seen within 0\nlabel shift\n", encoding="utf-8")
+            steps, labels = pad_driver.parse_plan(str(plan))
+            self.assertEqual(labels, {"shift": 1})
+            log = Path(tmp) / "log"
+            tail = pad_driver.LogTailer(str(log))
+            log.write_bytes(b"before\nGO\nafter\n")
+            self.assertEqual(pad_driver.wait_for_regex(tail, steps[0].pattern, time.monotonic(),
+                                                       0, lookahead=True), "GO")
+            self.assertEqual(tail.poll_new_lines(), ["before", "after"])
+            plan.write_text("press CROSS hold 2147483648\n", encoding="utf-8")
+            with self.assertRaisesRegex(pad_driver.PadDriverError, "signed int"):
+                pad_driver.parse_plan(str(plan))
+
+    def test_sharing_retry_ack_and_admission_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pad = Path(tmp) / "pad"
+            log = Path(tmp) / "log"
+            real_replace = pad_driver.os.replace
+
+            def sharing_then_replace(source, dest):
+                if replace.call_count == 1:
+                    raise PermissionError("sharing")
+                real_replace(source, dest)
+
+            with patch.object(pad_driver.os, "replace", side_effect=sharing_then_replace) as replace:
+                pad_driver.write_pad_file_atomic(pad, 0x4000, 2)
+            self.assertEqual(pad.read_bytes(), b"0x4000 2\n")
+            pad.unlink()
+            self.assertFalse(pad_driver.is_pad_file_empty(pad))
+
+            def admission(path, mask, hold, deadline):
+                pad.write_bytes(b"")
+                log.write_text("menu ready\n", encoding="utf-8")
+
+            steps = [pad_driver.PressStep(1, "press CROSS", 0x4000, "CROSS", 2, 1, 0),
+                     pad_driver.ExpectStep(2, "expect", re.compile("ready"), "ready", 0)]
+            with patch.object(pad_driver, "write_pad_file_atomic", side_effect=admission):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(pad_driver.execute_plan(steps, {}, str(log), str(pad), 1, 1), 0)
+            pad.write_bytes(b"0x0008 40\n")
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(pad_driver.execute_plan(steps, {}, str(log), str(pad), 1, 1), 1)
+            self.assertEqual(pad.read_bytes(), b"0x0008 40\n")
 
 
 if __name__ == "__main__":
