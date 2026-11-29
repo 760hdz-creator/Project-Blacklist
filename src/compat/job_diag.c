@@ -98,8 +98,39 @@ static void edgecull_post(const spu_context* c, uint32_t size_bin)
         if (secs >= 0) fprintf(stderr, "[edgecull] dumping Edge jobs (70688 B) after %ld s\n", secs);
     }
     if (secs < 0 || size_bin != 70688u) return;
-    if (GetTickCount64() - t0 < (ULONGLONG)secs * 1000ull) return;
     const uint32_t desc = 0x3FC00;              /* spurs_job.c: descriptor copy at LS_SIZE - 0x400 */
+    {   /* camera track, from the start of the run, at most once per second: solve the point where
+         * clip x, y and w are 0 (rows 0, 1, 3 of the in13 view-projection) for perspective views
+         * (w row not (0,0,0,1)). "[edgecam] <s> view=<ea> cam=<x>,<y>,<z>" in world units (cm). */
+        static volatile LONG64 last_ms;
+        const ULONGLONG now = GetTickCount64() - t0;
+        const LONG64 prev = last_ms;
+        const uint32_t e13 = lsw(c, desc + 0x30 + 13 * 8 + 4);
+        if (e13 && (LONG64)now - prev >= 1000 && InterlockedCompareExchange64(&last_ms, (LONG64)now, prev) == prev) {
+            float m[16];
+            for (int i = 0; i < 16; i++) { uint32_t w = be32(e13 + 16 + 4 * i); memcpy(&m[i], &w, 4); }
+            if (!(m[12] == 0.0f && m[13] == 0.0f && m[14] == 0.0f)) {
+                const double a[3][4] = { { m[0], m[1], m[2], -m[3] }, { m[4], m[5], m[6], -m[7] },
+                                         { m[12], m[13], m[14], -m[15] } };
+                const double det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+                                 - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+                                 + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+                if (det != 0.0) {
+                    double x[3];
+                    for (int k2 = 0; k2 < 3; k2++) {
+                        double b[3][3];
+                        for (int r = 0; r < 3; r++)
+                            for (int q = 0; q < 3; q++) b[r][q] = q == k2 ? a[r][3] : a[r][q];
+                        x[k2] = (b[0][0] * (b[1][1] * b[2][2] - b[1][2] * b[2][1])
+                               - b[0][1] * (b[1][0] * b[2][2] - b[1][2] * b[2][0])
+                               + b[0][2] * (b[1][0] * b[2][1] - b[1][1] * b[2][0])) / det;
+                    }
+                    fprintf(stderr, "[edgecam] %.1f view=%08X cam=%.1f,%.1f,%.1f\n", now / 1000.0, e13, x[0], x[1], x[2]);
+                }
+            }
+        }
+    }
+    if (GetTickCount64() - t0 < (ULONGLONG)secs * 1000ull) return;
     {   /* census: one compact line for each of the next 3000 Edge jobs. Edge input layout seen in
          * fb_run62: in1 = indexes, in7 = vertices, in13 (0x80) = EdgeGeomViewportInfo (scissor,
          * depth range, 4x4 view-projection, viewport scale/offset), in14 (0x30) = 3x4
