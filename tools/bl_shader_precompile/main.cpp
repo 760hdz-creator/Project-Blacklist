@@ -2,7 +2,7 @@
 //
 //   bl_shader_precompile [--corpus out/shaders] [--out out/shader_precompile]
 //                        [--ref scratch/rsx_shader_cache_v2] [--threads N] [--no-compile]
-//                        [--elf game/PS3_GAME/USRDIR/EBOOT.elf]
+//                        [--elf game/PS3_GAME/USRDIR/EBOOT.elf] [--ship 0..5] [--manifest F]
 //
 // Reads the microcode corpus written by scripts/shader_extract.py (plus the
 // shaders built into the executable, see --elf), translates
@@ -36,6 +36,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -97,6 +98,9 @@ struct Variant {
     std::string hlsl;
     std::string name;   // cache file name without .bin
     bool base = false;  // the guessed default state
+    // State, for --emit-manifest: decompiler input hash (VP LE words / FP
+    // guest bytes, folded) and the register state of this variant.
+    uint64_t uc = 0; uint32_t bits = 0, vtex = 0, ctrl = 0, cube = 0; int alpha = -1;
 };
 
 struct Program {
@@ -110,7 +114,7 @@ struct Program {
     uint32_t vp_input_mask = 0xFFFF; int vp_input_exact = 0;
     uint32_t vp_txl_mask = 0; int vp_branch_bits_used = 0; int vp_branch_base_sensitive = 0;
     int vp_branch_bits_relevant = 0;
-    int fp_ife_count = 0;
+    int fp_ife_count = 0, fp_ife_static = 0;
     uint32_t fp_units = 0; uint32_t fp_ctrl_guess = 0; uint8_t fp_hdr[0x20] = {};
     std::vector<Variant> variants;
     // results
@@ -153,14 +157,14 @@ std::string vp_decompile(const Program& p, uint32_t vtex, uint32_t base_slot, ui
     return *rc > 0 ? std::string(buf.data()) : std::string();
 }
 
-void build_vp(Program& p) {
+bool vp_prepare(Program& p) {
     // CGB stores the VP microcode as big-endian words; the decompiler reads
     // little-endian words (the runtime's transform-program register file).
     p.ucode.resize(p.ucode.size() & ~size_t(3));
     for (size_t i = 0; i < p.ucode.size(); i += 4) std::swap(p.ucode[i], p.ucode[i + 3]),
                                                   std::swap(p.ucode[i + 1], p.ucode[i + 2]);
     const uint32_t n = rsx_vp_program_size_instrs(p.ucode.data(), (uint32_t)p.ucode.size());
-    if (!n) { p.decompile_error = "no END bit"; return; }
+    if (!n) { p.decompile_error = "no END bit"; return false; }
     p.instrs = (int)n;
     rsx_vp_input_analysis a = {0xFFFFu, 0};
     if (rsx_vp_analyze_inputs(p.ucode.data(), n * 16, &a) != (int)n || !a.exact) a.input_mask = 0xFFFFu;
@@ -168,11 +172,17 @@ void build_vp(Program& p) {
     p.vp_input_exact = a.exact;
     p.vp_txl_mask = vp_txl_unit_mask(p.ucode.data(), n);
     p.vp_branch_bits_used = rsx_vp_uses_branch_bits(p.ucode.data(), n * 16);
+    return true;
+}
+
+void build_vp(Program& p) {
+    if (!vp_prepare(p)) return;
 
     int rc = 0;
     Variant v;
     v.base = true;
     v.label = "vtex=0x0";
+    v.uc = fnv1a(p.ucode.data(), (size_t)p.instrs * 16);
     v.hlsl = vp_decompile(p, 0, 0, 0, &rc);
     if (rc <= 0) { p.decompile_error = "rsx_vp_decompile_compact_ex returned " + std::to_string(rc); return; }
     // A program whose text changes with the load slot has absolute branch
@@ -189,6 +199,7 @@ void build_vp(Program& p) {
     for (uint32_t m : vt) {
         Variant w;
         w.label = "vtex=" + hex(m);
+        w.uc = v.uc, w.vtex = m;
         w.hlsl = vp_decompile(p, m, 0, 0, &rc);
         if (rc > 0) p.variants.push_back(w);
     }
@@ -217,6 +228,7 @@ void build_vp(Program& p) {
         for (uint32_t bits : combos) {
             Variant w;
             w.label = "branch_bits=" + hex(bits);
+            w.uc = v.uc, w.bits = bits;
             w.hlsl = vp_decompile(p, 0, 0, bits, &rc);
             if (rc > 0 && seen.insert(w.hlsl).second) p.variants.push_back(std::move(w));
         }
@@ -249,6 +261,115 @@ std::string fp_patch(const std::string& text, uint32_t cube, int alpha_func, int
     if (*rc > 0 && rsx_fp_apply_unnorm_scale(buf.data(), (uint32_t)buf.size(), 0, zero_dim, cube, 0) < 0)
         *rc = -3;
     return *rc > 0 ? std::string(buf.data()) : std::string();
+}
+
+// STATIC-BRANCH FOLD (docs/AOT_SHADERS_PRECOMPILE.md). The running game's FP
+// microcode lacks IFE instructions the archive has: it folds static (bool)
+// branches. "True" deletes the IFE and its else arm, "false" deletes the IFE
+// and its if arm (an inline constant slot goes with its instruction). Branch
+// addresses of the remaining IFE/LOOP/REP (SRC1/SRC2 [0:30], byte offset / 4)
+// are relocated. Returns each distinct folded program (exact size, no slack)
+// with its code (k keep, T true, F false per IFE).
+struct FpFold { std::vector<uint8_t> ucode; std::string code; };
+// Calls emit() once per distinct folded program (deduped by fnv1a), so a
+// large enumeration (--manifest uses full_limit 18) is never held in memory.
+void fp_folds(const std::vector<uint8_t>& uc, uint32_t size, size_t full_limit,
+              int* n_ife, int* n_static, const std::function<void(FpFold&&)>& emit) {
+    struct Ins { uint32_t off, len, w[4]; };
+    std::vector<Ins> ins;
+    for (uint32_t off = 0; off + 16 <= size;) {
+        Ins i = {off, 16, {}};
+        for (int k = 0; k < 4; k++) i.w[k] = rsx_fp_read_word(&uc[off + 4 * k]);
+        if ((i.w[1] & 3) == 2 || (i.w[2] & 3) == 2 || (i.w[3] & 3) == 2) i.len = 32;
+        ins.push_back(i);
+        off += i.len;
+        if (i.w[0] & 1) break;
+    }
+    auto is_flow = [](const Ins& i, uint32_t op) { return (i.w[2] >> 31) && ((i.w[0] >> 24) & 0x3F) == op; };
+    std::vector<size_t> ifes;
+    for (size_t n = 0; n < ins.size(); n++) if (is_flow(ins[n], 0x02)) ifes.push_back(n);
+    *n_ife = (int)ifes.size();
+    // Bool rule (docs/AOT_SHADER_STATE.md 1b, from session D): an IFE is
+    // static, i.e. controlled by a Cg bool parameter, when the last
+    // instruction before it that sets the condition (word 0 bit 8) reads an
+    // inline constant; the game folds those by the bool's value. Others test
+    // a computed value: dynamic, never folded. Simplification: the tool does
+    // not check that the constant slot is in a bool list of the CGB table.
+    std::vector<char> ife_static(ifes.size(), 0);
+    for (size_t j = 0; j < ifes.size(); j++)
+        for (size_t n = ifes[j]; n-- > 0;)
+            if (ins[n].w[0] >> 8 & 1) { ife_static[j] = ins[n].len == 32; break; }
+    *n_static = (int)std::count(ife_static.begin(), ife_static.end(), 1);
+    auto put =[](uint8_t* q, uint32_t w) {  // inverse of rsx_fp_read_word
+        const uint32_t be = (w << 16) | (w >> 16);
+        q[0] = (uint8_t)(be >> 24); q[1] = (uint8_t)(be >> 16); q[2] = (uint8_t)(be >> 8); q[3] = (uint8_t)be;
+    };
+    // outcome[j]: 0 keep, 1 true, 2 false for IFE j. Returns empty on failure.
+    auto fold_ucode = [&](const std::vector<int>& outcome) -> std::vector<uint8_t> {
+        std::vector<char> drop(ins.size(), 0);
+        for (size_t j = 0; j < ifes.size(); j++) {
+            if (!outcome[j] || drop[ifes[j]]) continue;
+            const Ins& f = ins[ifes[j]];
+            const uint32_t end_at = (f.w[3] & 0x7FFFFFFFu) << 2, e = (f.w[2] & 0x7FFFFFFFu) << 2;
+            const uint32_t else_at = e && e < end_at ? e : end_at;
+            if (end_at <= f.off) return {};
+            drop[ifes[j]] = 1;
+            for (size_t n = 0; n < ins.size(); n++) {
+                const uint32_t o = ins[n].off;
+                if (outcome[j] == 1 ? (o >= else_at && o < end_at) : (o > f.off && o < else_at)) drop[n] = 1;
+            }
+        }
+        if (drop.back()) return {};  // never fold away the END instruction
+        std::map<uint32_t, uint32_t> remap;  // old byte offset -> new
+        uint32_t no = 0;
+        for (size_t n = 0; n < ins.size(); n++) { remap[ins[n].off] = no; if (!drop[n]) no += ins[n].len; }
+        remap[size] = no;
+        auto rel = [&](uint32_t field) -> uint32_t {
+            const uint32_t old = (field & 0x7FFFFFFFu) << 2;
+            auto it = remap.lower_bound(old);
+            const uint32_t nw = it == remap.end() ? no : it->second;
+            return (field & 0x80000000u) | (nw >> 2);
+        };
+        std::vector<uint8_t> u;
+        for (size_t n = 0; n < ins.size(); n++) {
+            if (drop[n]) continue;
+            Ins i = ins[n];
+            if (is_flow(i, 0x02)) { i.w[2] = rel(i.w[2]); i.w[3] = rel(i.w[3]); }
+            else if (is_flow(i, 0x03) || is_flow(i, 0x04)) i.w[3] = rel(i.w[3]);
+            const size_t at = u.size();
+            u.resize(at + i.len);
+            for (int k = 0; k < 4; k++) put(&u[at + 4 * k], i.w[k]);
+            if (i.len == 32) memcpy(&u[at + 16], &uc[i.off + 16], 16);
+        }
+        return u;
+    };
+    if (!*n_static) return;
+    // Static IFEs get T or F (a bool's value), dynamic ones stay "k". Every
+    // assignment for <= full_limit static IFEs; otherwise all-T, all-F and
+    // each IFE flipped against both.
+    std::vector<size_t> st;
+    for (size_t j = 0; j < ifes.size(); j++) if (ife_static[j]) st.push_back(j);
+    const size_t k = ifes.size(), ns = st.size();
+    std::unordered_set<uint64_t> seen;
+    auto try_one = [&](auto val) {
+        std::vector<int> o(k, 0);
+        for (size_t i = 0; i < ns; i++) o[st[i]] = val(i);
+        FpFold f;
+        f.ucode = fold_ucode(o);
+        if (f.ucode.empty() || !seen.insert(fnv1a(f.ucode.data(), f.ucode.size())).second) return;
+        for (size_t j = 0; j < k; j++) f.code += "kTF"[o[j]];
+        emit(std::move(f));
+    };
+    if (ns <= full_limit) {
+        for (uint32_t m = 0; m < (1u << ns); m++) try_one([&](size_t i) { return (m >> i & 1) ? 1 : 2; });
+    } else {
+        try_one([](size_t) { return 1; });
+        try_one([](size_t) { return 2; });
+        for (size_t f = 0; f < ns; f++) {
+            try_one([&](size_t i) { return i == f ? 2 : 1; });
+            try_one([&](size_t i) { return i == f ? 1 : 2; });
+        }
+    }
 }
 
 void build_fp(Program& p) {
@@ -298,123 +419,195 @@ void build_fp(Program& p) {
                          af < 0 ? "off" : hex((uint32_t)af).c_str());
                 v.label = b;
                 v.base = base;
+                v.uc = fnv1a(p.ucode.data(), (size_t)p.instrs * 16), v.ctrl = ctrl, v.cube = cube, v.alpha = af;
                 p.variants.push_back(std::move(v));
             }
         }
     }
 
-    // STATIC-BRANCH FOLD (docs/AOT_SHADERS_PRECOMPILE.md, group 1). The
-    // running game's FP microcode lacks IFE instructions the archive has: it
-    // folds static branches. Model: for each IFE pick an outcome; "true"
-    // deletes the IFE and its else arm, "false" deletes the IFE and its if arm
-    // (an inline constant slot goes with its instruction). Branch addresses of
-    // the remaining IFE/LOOP/REP (SRC1/SRC2 [0:30], byte offset / 4) are
-    // relocated. Every combination is tried for k <= 5 IFEs, otherwise each
-    // IFE alone plus all-true and all-false; at ctrl = guess, cube {0, 0x200},
-    // alpha off and GEQUAL.
-    struct Ins { uint32_t off, len, w[4]; };
-    std::vector<Ins> ins;
-    for (uint32_t off = 0; off + 16 <= size;) {
-        Ins i = {off, 16, {}};
-        for (int k = 0; k < 4; k++) i.w[k] = rsx_fp_read_word(&p.ucode[off + 4 * k]);
-        if ((i.w[1] & 3) == 2 || (i.w[2] & 3) == 2 || (i.w[3] & 3) == 2) i.len = 32;
-        ins.push_back(i);
-        off += i.len;
-        if (i.w[0] & 1) break;
-    }
-    auto is_flow = [](const Ins& i, uint32_t op) { return (i.w[2] >> 31) && ((i.w[0] >> 24) & 0x3F) == op; };
-    std::vector<size_t> ifes;
-    for (size_t n = 0; n < ins.size(); n++) if (is_flow(ins[n], 0x02)) ifes.push_back(n);
-    p.fp_ife_count = (int)ifes.size();
-    auto put = [](uint8_t* q, uint32_t w) {  // inverse of rsx_fp_read_word
-        const uint32_t be = (w << 16) | (w >> 16);
-        q[0] = (uint8_t)(be >> 24); q[1] = (uint8_t)(be >> 16); q[2] = (uint8_t)(be >> 8); q[3] = (uint8_t)be;
-    };
-    // outcome[j]: 0 keep, 1 true, 2 false for IFE j. Returns empty on failure.
-    auto fold_ucode = [&](const std::vector<int>& outcome) -> std::vector<uint8_t> {
-        std::vector<char> drop(ins.size(), 0);
-        for (size_t j = 0; j < ifes.size(); j++) {
-            if (!outcome[j] || drop[ifes[j]]) continue;
-            const Ins& f = ins[ifes[j]];
-            const uint32_t end_at = (f.w[3] & 0x7FFFFFFFu) << 2, e = (f.w[2] & 0x7FFFFFFFu) << 2;
-            const uint32_t else_at = e && e < end_at ? e : end_at;
-            if (end_at <= f.off) return {};
-            drop[ifes[j]] = 1;
-            for (size_t n = 0; n < ins.size(); n++) {
-                const uint32_t o = ins[n].off;
-                if (outcome[j] == 1 ? (o >= else_at && o < end_at) : (o > f.off && o < else_at)) drop[n] = 1;
-            }
-        }
-        if (drop.back()) return {};  // never fold away the END instruction
-        std::map<uint32_t, uint32_t> remap;  // old byte offset -> new
-        uint32_t no = 0;
-        for (size_t n = 0; n < ins.size(); n++) { remap[ins[n].off] = no; if (!drop[n]) no += ins[n].len; }
-        remap[size] = no;
-        auto rel = [&](uint32_t field) -> uint32_t {
-            const uint32_t old = (field & 0x7FFFFFFFu) << 2;
-            auto it = remap.lower_bound(old);
-            const uint32_t nw = it == remap.end() ? no : it->second;
-            return (field & 0x80000000u) | (nw >> 2);
-        };
-        std::vector<uint8_t> u;
-        for (size_t n = 0; n < ins.size(); n++) {
-            if (drop[n]) continue;
-            Ins i = ins[n];
-            if (is_flow(i, 0x02)) { i.w[2] = rel(i.w[2]); i.w[3] = rel(i.w[3]); }
-            else if (is_flow(i, 0x03) || is_flow(i, 0x04)) i.w[3] = rel(i.w[3]);
-            const size_t at = u.size();
-            u.resize(at + i.len);
-            for (int k = 0; k < 4; k++) put(&u[at + 4 * k], i.w[k]);
-            if (i.len == 32) memcpy(&u[at + 16], &p.ucode[i.off + 16], 16);
-        }
-        return u;
-    };
-    if (!ifes.empty()) {
-        std::vector<std::vector<int>> combos;
-        const size_t k = ifes.size();
-        if (k <= 5) {
-            uint32_t total = 1; for (size_t j = 0; j < k; j++) total *= 3;
-            for (uint32_t c = 1; c < total; c++) {
-                std::vector<int> o(k);
-                uint32_t x = c;
-                for (size_t j = 0; j < k; j++) { o[j] = x % 3; x /= 3; }
-                combos.push_back(o);
-            }
-        } else {
-            for (size_t j = 0; j < k; j++)
-                for (int v : {1, 2}) { std::vector<int> o(k, 0); o[j] = v; combos.push_back(o); }
-            combos.push_back(std::vector<int>(k, 1));
-            combos.push_back(std::vector<int>(k, 2));
-        }
-        std::set<std::vector<uint8_t>> useen;
-        std::set<std::string> pseen;
-        for (auto& o : combos) {
-            Program q = p;
-            q.variants.clear();
-            q.ucode = fold_ucode(o);
-            if (q.ucode.empty() || !useen.insert(q.ucode).second) continue;
-            q.ucode.resize(q.ucode.size() + 16, 0);  // slack: size check reads ahead
-            q.instrs = (int)((q.ucode.size() - 16) / 16);
-            std::string code;
-            for (size_t j = 0; j < k; j++) code += "kTF"[o[j]];
-            for (uint32_t cube : {0u, 0x200u}) {
-                int rc = 0;
-                const std::string text = fp_decompile(q, p.fp_ctrl_guess, cube, &rc);
-                if (rc <= 0) continue;
-                for (int af : {-1, 0x206}) {
-                    Variant v;
-                    v.hlsl = fp_patch(text, cube, af, &rc);
-                    if (rc <= 0 || !pseen.insert(v.hlsl).second) continue;
-                    char b[160];
-                    snprintf(b, sizeof b, "fold %s ctrl=0x%02X cube=0x%X alpha=%s", code.c_str(),
-                             p.fp_ctrl_guess, cube, af < 0 ? "off" : "0x206");
-                    v.label = b;
-                    p.variants.push_back(std::move(v));
-                }
+    // Fold variants at ctrl = guess, cube {0, 0x200}, alpha off and GEQUAL.
+    std::vector<FpFold> folds;
+    fp_folds(p.ucode, size, 8, &p.fp_ife_count, &p.fp_ife_static, [&](FpFold&& f) { folds.push_back(std::move(f)); });
+    std::set<std::string> pseen;
+    for (auto& f : folds) {
+        Program q = p;
+        q.variants.clear();
+        q.ucode = f.ucode;
+        q.ucode.resize(q.ucode.size() + 16, 0);  // slack: size check reads ahead
+        q.instrs = (int)(f.ucode.size() / 16);
+        for (uint32_t cube : {0u, 0x200u}) {
+            int rc = 0;
+            const std::string text = fp_decompile(q, p.fp_ctrl_guess, cube, &rc);
+            if (rc <= 0) continue;
+            for (int af : {-1, 0x206}) {
+                Variant v;
+                v.hlsl = fp_patch(text, cube, af, &rc);
+                if (rc <= 0 || !pseen.insert(v.hlsl).second) continue;
+                char b[160];
+                snprintf(b, sizeof b, "fold %s ctrl=0x%02X cube=0x%X alpha=%s", f.code.c_str(),
+                         p.fp_ctrl_guess, cube, af < 0 ? "off" : "0x206");
+                v.label = b;
+                v.uc = fnv1a(f.ucode.data(), f.ucode.size()), v.ctrl = p.fp_ctrl_guess, v.cube = cube, v.alpha = af;
+                p.variants.push_back(std::move(v));
             }
         }
     }
     if (p.variants.empty() && p.decompile_error.empty()) p.decompile_error = "no variant decompiled";
+}
+
+// ---- PSO manifest (AOT step 3) ---------------------------------------------
+// One JSON object per line, written by the runtime capture on each PSO build
+// (format agreed with session D, docs/AOT_SHADER_STATE.md):
+//   "vp": fnv1a64 hex of the VP microcode exactly as decompiled (LE words,
+//         vp_n*16 bytes), "vp_slot", "bits", "vtex", "in" (input mask),
+//   "fp": fnv1a64 hex of the FP bytes as in guest memory (already folded),
+//         "fp_size", "ctrl", "cube", "alpha" (-1 = off), "unnorm",
+//   "fp_struct": rsx_fp_structural_hash of the same bytes (code only: the game
+//         patches uniform values into the inline-constant slots, so "fp"
+//         differs per material; matched first when present),
+//   "vs_cache"/"ps_cache": the runtime's cache names (cross-check only).
+// Numbers may be JSON numbers or "0x.." strings.
+struct ManifestEntry {
+    uint64_t vp = 0, fp = 0, fp_struct = 0;  // fp_struct: rsx_fp_structural_hash (code only)
+    uint32_t vp_slot = 0, bits = 0, vtex = 0, in = 0xFFFF, fp_size = 0, ctrl = 0, cube = 0, unnorm = 0;
+    int alpha = -1;
+    std::string vs_cache, ps_cache;
+};
+
+std::string json_field(const std::string& line, const char* key) {
+    const std::string k = std::string("\"") + key + "\"";
+    size_t at = line.find(k);
+    if (at == std::string::npos) return {};
+    at = line.find(':', at + k.size());
+    if (at == std::string::npos) return {};
+    at = line.find_first_not_of(" \t", at + 1);
+    if (at == std::string::npos) return {};
+    if (line[at] == '"') {
+        const size_t end = line.find('"', at + 1);
+        return end == std::string::npos ? std::string() : line.substr(at + 1, end - at - 1);
+    }
+    const size_t end = line.find_first_of(",}", at);
+    return line.substr(at, end == std::string::npos ? std::string::npos : end - at);
+}
+
+uint64_t json_num(const std::string& line, const char* key, uint64_t def, bool hex_default = false) {
+    const std::string v = json_field(line, key);
+    if (v.empty()) return def;
+    const bool hexed = hex_default || v.rfind("0x", 0) == 0 || v.rfind("0X", 0) == 0;
+    return hexed ? strtoull(v.c_str(), nullptr, 16) : (uint64_t)strtoll(v.c_str(), nullptr, 10);
+}
+
+std::vector<ManifestEntry> read_manifest(const fs::path& f) {
+    std::vector<ManifestEntry> out;
+    std::ifstream in(f);
+    std::set<std::string> seen;
+    for (std::string line; std::getline(in, line);) {
+        if (line.find('{') == std::string::npos || !seen.insert(line).second) continue;
+        ManifestEntry e;
+        e.vp = json_num(line, "vp", 0, true);
+        e.fp = json_num(line, "fp", 0, true);
+        e.fp_struct = json_num(line, "fp_struct", 0, true);
+        e.vp_slot = (uint32_t)json_num(line, "vp_slot", 0);
+        e.bits = (uint32_t)json_num(line, "bits", 0);
+        e.vtex = (uint32_t)json_num(line, "vtex", 0);
+        e.in = (uint32_t)json_num(line, "in", 0xFFFF);
+        e.fp_size = (uint32_t)json_num(line, "fp_size", 0);
+        e.ctrl = (uint32_t)json_num(line, "ctrl", 0);
+        e.cube = (uint32_t)json_num(line, "cube", 0);
+        e.unnorm = (uint32_t)json_num(line, "unnorm", 0);
+        e.alpha = (int)(int64_t)json_num(line, "alpha", (uint64_t)-1);
+        e.vs_cache = json_field(line, "vs_cache");
+        e.ps_cache = json_field(line, "ps_cache");
+        out.push_back(e);
+    }
+    return out;
+}
+
+struct ManifestStats { int entries = 0, vp_found = 0, fp_found = 0, unnorm_skipped = 0, vs_name_ok = 0, ps_name_ok = 0, vs_named = 0, ps_named = 0; };
+
+// Adds one "manifest" variant per (program, state) in the manifest. The FP
+// is looked up by hashing the archive program and every bool fold of it
+// (up to 2^18 per program); only the wanted folds are kept in memory.
+ManifestStats apply_manifest(std::vector<Program>& progs, const std::vector<ManifestEntry>& m) {
+    ManifestStats st;
+    st.entries = (int)m.size();
+    std::unordered_set<uint64_t> want_fp;
+    auto fp_key = [](const ManifestEntry& e) { return e.fp_struct ? e.fp_struct : e.fp; };
+    for (auto& e : m) want_fp.insert(fp_key(e));
+    auto sh = [](const std::vector<uint8_t>& u, size_t n) { return rsx_fp_structural_hash(u.data(), (uint32_t)n, kFnvSeed); };
+    std::unordered_map<uint64_t, size_t> vp_by_hash;
+    std::unordered_map<uint64_t, std::pair<size_t, std::vector<uint8_t>>> fp_by_hash;  // -> program, folded ucode
+    std::unordered_map<uint64_t, std::string> fp_code;
+    for (size_t i = 0; i < progs.size(); i++) {
+        Program& p = progs[i];
+        if (p.stage == 'V') {
+            if (vp_prepare(p)) vp_by_hash.emplace(fnv1a(p.ucode.data(), (size_t)p.instrs * 16), i);
+            continue;
+        }
+        const uint32_t size = rsx_fp_program_size(p.ucode.data(), (uint32_t)p.ucode.size());
+        if (!size) { p.decompile_error = "no PROGRAM_END"; continue; }
+        p.instrs = (int)(size / 16);
+        if (p.cgb.size() >= 0x20) memcpy(p.fp_hdr, p.cgb.data(), 0x20);
+        p.fp_ctrl_guess = p.fp_hdr[0x1B] & 0x0Eu;
+        // Index every candidate under both hashes (raw bytes and structural).
+        for (const uint64_t h0 : {fnv1a(p.ucode.data(), size), sh(p.ucode, size)})
+            if (want_fp.count(h0) && !fp_by_hash.count(h0))
+                fp_by_hash.emplace(h0, std::make_pair(i, std::vector<uint8_t>(p.ucode.begin(), p.ucode.begin() + size)));
+        fp_folds(p.ucode, size, 18, &p.fp_ife_count, &p.fp_ife_static, [&](FpFold&& f) {
+            for (const uint64_t h : {fnv1a(f.ucode.data(), f.ucode.size()), sh(f.ucode, f.ucode.size())}) {
+                if (!want_fp.count(h) || fp_by_hash.count(h)) continue;
+                fp_code[h] = f.code;
+                fp_by_hash.emplace(h, std::make_pair(i, f.ucode));
+            }
+        });
+    }
+    std::set<std::pair<size_t, std::string>> done;  // (program, label)
+    for (auto& e : m) {
+        if (auto it = vp_by_hash.find(e.vp); it != vp_by_hash.end()) {
+            st.vp_found++;
+            Program& p = progs[it->second];
+            char b[128];
+            snprintf(b, sizeof b, "manifest bits=0x%X vtex=0x%X in=0x%X slot=%u", e.bits, e.vtex, e.in, e.vp_slot);
+            if (done.insert({it->second, b}).second) {
+                const uint32_t keep_in = p.vp_input_mask;
+                p.vp_input_mask = e.in;
+                int rc = 0;
+                Variant v;
+                v.label = b;
+                v.hlsl = vp_decompile(p, e.vtex, e.vp_slot, e.bits, &rc);
+                p.vp_input_mask = keep_in;
+                if (rc > 0) {
+                    if (!e.vs_cache.empty()) { st.vs_named++; st.vs_name_ok += cache_name('V', v.hlsl) == e.vs_cache; }
+                    p.variants.push_back(std::move(v));
+                }
+            }
+        }
+        if (auto it = fp_by_hash.find(fp_key(e)); it != fp_by_hash.end()) {
+            st.fp_found++;
+            if (e.unnorm) { st.unnorm_skipped++; continue; }  // needs texture sizes the manifest lacks
+            Program& p = progs[it->second.first];
+            const auto cit = fp_code.find(fp_key(e));
+            char b[192];
+            snprintf(b, sizeof b, "manifest fold=%s ctrl=0x%02X cube=0x%X alpha=%d",
+                     cit == fp_code.end() ? "none" : cit->second.c_str(), e.ctrl, e.cube, e.alpha);
+            if (!done.insert({it->second.first, b}).second) continue;
+            Program q = p;
+            q.variants.clear();
+            q.ucode = it->second.second;
+            q.instrs = (int)(q.ucode.size() / 16);
+            q.ucode.resize(q.ucode.size() + 16, 0);  // slack: size check reads ahead
+            int rc = 0;
+            const std::string text = fp_decompile(q, e.ctrl, e.cube, &rc);
+            if (rc <= 0) continue;
+            Variant v;
+            v.label = b;
+            v.hlsl = fp_patch(text, e.cube, e.alpha, &rc);
+            if (rc <= 0) continue;
+            if (!e.ps_cache.empty()) { st.ps_named++; st.ps_name_ok += cache_name('P', v.hlsl) == e.ps_cache; }
+            p.variants.push_back(std::move(v));
+        }
+    }
+    return st;
 }
 
 // ---- D3DCompile ------------------------------------------------------------
@@ -483,6 +676,9 @@ std::string json_escape(const std::string& s) {
 int main(int argc, char** argv) {
     fs::path corpus = "out/shaders", out = "out/shader_precompile", ref = "scratch/rsx_shader_cache_v2";
     fs::path elf = "game/PS3_GAME/USRDIR/EBOOT.elf";  // --elf "" to skip
+    int ship = -1;  // --ship N: write the cache files of ship policy SN
+    fs::path manifest;  // --manifest F: build exactly the PSO manifest's variants
+    fs::path emit_manifest;  // --emit-manifest F: manifest lines for every ref hit (round-trip test)
     unsigned threads = std::max(1u, std::thread::hardware_concurrency());
     bool compile = true;
     for (int i = 1; i < argc; i++) {
@@ -494,8 +690,12 @@ int main(int argc, char** argv) {
         else if (a == "--threads") threads = (unsigned)std::max(1, atoi(next().c_str()));
         else if (a == "--no-compile") compile = false;
         else if (a == "--elf") elf = next();
-        else { fprintf(stderr, "usage: %s [--corpus D] [--out D] [--ref D] [--elf F] [--threads N] [--no-compile]\n", argv[0]); return 2; }
+        else if (a == "--ship") ship = atoi(next().c_str());
+        else if (a == "--manifest") manifest = next();
+        else if (a == "--emit-manifest") emit_manifest = next();
+        else { fprintf(stderr, "usage: %s [--corpus D] [--out D] [--ref D] [--elf F] [--ship 0..5] [--manifest F] [--emit-manifest F] [--threads N] [--no-compile]\n", argv[0]); return 2; }
     }
+    if (ship > 5) { fprintf(stderr, "--ship takes a policy 0..5 (see report.txt)\n"); return 2; }
     if (fs::exists(ref) && fs::exists(out) && fs::equivalent(ref, out)) {
         fprintf(stderr, "--out must not be the --ref cache directory\n");
         return 2;
@@ -504,6 +704,7 @@ int main(int argc, char** argv) {
     // Reference names, with a self-check of the hash and header layout.
     std::map<std::string, std::string> ref_src;  // name -> embedded HLSL
     int ref_bad = 0;
+    uint64_t ref_bytes[2] = {0, 0};  // VS, PS file bytes (for ship-policy sizes)
     if (fs::exists(ref)) {
         for (auto& e : fs::directory_iterator(ref)) {
             if (e.path().extension() != ".bin") continue;
@@ -518,6 +719,7 @@ int main(int argc, char** argv) {
             std::string src((const char*)d.data() + sizeof h, h.source_length);
             if (cache_name((char)h.stage, src) != e.path().stem().string()) { ref_bad++; continue; }
             ref_src[e.path().stem().string()] = src;
+            ref_bytes[h.stage == 'P'] += d.size();
         }
     }
     fprintf(stderr, "ref: %zu cache files in %s (%d rejected)\n", ref_src.size(), ref.string().c_str(), ref_bad);
@@ -584,9 +786,82 @@ int main(int argc, char** argv) {
     }
     fprintf(stderr, "elf: %d extra programs from %s\n", elf_added, elf.empty() ? "(none)" : elf.string().c_str());
 
+    // Ship policies: which variants to build without a PSO manifest (AOT step
+    // 3). Each policy is a rule on the program and variant label only, never
+    // on --ref; the ref hit count then shows how much of real play it covers.
+    // Size is files x the mean ref file size of that stage (DXBC included).
+    struct Lbl { bool fold = false; int ctrl = -1; uint32_t cube = 0; bool alpha = false; uint32_t vtex = 0; bool bits = false; };
+    auto parse = [](const std::string& s) {
+        Lbl l;
+        l.fold = s.rfind("fold ", 0) == 0;
+        auto num = [&](const char* key, uint32_t& v) {
+            const size_t at = s.find(key);
+            if (at == std::string::npos) return false;
+            v = (uint32_t)strtoul(s.c_str() + at + strlen(key), nullptr, 16);
+            return true;
+        };
+        uint32_t c = 0;
+        if (num("ctrl=0x", c)) l.ctrl = (int)c;
+        num("cube=0x", l.cube);
+        num("vtex=0x", l.vtex);
+        l.alpha = s.find("alpha=off") == std::string::npos && s.find("alpha=") != std::string::npos;
+        l.bits = s.rfind("branch_bits=", 0) == 0;
+        return l;
+    };
+    struct Policy { const char* name; std::function<bool(const Program&, const Lbl&, bool)> take; };
+    auto fp_core = [](const Program& p, const Lbl& l) {
+        return l.ctrl == (int)p.fp_ctrl_guess && (l.cube == 0 || l.cube == 0x200) && !l.alpha;
+    };
+    const Policy pol[] = {
+        {"S0 base variants only", [](const Program&, const Lbl&, bool base) { return base; }},
+        {"S1 FP ctrl guess x cube {0,0x200}, alpha off; VP vtex {0,0x1}",
+         [&](const Program& p, const Lbl& l, bool base) {
+             if (base) return true;
+             return p.stage == 'P' ? !l.fold && fp_core(p, l) : !l.bits && l.vtex == 0x1;
+         }},
+        {"S2 S1 + every VP branch-bit variant",
+         [&](const Program& p, const Lbl& l, bool base) {
+             if (base) return true;
+             return p.stage == 'P' ? !l.fold && fp_core(p, l) : l.bits || l.vtex == 0x1;
+         }},
+        {"S3 S2 + FP fold variants (ctrl guess, cube {0,0x200}, alpha off)",
+         [&](const Program& p, const Lbl& l, bool base) {
+             if (base) return true;
+             return p.stage == 'P' ? fp_core(p, l) : l.bits || l.vtex == 0x1;
+         }},
+        {"S4 S3 + FP ctrl guess|0x40 (32-bit export), no fold",
+         [&](const Program& p, const Lbl& l, bool base) {
+             if (base) return true;
+             if (p.stage == 'V') return l.bits || l.vtex == 0x1;
+             if (fp_core(p, l)) return true;
+             return !l.fold && l.ctrl == (int)(p.fp_ctrl_guess | 0x40) && (l.cube == 0 || l.cube == 0x200) && !l.alpha;
+         }},
+        {"S5 every swept variant", [](const Program&, const Lbl&, bool) { return true; }},
+    };
     // Decompile (single thread: branch base/bits are decompiler globals).
-    for (auto& p : progs) (p.stage == 'V' ? build_vp : build_fp)(p);
-
+    // Each variant is named right away and its text is freed unless it will
+    // be compiled (base, ref hit or --ship pick): the full sweep holds about
+    // a million variants, too many to keep in memory.
+    // --manifest replaces the sweep: only the (program, state) pairs it lists.
+    ManifestStats mst;
+    if (!manifest.empty()) {
+        const auto m = read_manifest(manifest);
+        mst = apply_manifest(progs, m);
+        fprintf(stderr, "manifest: %d entries, VP found %d, FP found %d, unnorm skipped %d\n",
+                mst.entries, mst.vp_found, mst.fp_found, mst.unnorm_skipped);
+        for (auto& p : progs)
+            for (auto& v : p.variants) v.name = cache_name(p.stage, v.hlsl);
+    }
+    for (auto& p : progs) {
+        if (!manifest.empty()) break;
+        (p.stage == 'V' ? build_vp : build_fp)(p);
+        for (auto& v : p.variants) {
+            v.name = cache_name(p.stage, v.hlsl);
+            const bool keep = v.base || ref_src.count(v.name) ||
+                              (ship >= 0 && pol[ship].take(p, parse(v.label), v.base));
+            if (!keep) std::string().swap(v.hlsl);
+        }
+    }
     // Match every variant against --ref; pick the jobs to compile.
     fs::create_directories(out / "cache");
     fs::create_directories(out / "hlsl" / "vp");
@@ -595,13 +870,18 @@ int main(int argc, char** argv) {
     std::map<std::string, std::vector<std::string>> ref_hit_by;  // ref name -> program/variant
     for (auto& p : progs) {
         for (auto& v : p.variants) {
-            v.name = cache_name(p.stage, v.hlsl);
             const bool hit = ref_src.count(v.name) != 0;
             if (hit) {
                 p.hits.push_back(v.label);
                 ref_hit_by[v.name].push_back(p.id + " " + v.label);
             }
-            if (v.base || hit) {
+            // Default: base variants plus ref hits. --ship N: exactly policy SN,
+            // so the cache holds only what a rule (not a past run) selects.
+            // --manifest: exactly the manifest variants.
+            const bool take = !manifest.empty() ? true
+                              : ship >= 0 ? pol[ship].take(p, parse(v.label), v.base)
+                                          : (v.base || hit);
+            if (take) {
                 auto& j = jobs[v.name];
                 j.stage = p.stage;
                 j.hlsl = &v.hlsl;
@@ -611,6 +891,25 @@ int main(int argc, char** argv) {
             if (v.base)
                 write_file(out / "hlsl" / (p.stage == 'V' ? "vp" : "fp") / (p.id + ".hlsl"), v.hlsl.data(), v.hlsl.size());
         }
+    }
+
+    // Round-trip test of the manifest format: one line per ref hit (each
+    // VS and PS on its own line, the other stage's fields left out).
+    if (!emit_manifest.empty()) {
+        std::string em;
+        for (auto& p : progs)
+            for (auto& v : p.variants) {
+                if (!ref_src.count(v.name)) continue;
+                char b[512];
+                if (p.stage == 'V')
+                    snprintf(b, sizeof b, "{\"vp\":\"%016llX\",\"vp_n\":%d,\"vp_slot\":0,\"bits\":\"0x%X\",\"vtex\":\"0x%X\",\"in\":\"0x%X\",\"vs_cache\":\"%s\"}\n",
+                             (unsigned long long)v.uc, p.instrs, v.bits, v.vtex, p.vp_input_mask, v.name.c_str());
+                else
+                    snprintf(b, sizeof b, "{\"fp\":\"%016llX\",\"ctrl\":\"0x%X\",\"cube\":\"0x%X\",\"alpha\":%d,\"unnorm\":\"0x0\",\"ps_cache\":\"%s\"}\n",
+                             (unsigned long long)v.uc, v.ctrl, v.cube, v.alpha, v.name.c_str());
+                em += b;
+            }
+        write_file(emit_manifest, em.data(), em.size());
     }
 
     std::vector<CompileJob*> list;
@@ -647,7 +946,7 @@ int main(int argc, char** argv) {
     int vp_txl = 0, vp_bb = 0, vp_base_sens = 0, vp_inexact = 0;
     std::map<int, int> vp_relbits_hist;
     std::map<uint32_t, int> fp_ctrl_guess_hist;
-    int fp_with_ife = 0, fp_ife_total = 0;
+    int fp_with_ife = 0, fp_ife_total = 0, fp_ife_static_total = 0;
     int ctrl_guess_agree = 0, ctrl_guess_disagree = 0;
     std::vector<std::string> ctrl_disagree_examples;
     for (auto& p : progs) {
@@ -680,9 +979,11 @@ int main(int argc, char** argv) {
             fp_ctrl_guess_hist[p.fp_ctrl_guess]++;
             fp_with_ife += p.fp_ife_count > 0;
             fp_ife_total += p.fp_ife_count;
+            fp_ife_static_total += p.fp_ife_static;
             for (auto& h : p.hits) {
                 unsigned ctrl = 0;
-                sscanf(h.c_str(), "ctrl=0x%X", &ctrl);
+                const size_t at = h.find("ctrl=0x");
+                if (at != std::string::npos) sscanf(h.c_str() + at, "ctrl=0x%X", &ctrl);
                 if (ctrl == p.fp_ctrl_guess) ctrl_guess_agree++;
                 else {
                     ctrl_guess_disagree++;
@@ -732,8 +1033,8 @@ int main(int argc, char** argv) {
     line("");
     line("VP: %d use TXL (vertex textures), %d use BRB/CLB branch bits, %d change text with the load slot (absolute branches), %d inexact input analysis",
          vp_txl, vp_bb, vp_base_sens, vp_inexact);
-    line("FP: %d programs contain IFE (%d IFE instructions); fold variants are labelled 'fold' (k keep, T true, F false per IFE)",
-         fp_with_ife, fp_ife_total);
+    line("FP: %d programs contain IFE (%d IFE instructions, %d static by the bool rule); fold variants are labelled 'fold' (k keep, T true, F false per IFE)",
+         fp_with_ife, fp_ife_total, fp_ife_static_total);
     for (auto& kv : vp_relbits_hist) line("  %d programs depend on %d branch bits", kv.second, kv.first);
     line("");
     line("ref files with no offline match (%zu):", ref_unmatched.size());
@@ -746,6 +1047,31 @@ int main(int argc, char** argv) {
             for (auto& x : kv.second) s += (s.empty() ? "" : "; ") + x;
             line("  %s <- %s", kv.first.c_str(), s.c_str());
         }
+    {
+        line("");
+        line("ship policies (rules on program + label only; ref hits measure coverage of real play):");
+        line("  mean ref file size: VS %.1f KB, PS %.1f KB", ref_bytes[0] / 1024.0 / std::max(1, ref_v),
+             ref_bytes[1] / 1024.0 / std::max(1, ref_p));
+        for (auto& po : pol) {
+            std::set<std::string> names[2];
+            for (auto& p : progs)
+                for (auto& v : p.variants)
+                    if (po.take(p, parse(v.label), v.base)) names[p.stage == 'P'].insert(v.name);
+            int hv = 0, hp = 0;
+            for (auto& n : names[0]) hv += ref_src.count(n) != 0;
+            for (auto& n : names[1]) hp += ref_src.count(n) != 0;
+            const double mb = (names[0].size() * (double)ref_bytes[0] / std::max(1, ref_v) +
+                               names[1].size() * (double)ref_bytes[1] / std::max(1, ref_p)) / (1024.0 * 1024.0);
+            line("  %-66s files VS %6zu PS %6zu (~%6.0f MB)  ref hits VS %d/%d PS %d/%d total %d/%zu", po.name,
+                 names[0].size(), names[1].size(), mb, hv, ref_v, hp, ref_p, hv + hp, ref_src.size());
+        }
+    }
+    if (!manifest.empty()) {
+        line("");
+        line("manifest %s: %d entries; VP found %d, FP found %d (by microcode hash, folds included), unnorm skipped %d",
+             manifest.string().c_str(), mst.entries, mst.vp_found, mst.fp_found, mst.unnorm_skipped);
+        line("  runtime cache names reproduced: VS %d/%d, PS %d/%d", mst.vs_name_ok, mst.vs_named, mst.ps_name_ok, mst.ps_named);
+    }
     write_file(out / "report.txt", r.data(), r.size());
     fputs(r.c_str(), stdout);
 

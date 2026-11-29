@@ -174,10 +174,95 @@ Result: 140 of 140 ref files are reproduced (VS 62/62, PS 78/78), and all 140 ar
 byte-identical whole files, checked by file hash. 678 VPs and 2,142 FPs decompile and
 compile with 0 failures. Every shader the game has run so far can now be built offline.
 
+## Ship policies without a manifest (2026-11-28)
+
+`report.txt` ends with a "ship policies" table. Each policy is a rule on the program
+and the variant label only. It never looks at `--ref`, so its ref hit count shows
+how much of real play it would cover. The size column is the file count times the
+mean ref file size of the stage (VS 54.3 KB, PS 7.3 KB, DXBC included), so it is a
+rough estimate.
+
+| Policy | VS files | PS files | ~MB | Ref hits |
+|---|---|---|---|---|
+| S0 base variants only | 678 | 2,129 | 51 | 44/140 (VS 26, PS 18) |
+| S1 FP cube {0,0x200} at ctrl guess, alpha off; VP vtex {0,0x1} | 1,356 | 4,258 | 102 | 87/140 (VS 29, PS 58) |
+| S2 S1 + every VP branch-bit variant | 10,319 | 4,258 | 577 | 120/140 (VS 62, PS 58) |
+| S3 S2 + FP fold variants (cube {0,0x200}, alpha off) | 10,319 | 28,604 | 750 | 137/140 (VS 62, PS 75) |
+| S4 S3 + FP ctrl guess\|0x40, no fold | 10,319 | 32,862 | 781 | 139/140 (VS 62, PS 77) |
+| S5 every swept variant | 10,319 | 983,956 | 7,551 | 140/140 |
+
+What the table says:
+- VP branch bits cost the most: 8,963 extra VS files, about 475 MB, because VS files
+  are large. All 33 VS hits that S1 misses need them.
+- The FP fold (bool rule, every assignment for up to 8 bools) adds 24,346 small files for 17 hits. The 0x40 export width adds 4,258
+  for 2 more (the clear shaders).
+- The one file S4 misses is the fold hit with an alpha test (GEQUAL). Alpha
+  functions times cube masks are what makes S5 explode.
+- S4 is the best rule-only default.
+- Branch-bit meaning (docs/AOT_SHADER_STATE.md, from session D): 0x1FF8 is the game's
+  D3D9-style SetVertexShaderConstantB. Only b0..b12 are ever set: b2 is skinning,
+  b5..b12 are one bit per light slot, and the slots need not be contiguous (0x1E6B
+  skips b7 and b8). So every combination of a program's relevant bits stays the
+  honest offline set. The sweep already finds those bits, and none is above b12.
+  Cutting the VS set needs per-mesh facts (skinned or not, light slots used), so it
+  needs a PSO manifest (step 3 of `AOT_SHADERS.md`).
+- FP fold rule (docs/AOT_SHADER_STATE.md 1b, from session D): every static IFE is
+  controlled by one Cg bool parameter. Its condition is set from an inline constant
+  that the CGB parameter table lists as a bool. The tool folds only those IFEs, to T
+  or F (2^k), and keeps the 8 dynamic ones. The game picks bool values at draw time.
+- ShaderDefinitions.sdat (AOT_SHADER_STATE.md section 3) is a technique table that
+  references every program. It holds no bool or branch-bit values, so it does not
+  narrow the set.
+- Cross-link (medium confidence): lit FPs have 8 light bools (bOmni0..3, bSpot0..2,
+  bDir0) from the same light list as VP bits b5..b12. One light-mask enumeration
+  can therefore drive both stages, once a manifest gives the real light masks.
+
+## Building a ship set: `--ship`, `--manifest`
+
+- `--ship N` writes exactly the cache files of policy SN from the table above. Run
+  it with few threads (e.g. `--threads 4`). The first S4 attempt used every core and
+  about 12 GB and squeezed the game runs of the other sessions. Since then the tool
+  frees each variant's text as soon as the variant is named, unless the variant will
+  be compiled.
+- `--manifest F` replaces the sweep with the (program, state) pairs of a PSO
+  manifest. The capture is `src/compat/live_draw/bl_pso_manifest.inc`, enabled with
+  `BLACKLIST_PSO_MANIFEST=<path>` on any game run; `scripts/pso_manifest.py` merges
+  runs. Both are by session D, and the format is in docs/AOT_SHADER_STATE.md
+  section 4. The tool reads one JSON line per PSO (`vp`, `vp_slot`, `bits`,
+  `vtex`, `in`, `fp`, `ctrl`, `cube`, `alpha`, `unnorm`, `vs_cache`, `ps_cache`).
+  It finds the VP by the fnv1a of its decompiler input. It finds the FP by hashing
+  the archive program and every bool fold of it (up to 2^18 per program), because
+  the runtime hashes the folded guest bytes. The report counts how many of the
+  manifest's own `vs_cache`/`ps_cache` names the tool reproduces. Entries with a
+  nonzero `unnorm` mask are skipped for now: the texture sizes in `unnorm_dim` are
+  not wired in yet.
+- `--emit-manifest F` writes a manifest line for every ref hit. Feeding that back
+  with `--manifest` is the round-trip test: 141 lines, VS 62/62 and PS 79/79 names
+  reproduced, 140/140 ref files (2026-11-28).
+- The fold now uses session D's bool rule (static IFEs only, 2^k, every assignment
+  for k <= 8). The tool's simpler test (the condition setter reads an inline
+  constant, without checking the CGB bool list) marks 1,581 of 1,582 IFEs static.
+  D's exact rule marks 1,574. The 7 extra are folded needlessly, which costs files
+  but no hits. The sweep run dropped from about 180 s to 91 s, and 140/140 still
+  match.
+
+First real manifest: `out/pso_manifest/ft_run3.jsonl`, from session A's ft_run3
+(boot to about 690 s of gameplay and cinematic, 350 PSOs, 0 unnorm entries).
+- VS: all 350 VP lines found, and every runtime cache name the tool rebuilt matches
+  (70/70 lines with a name; 42 unique VS).
+- FP: only 58 of 350 found. The game patches uniform values into the
+  inline-constant slots, so the raw-byte `fp` hash changes per material and cannot
+  match the archive. Session D added `fp_struct` (`rsx_fp_structural_hash`, code
+  only, the same hash as the runtime's buffered-mode PSO key) to the capture. The
+  tool indexes every candidate under both hashes and prefers `fp_struct`. That needs
+  a run built after A's next relink.
+- Session A found that ft_run3's hitch clusters (130-390 ms) line up with PSO miss
+  bursts in this manifest (for example 90 misses at frames 12600-12700), while the
+  shader disk cache mostly hits. So the remaining cost is likely
+  CreateGraphicsPipelineState itself. That is step 4 of `AOT_SHADERS.md`: create the
+  manifest's PSOs up front, or use an ID3D12PipelineLibrary.
+
 ## Not done yet
 
-- Choosing the variant set to ship. Base variants alone would have hit only 43 of the
-  138 files (25 VS, 18 PS). A good default is cube 0 and 0x200 for every FP, plus
-  the branch-bit sets and fold codes seen in play. The PSO manifest (step 3 of `AOT_SHADERS.md`) should record the real
-  (program, state) pairs so that the precompiler builds exactly those.
 - Vulkan (SPIR-V) output.
+- `unnorm_dim` in `--manifest` (texture sizes baked into the text).
