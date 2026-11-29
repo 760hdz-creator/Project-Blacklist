@@ -240,3 +240,33 @@ the first 16. Context 0x16560010 (entry 0x01F6DB88) used all 24 Run lines, so no
 - Stuck at state 7 with done = 0: the LoadingFiber never finishes and the sublevels are never finalized.
 - The state reaches 12 and returns to idle: move to the per-mesh visibility path (ZoneVisibility
   `0125B760` / CellVisibility `0125ADDC`, `VisibilityPass` `01288150`).
+
+## 9. After fb_run73: post-load completes; visibility path started (resume point)
+
+fb_run73 `[diag-postload]` result: the state machine returns to idle with fiber_done = 1 (state 4 seen
+once, 1 Hz sampling), so the sublevels are attached. The live-draw prim drops are POINTS (particles)
+only. Both leads are closed.
+
+**Visibility path, first pass:**
+- `CellVisibility` (`0125ADDC`) and `ZoneVisibility` (`0125B760`) are only class-registration stubs
+  ("Visibility" / "Object" type names). The logic lives elsewhere.
+- Profiler strings: `VisibilityPass.OccluderProps / DepthProps / OverlayProps` (0x1BAF2A8..),
+  `LightingPass.DrawGeomNode` (0x1BA0DA5), `ShadowPass.DrawGeomNodesSpu`.
+- l3d debug properties exist, registered through reflection schemas, storage not yet resolved:
+  - `screen_cull_scale` ("Value to scale the screen cull precentage by"), field +0x204 of a schema
+    built in `00BF0FB0`;
+  - "Viewmode inv screen cull scale";
+  - `lod_size_1/2` ("Screen-size threshold for LOD 1/2");
+  - `lod_props` (`00BF3444`), `lod_sections` (`00BF35A0`);
+  - `cull_info` / `_cullinfo`.
+
+Lead: the Edge census (fb_run62) had no mesh nearer than about 45 m. That points to a per-mesh
+screen-size or LOD test with a wrong input, rather than to portals. Screen-size culling normally drops
+small far objects. Near objects vanishing means the projected size comes out wrong: a near-plane or
+distance sign problem, or an overflow.
+
+**Next for terminal A:**
+1. Resolve where `screen_cull_scale` lives (the schema object at `00BF0FB0`, field +0x204) and give B an
+   EA to force 0 (cull off) as a one-run test.
+2. Find the per-mesh test: follow the `VisibilityPass.DepthProps` section (`01288150`, called from
+   `01233BF8`) and its callees to the projected-size compare.
