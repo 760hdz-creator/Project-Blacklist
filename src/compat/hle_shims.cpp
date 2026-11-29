@@ -59,14 +59,39 @@ static uint32_t lfq_retry_busy(lfq_try_fn fn, void* q, void* d)
     }
 }
 
+/* Blocking mode: loop over the Try variants instead of calling upstream
+ * cellSyncLFQueuePush/Pop. Those retry a lost race by calling themselves with the
+ * pointers they already passed through GUEST_PTR (cellSync.c ~646 and the Pop
+ * twin); GUEST_PTR truncates to 32 bits and adds vm_base again, and vm_base is
+ * only 64 KiB aligned (VirtualAlloc in main.cpp), so the retry used a wrong
+ * address. It fires when two consumers race for the last element. */
+static uint32_t lfq_blocking(lfq_try_fn fn, uint32_t not_ready, void* q, void* d)
+{
+    for (unsigned spins = 0;; spins++) {
+        const uint32_t r = lfq_retry_busy(fn, q, d);
+        if (r != not_ready) return r;
+        if ((spins & 1023) == 1023) Sleep(0); else if ((spins & 63) == 63) SwitchToThread();
+    }
+}
+
+/* A non-blocking push the game ignores is lost if the queue is really full:
+ * say so once per queue address range instead of failing silently. */
+static void lfq_note_full(uint64_t q)
+{
+    static volatile long n = 0;
+    if (InterlockedIncrement(&n) <= 8)
+        fprintf(stderr, "[lfq] non-blocking push on FULL queue 0x%08X -> AGAIN (callers that ignore it drop the item)\n",
+                (uint32_t)q);
+}
+
 static void lfq_push_body(ppu_context* c)
 {
     uint32_t r;
     if (c->gpr[5]) {
-        r = (uint32_t)cellSyncLFQueuePush(gp(c->gpr[3]), gp(c->gpr[4]));
+        r = lfq_blocking(lfq_try_push, CELL_SYNC_ERROR_OVERFLOW, gp(c->gpr[3]), gp(c->gpr[4]));
     } else {
         r = lfq_retry_busy(lfq_try_push, gp(c->gpr[3]), gp(c->gpr[4]));
-        if (r == CELL_SYNC_ERROR_OVERFLOW) r = CELL_SYNC_ERROR_AGAIN;
+        if (r == CELL_SYNC_ERROR_OVERFLOW) { lfq_note_full(c->gpr[3]); r = CELL_SYNC_ERROR_AGAIN; }
     }
     ret(c, r);
 }
@@ -75,7 +100,7 @@ static void lfq_pop_body(ppu_context* c)
 {
     uint32_t r;
     if (c->gpr[5]) {
-        r = (uint32_t)cellSyncLFQueuePop(gp(c->gpr[3]), gp(c->gpr[4]));
+        r = lfq_blocking(lfq_try_pop, CELL_SYNC_ERROR_EMPTY, gp(c->gpr[3]), gp(c->gpr[4]));
     } else {
         r = lfq_retry_busy(lfq_try_pop, gp(c->gpr[3]), gp(c->gpr[4]));
         if (r == CELL_SYNC_ERROR_EMPTY) r = CELL_SYNC_ERROR_AGAIN;
