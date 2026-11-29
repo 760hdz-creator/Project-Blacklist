@@ -27,6 +27,26 @@ Splinter Cell: Blacklist (PS3, BLUS31025 v01.00, FW 4.46) static recomp with ps3
 - Terminal D: spare. Old session D work (symbols) is done.
 - Terminal E: Codex/GPT/Gemini terminal (tools, reviews); the user relays its notes.
 
+## E handoff (2026-11-29, terminal E wrap-up)
+- Done and pushed (all three remotes): tools/fp_check (fpref reference FP interpreter + checker, incl. 934dab7
+  flow control, 8c4f02c NaN min/max), LFQueue shim fixes (61a2c7a, b2d9130), the scripts/ tools with tests,
+  and the 0128D588/visibility analysis folded into docs/SECTOR_STREAMING.md (5053b68). B's fix 01c32f6
+  (POINTS + guest writeback) came from that analysis.
+- Untracked answers (game-derived, keep local): scratch/ai/d588_answer.md (L gate = (fl&3)==3 and
+  (p+0x2C & ~0x10)==0; the words come from the VisibilityPass POINTLIST draw), scratch/ai/vis_shader.md
+  (VS 0x46 = VP 585, PS 0xD9 = FP 1872; fpref truth table: bit0 A, bit1 V (HOM), bit2 (A&&X)||W, bit3 W,
+  bit4 Y, bits 5-7 always 1).
+- Open: runtime check that every visibility word has `fl & 0xE0 == 0xE0` after 01c32f6 (B's lane). A blend
+  state left over on the POINTS draw is not excluded statically (check its RSX_DRAW_CSV row). FP 1874 (light
+  pass, 4 RTs) not decoded. Gemini/Codex disagree on the FP 1872 tap count (14 vs 16), not material.
+- Codex/Gemini workflow (Chrome extension, the user's signed-in tabs): write the prompt to a file,
+  `Set-Clipboard` it, paste. Gemini: ctrl+v into "Enter a prompt for Gemini", Enter; get the answer by
+  clicking the response's "Copy" button, then `Get-Clipboard` (page-text JS is blocked). Codex: "New chat",
+  click the input, ctrl+v (big pastes become an attachment), type the instruction, send; copy via the
+  response's "Copy" ref. Give both models the same numbered claims (C1..Cn) plus the raw disassembly and ask
+  for CONFIRMED/REFUTED per claim. Claude then settles disagreements on real data (fpref, dis_ppu.py, run
+  logs). Expect some wrong "refuted" verdicts from truncated context or naming quibbles; always check.
+
 ## Layout
 - `game` -> junction to the dump folder holding PS3_GAME (ignored). Decrypted `game/PS3_GAME/USRDIR/EBOOT.elf`
   (RPCS3 `--decrypt`, portable RPCS3 in `tools/rpcs3`, ignored).
@@ -755,9 +775,24 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     debris, trees, terrain (out/m5/ld_fb_run83; lower half 20.7-21.6 vs 3); 3 visibility targets per frame
     (0x8F0080 916-1017 visible texels, words E0/EF/F0, 0x7B00080, 0x7B20100).
     OPEN: (1) four big white star/plane-shaped sprites in the gameplay sky (every frame; flare sprites?);
-    (2) gameplay 7-10 fps vs ~22 before: one synchronous flush per POINTS draw (3/frame) -> defer the copy to the
+    (2) gameplay fps frames 13500-16000: fb_run72 9.3, fb_run74 10.1 (no fix), fb_run83 7.5 (fix) -> the readback
+    costs ~20%, the rest is general renderer cost. One synchronous flush per POINTS draw (3/frame) -> defer the copy to the
     label wait the CPU blocks on (00BDE8B8), or batch at frame end; (3) the FP16 512x1 LOCAL POINTS pass (lights)
     now draws but is not written back (check flare visibility); (4) 1 ms/draw renderer cost (60 fps phase).
+  - [terminal B] SKY SPRITES SOLVED (zp_rel / zp_0, 900 s each, terminal A f04947e): the four white shapes were lens
+    flares fed by the absolute fake ZPASS counter. With ZPASS relative to the last CLEAR_REPORT_VALUE (default
+    now) they are gone and small plausible flares sit on the street lamps (out/m5/zp_rel frame 15120);
+    BLACKLIST_ZPASS=0 removes flares entirely. Gameplay frames now show Sam walking, an NPC, fires, fences, trees,
+    rain. Real D3D12 occlusion query counts (0x1D84 / 0x17C8 / GET_REPORT type 1) stay on the renderer list.
+    fpab_0 (BL_FP_FIX=0) hit the intermittent early WAIT_SIGNAL stall at frame 2400 (void); the FP A/B pair is
+    rerun on f04947e (fpab_0 / fpab_15) for terminal C.
+  - [terminal B] RENDERER QUEUE (2026-11-29, after the boots): (a) FP32 HDR targets: "[texture-cache] decode failed
+    fmt=0xBB" (W32Z32Y32X32_FLOAT, 1x1 at 0x0CB30000, 3x3 at 0x04700500/0x046F7500, 11x per run; likely exposure /
+    average luminance). live-draw creates RTs only as RGBA8 or FP16 (current_surface), so an FP32 target is
+    clamped where it is rendered, and decode_guest_texture has no float formats (FP16 0x9A goes through RGBA8
+    decode_texel, clamps > 1.0). Fix: FP32 RTV/RTs + raw float uploads for 0x9A/0x9B/0x9C/0x9F (swizzle like
+    the vertex-texture path ~2684). Watch exposure after. (b) deferred visibility readback (perf). (c) real D3D12
+    occlusion queries for ZPASS. (d) POINT size / FP16 light POINTS pass writeback check.
   - USER REPORT 2026-11-28: the cutscene STUTTERS (seen live on the 2nd monitor). Suspects: log spam
     (~1.6M stderr lines/run), PPM dumps, interpreted SPU code. Check with a clean run (no diag env) after the stall.
   - [session A] FRAME PACING (2026-11-28): src/compat/frametime.cpp, BLACKLIST_FRAMETIME="from,to" polls
@@ -1079,6 +1114,24 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
   only regression candidate, unreproduced since (sector streaming makes resident meshes random per run; runs 69/70 show
   no rock). The HUD white box / lower-right grey box are pre-existing (fb_run62). If the rock returns: same camera with
   BL_FP_FIX=15 vs 7 vs 3 vs 1 + LD_HLSL_DUMP isolates the part. Per-draw 69-vs-70 A/B is useless (inputs differ).
+- [terminal C] C HANDOFF (2026-11-29, wrap-up): all FP code is committed (42a63d3 / 423d22c / a98436b); nothing in flight.
+  NEW REGRESSION (B's A/B on f04947e, out/m5/fpab_0 = BL_FP_FIX=0, out/m5/fpab_15 = unset; same street from frame
+  13200, Sam a little offset): the sandbag/fence walls left + centre-right. Fixes OFF = orange horizontal STRIPES
+  (wrong); fixes ON = BLACK (frame 14400 left wall y420-560 x60-300: 89.8% pixels exactly 0,0,0, mean RGB 0.6/0.4/0.2
+  vs OFF 13.8/6.0/3.9). Both wrong, black is new. The checker misses it (2066/2139 pass on synthetic inputs), so it
+  needs the real draw's inputs. Suspects: NaN -> 0 in _rsx_dp_clamp (FIXED9/12) or a sat lane (cf. corpus fails
+  1054/1061/1065/1070/1073, fp16 inf-inf -> NaN -> DIV sat), fp16 rounding to inf, or u[] bits path reading 0.
+  PENDING (queued by B after A's 10 boots, same build/recipe, 900 s each): out/m5/fpab_7, fpab_3, fpab_1 (frame dumps
+  every 240) and out/m5/fpab_cap (unset; RSX_DRAW_CSV=out/m5/fpab_cap/draw.csv RSX_DRAW_CSV_FROM=14400
+  LD_HLSL_DUMP=out/m5/fpab_cap/hlsl LD_DRAW_DUMP=out/m5/fpab_cap/draw LD_DRAW_DUMP_EVERY=1).
+  RESUME: (1) wall stats per run (lowest mask still black = culprit bit; 1 precision, 2 fp16 rounding, 4 aliasing/bits,
+  8 any-lane branch):
+    python -c "from PIL import Image;import numpy as np;[print(d,np.asarray(Image.open(f'out/m5/{d}/frame_014400.ppm'))[420:560,60:300].reshape(-1,3).mean(0)) for d in ('fpab_0','fpab_1','fpab_3','fpab_7','fpab_15')]"
+  (2) in fpab_cap/draw find the first draw image where the wall turns black, take its PSO key from draw.csv, open
+  fpab_cap/hlsl/<key>, find the FP ucode (out/shaders/fp/*.ucode by structural hash), then
+  python tools/fp_check/fpref.py bisect out/shaders/fp/NNNN_HASH.ucode --out out/fp_check/bis_NNNN, and replay with
+  the draw's real constants (the harness uses synthetic inputs). (3) fix in bl_fp_fix.inc, rerun the corpus check,
+  ask the renderer terminal to relink + rerun fpab_15. Never launch the game from the FP lane.
 
 ## Known gaps (provisional: generated NID table vs imports, 261/380)
 Not in gen table: cellFiber (7), cellSpursJq (9), cellSpurs trace/join2, sys_net (26), cellHttp (11),
