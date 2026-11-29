@@ -25,7 +25,7 @@ import sys
 
 # fields that identify a shader variant (everything the generated HLSL depends on)
 VS_FIELDS = ("vp", "vp_n", "vp_slot", "bits", "bits_used", "vtex", "in", "stride", "packed", "vmode", "vs_cache")
-PS_FIELDS = ("fp", "fp_size", "ctrl", "cube", "alpha", "unnorm", "unnorm_dim", "fpc", "ps_cache")
+PS_FIELDS = ("fp_struct", "fp_size", "ctrl", "cube", "alpha", "unnorm", "unnorm_dim", "fpc", "ps_cache")
 
 
 def read(paths):
@@ -64,7 +64,8 @@ def cmd_dump(a):
     vs = {variant(r, VS_FIELDS) for r in recs}
     ps = {variant(r, PS_FIELDS) for r in recs}
     print(f"PSO records: {len(recs)} unique ({sum(1 for r in recs if not r.get('pso_ok'))} with pso_ok=0)")
-    print(f"programs: VP {len({r['vp'] for r in recs})}, FP {len({r['fp'] for r in recs})}")
+    print(f"programs: VP {len({r['vp'] for r in recs})}, FP {len({r.get('fp_struct') or r['fp'] for r in recs})} "
+          f"(raw FP bytes {len({r['fp'] for r in recs})}; fp_struct ignores per-material inline constants)")
     print(f"shader variants: VS {len(vs)}, PS {len(ps)}")
     print(f"PSO keys: {len({r['key'] for r in recs})}, csv keys: {len({r.get('csv_key') for r in recs})}")
     for k in ("fpc", "vmode", "rt", "alpha"):
@@ -88,13 +89,13 @@ def cmd_programs(a):
     fp = collections.defaultdict(set)
     for r in recs:
         vp[r["vp"]].add((r.get("bits"), r.get("vtex"), r.get("in"), r.get("stride")))
-        fp[r["fp"]].add((r.get("ctrl"), r.get("cube"), r.get("alpha"), r.get("unnorm")))
+        fp[r.get("fp_struct") or r["fp"]].add((r.get("ctrl"), r.get("cube"), r.get("alpha"), r.get("unnorm")))
     print(f"VP programs {len(vp)}; variants per program: " +
           ", ".join(f"{k}:{v}" for k, v in sorted(collections.Counter(len(s) for s in vp.values()).items())))
     for h, s in sorted(vp.items(), key=lambda x: -len(x[1]))[:a.top]:
         bits = sorted({b for b, *_ in s})
         print(f"  vp {h}: {len(s)} variants, branch bits {', '.join(bits[:12])}{' ...' if len(bits) > 12 else ''}")
-    print(f"FP programs (folded microcode) {len(fp)}; variants per program: " +
+    print(f"FP programs (folded microcode, by fp_struct when present) {len(fp)}; variants per program: " +
           ", ".join(f"{k}:{v}" for k, v in sorted(collections.Counter(len(s) for s in fp.values()).items())))
     for h, s in sorted(fp.items(), key=lambda x: -len(x[1]))[:a.top]:
         print(f"  fp {h}: {len(s)} variants (ctrl, cube, alpha, unnorm) {sorted(s)[:4]}")

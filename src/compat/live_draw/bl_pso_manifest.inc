@@ -12,6 +12,9 @@
  * Hashes use the runtime's own fnv1a (seed 1469598103934665603):
  *   vp  = vp_uc, vp_instrs * 16 bytes, exactly what the decompiler gets;
  *   fp  = fp_uc, fp_size bytes as in guest memory (already folded by the game);
+ *   fp_struct = rsx_fp_structural_hash(fp_uc, fp_size, seed): code only, inline-constant
+ *       values excluded (the game patches uniforms into them per material), the hash the
+ *       buffered-constant PSO key uses;
  *   vs_cache / ps_cache = the disk-cache file stems (stage_HLSLHASH_LENGTH), i.e. the names
  *   in <cache dir>/ that this PSO's shaders load from or save to.
  * Uses only locals of get_pso(): start, vp_uc, vp_instrs, vp_branch_bits(_used), vtex_mask,
@@ -58,7 +61,7 @@
             "{\"key\":\"%016llX\",\"csv_key\":\"%016llX\","
             "\"vp\":\"%016llX\",\"vp_n\":%u,\"vp_slot\":%u,\"bits\":\"0x%X\",\"bits_used\":%d,"
             "\"vtex\":\"0x%X\",\"txl\":\"0x%X\",\"in\":\"0x%X\",\"stride\":%u,\"packed\":%d,"
-            "\"fp\":\"%016llX\",\"fp_size\":%u,\"ctrl\":\"0x%X\",\"cube\":\"0x%X\",\"alpha\":%d,"
+            "\"fp\":\"%016llX\",\"fp_struct\":\"%016llX\",\"fp_size\":%u,\"ctrl\":\"0x%X\",\"cube\":\"0x%X\",\"alpha\":%d,"
             "\"unnorm\":\"0x%X\",\"unnorm_dim\":[%s],\"fpc\":\"%c\",\"vmode\":\"%c\","
             "\"vs_cache\":\"%s\",\"ps_cache\":\"%s\",\"pso_ok\":%d,"
             "\"blend\":[%u,\"0x%X\",\"0x%X\",\"0x%X\",\"0x%X\",\"0x%X\",\"0x%X\"],"
@@ -72,7 +75,8 @@
             vtex_mask, txl_mask, masked_layout ? (u32)masked_layout->mask : 0xFFFFu,
             masked_layout && packed_payload ? (u32)masked_layout->stride : (u32)VERT_STRIDE,
             masked_layout && packed_payload ? 1 : 0,
-            (unsigned long long)bl_pm_fp, fp_size, fp_ctrl, cube_mask,
+            (unsigned long long)bl_pm_fp,
+            (unsigned long long)rsx_fp_structural_hash(fp_uc, fp_size, 1469598103934665603ull), fp_size, fp_ctrl, cube_mask,
             rs.alpha_test_enable ? (int)rs.alpha_func : -1,
             unnorm_mask, bl_pm_dims, ld_fp_constants_buffered() ? 'B' : 'I',
             g.vertex_mode ? g.vertex_mode : '?',
