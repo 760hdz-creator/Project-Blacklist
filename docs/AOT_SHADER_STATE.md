@@ -146,3 +146,30 @@ enables (section 2). In one draw both come from the same light list, so a lit FP
 equals the VP light mask (bit b5+i = light bool i). One enumeration of light masks then covers
 both stages.
 
+## (4) PSO manifest capture (AOT step 3, 2026-11-28)
+
+- **Hook:** `src/compat/live_draw/bl_pso_manifest.inc`, #included by the `bl_patch_upstream`
+  block for `libs/video/rsx_live_draw.c` in CMakeLists.txt. That is a build-time patched copy in
+  `build/<rsx>/patched/`; `external/` stays untouched. Anchor: `g.psos[g.n_psos].key = key;` in
+  `get_pso()`, so it runs once per PSO cache **miss**, after the HLSL is final and `build_pso()`
+  has run, not per draw.
+- **Switch:** `BLACKLIST_PSO_MANIFEST=<path>` (opened for append). Unset = no effect. Startup prints
+  `[pso-manifest] appending to <path>`.
+- **Line format** (one JSON object per line, deduplicated in memory by the full record minus
+  `frame`): `key` (PSO cache key), `csv_key` (`live_legacy_pso_key()`, joins with LD_HLSL_DUMP
+  file names and the RSX_DRAW_CSV `pso_key` column), `vp` (fnv1a64 of `vp_instrs*16` microcode bytes
+  as given to the decompiler), `vp_n`, `vp_slot`, `bits` (0x1FF8 value, 0 if the VP has no BRB/CLB),
+  `bits_used`, `vtex`, `txl`, `in` (input mask), `stride`, `packed`, `fp` (fnv1a64 of the guest FP
+  bytes, already folded), `fp_size`, `ctrl` (full SHADER_CONTROL), `cube`, `alpha` (alpha func or
+  -1), `unnorm`, `unnorm_dim` (`"unit:WxH"`), `fpc` (B buffered / I inline FP constants), `vmode`,
+  `vs_cache`/`ps_cache` (disk-cache stems `V_/P_<fnv1a64 of HLSL>_<length>`), `pso_ok`, `blend`
+  (enable, sf/df rgb, sf/df a, eq rgb/a), `depth` (test, write, func), `cull` (enable, face, front),
+  `cmask`, `rt` (fp16, count), `stencil` (enable, two-sided, func, func mask, write mask, fail,
+  zfail, zpass, back func/fail/zfail/zpass), `topo`, `samples`, `frame` (first seen).
+- **Tool:** `scripts/pso_manifest.py` `dump | merge -o | programs | variants -o | check --cache DIR`.
+  `variants` writes the unique VS/PS shader variants (`{"stage":"vs"|"ps", ...}` with the fields
+  above) for bl_shader_precompile `--manifest`. `check` cross-checks the cache names against a
+  runtime cache directory (e.g. scratch/rsx_shader_cache_v2).
+- Verified offline only: a standalone clang `-Wformat=2` build of the .inc with a stubbed get_pso()
+  context writes valid JSON and dedupes. Not yet built into the runtime or run in game.
+
