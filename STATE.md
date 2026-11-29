@@ -630,6 +630,25 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     BELOW the camera at ~1.3-2.2 m: the camera is above the ground at a normal eye height. Session D notes the Edge
     in14 translations are grid-snapped sector origins (z ~0), so camera z -235 proves nothing. Missing = the ground
     surface itself + near static meshes; next: is the terrain drawn by Edge at all or by a separate terrain path.
+  - [session B] fb_run63 (aio_defer.cpp ON, PS3_FSLOG=1, commit 40b08d3): AIO completions now fire after the
+    submit returns ("[aio-defer]", 16886 aio reads: fd 6 Blacklist.umd 12273, fd 10 menu.asstrm, fd 13 Blacklist.asstrm,
+    animation bundles). BUT the level sector stream S_AFB_Global_00_strm_m.asstrm (fd 14) still gets ONE plain 57 KB
+    read and ZERO aio reads: the race was real but is not what keeps the sectors out; the streamer never requests them.
+    fb_run63 frames are DARKER (lower half 2.8-2.9 at 14400/15120 vs fb_run62 9.3) and the near grass is gone:
+    timing difference or an aio_defer side effect -> A/B needed: same env with BLACKLIST_AIO_SYNC=1 (old behaviour).
+    If AIO_SYNC=1 is brighter, flip aio_defer to opt-in (it is pushed with deferral ON by default).
+  - [session B] PAUSED 2026-11-29 ~1:45 AM. RESUME HERE (session B lane = live-draw renderer):
+    1. fb_run64 = fb_run63 env + BLACKLIST_AIO_SYNC=1 (old inline AIO callbacks). Lower-half brightness vs fb_run63
+       (2.9) / fb_run62 (9.3) at frames 14400/15120: if clearly brighter, aio_defer causes the darkening -> make it
+       opt-in (BLACKLIST_AIO_DEFER=1) until understood. Env (scratch/ is untracked): BLACKLIST_USERDATA, BLACKLIST_WINDOW=
+       secondary, RSX_LIVE_DRAW=1, PS3_VERBOSE=0, BLACKLIST_JQ_OVERLAY=0, PS3_FSLOG=1, LD_FRAME_DUMP=out/m5/ld_fb_runN
+       LD_FRAME_DUMP_EVERY=240, PAD_SCRIPT="8:0x0008,14:0x0008,20:0x0008,28:0x4000,36:0x4000,200:0x0008,203:0x4000,
+       720:0x0002,760:0x4000", run_secondary.py --timeout 720.
+    2. fb_run65 = same env without AIO_SYNC (defer on) + BLACKLIST_DIAG_LFQ=1 (session D's counters): where the
+       parsed S_AFB sector requests stop between LoadingFiber and TexStreamThread (the .asstrm payload is never read).
+    Slot order when paused: terminal E's early boots (with BLACKLIST_AIO_SYNC=1) -> session A relink + ft_run8 -> fb_run64/65.
+    Renderer status: alias-fmt (G-buffer depth), volume textures, zeta-as-colour verified and pushed; remaining black
+    = missing near geometry = level sector streaming (game side), not the renderer.
   - USER REPORT 2026-11-28: the cutscene STUTTERS (seen live on the 2nd monitor). Suspects: log spam
     (~1.6M stderr lines/run), PPM dumps, interpreted SPU code. Check with a clean run (no diag env) after the stall.
   - [session A] FRAME PACING (2026-11-28): src/compat/frametime.cpp, BLACKLIST_FRAMETIME="from,to" polls
@@ -803,6 +822,21 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     not done. A waiter on that event never sees completion -> streamed sectors (near world + ground) never
     arrive. Fix: complete AIO asynchronously (callback after cellFsAioRead has returned, e.g. from a worker
     or the next scheduling point), in a src/compat hook (ppu_fs.cpp is upstream).
+  - [session D] fb_run63 (AIO deferred, PS3_FSLOG=1) + static map of the sector streaming chain (2026-11-29):
+    AIO now completes; the 8 sector manifests S_AFB_Global_0{1..4}_strm_{a,b}.umd (0.2-2 MB) and the resident
+    S_AFB_Global_00_strm_m.ass (51 MB) are read IN FULL by AIO, but S_AFB_Global_00_strm_m.asstrm (75 MB,
+    the streamed payload) gets only its 57 KB header. Chain: AESubLevelLoadUnloadVolume (vf319 0034A674,
+    "_strm") -> LoadingFiber (014D34C0; 014D33BC/014D3958 build "UMDs\" + "_a.umd"/"_b.umd";
+    ProcessPostAsyncLevelLoading 014D3BD0) pushes requests with _cellSyncLFQueuePushBody -> LEAD::Stream
+    (00BC8A90, creates "TexStreamThread" as one of the 22 HAL_Threads via HAL_Thread 00BD0EBC, and a
+    cellSyncLFQueue) -> reads the .asstrm. Streaming config is ON: UGameEngine::vf155 (003CD980) and
+    skip_aux_textures (001E86E0) both call 001EE7D8(1, 0) -> stream object +0xA8 = 1, +0xAC = 0 unless the
+    command line has "nostream" (string 0x19FF0BC) / "forcestream" (0x19FF0CC). Fibers do run
+    ([fiber-ctx] 16 inits). So the break is between the manifests being parsed and TexStreamThread reading:
+    the LFQueue hand-off (src/compat/hle_shims.cpp maps _cellSyncLFQueuePush/PopBody onto upstream
+    cellSync; correct only if every producer/consumer of that queue goes through the shim) or the stream
+    thread itself. Next diag: per-queue push/pop counters in the LFQueue shim (q address, pushes, pops,
+    blocking waits, once per 5 s) + the stream object's +0xA8/+0xAC/+0xB0 bytes (00304A10() singleton).
   - [session D] SYMBOLS (latest commit 983f1c8): scripts/symbolize.py, docs/SYMBOLS.md. `symbolize.py build` (~6 s)
     writes out/symbols/symbols.json (game-derived, ignored); `symbolize.py LOG` rewrites func_X+0xNN, lr=/addr/cia
     and PROF "< 0x" links to name+off (lr looked up at addr-4); --keep-addr, --coverage. Sources: imports,
