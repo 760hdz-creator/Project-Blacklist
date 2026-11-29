@@ -208,6 +208,20 @@ def snippet(s, n=40):
     return s[:n].rstrip("_") or None
 
 
+def tu_key(v, headers=False):
+    """Source file or class a named function belongs to (None if unknown/weak)."""
+    if v["confidence"] == "weak":
+        return None
+    src, nm = v["source"], re.sub(r"~\d+$", "", v["name"])
+    if src == "string_file":
+        f = nm.split(":")[0]
+        ok = r"\.(cpp|cc|c|h|hpp|inl)$" if headers else r"\.(cpp|cc|c)$"
+        return f if re.search(ok, f, re.I) else None
+    if src in ("rtti", "native_table", "string_funcname", "ue3_class", "ue3_vtable") and "::" in nm:
+        return nm.rsplit("::", 1)[0]
+    return None
+
+
 # ------------------------------------------------------------------ analysis
 
 class Builder:
@@ -640,9 +654,262 @@ class Builder:
                 self.put(fa, "s:" + snippet(s, 40), "weak", "string_shared",
                          f"string at {v:#x} shared by {n} functions: {s[:120]!r}")
 
+    # -- medium: UE3 classes without RTTI
+    def vtable_starts(self):
+        """Every address code builds that begins a run of descriptor pointers; used as
+        boundaries, since vtables sit back to back in .rodata."""
+        if getattr(self, "_vt_starts", None) is None:
+            st = set()
+            for cs in self.consts.values():
+                for v in cs:
+                    if v % 4 or not (0x10000 <= v < 0x80000000) or self.code_lo <= v < self.code_hi:
+                        continue
+                    w = self.elf.u32(v)
+                    if w is not None and self.opd_target(w) is not None:
+                        st.add(v)
+            self._vt_starts = sorted(st)
+        return self._vt_starts
+
+    def vtable_len(self, a, cache={}):
+        if a in cache:
+            return cache[a]
+        st = self.vtable_starts()
+        i = bisect.bisect_right(st, a)
+        limit = (st[i] - a) // 4 if i < len(st) else 4096
+        n = 0
+        while n < min(limit, 4096):
+            w = self.elf.u32(a + 4 * n)
+            if w is None or self.opd_target(w) is None:
+                break
+            n += 1
+        cache[a] = n
+        return n
+
+    def vtables_in(self, fa):
+        """Vtable addresses (>= 3 descriptor slots) whose address fa builds."""
+        out = []
+        for v in self.consts.get(fa, ()):
+            if 0x10000 <= v < 0x80000000 and not (self.code_lo <= v < self.code_hi)                     and self.elf.u32(v + 4) == self.toc:
+                continue  # a single descriptor, not a vtable
+            if 0x10000 <= v < 0x80000000 and v % 4 == 0 and self.vtable_len(v) >= 3:
+                out.append(v)
+        return out
+
+    def name_ue3_classes(self):
+        """IMPLEMENT_CLASS: GetPrivateStaticClass<C> references "UClassName" and takes the
+        descriptor of C::InternalConstructor, which (directly or through the inlined/called
+        constructor) stores C's vtable address. Name the chain and the vtable slots."""
+        e = self.elf
+        clsre = re.compile(r"[AU][A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*")
+        weaker = {"string_unique", "string_shared", "syscall_body", "propagated", "near"}
+
+        def put_over(fa, nm, conf, src, ev):
+            cur = self.names.get(fa)
+            if cur and cur["source"] in weaker and RANK[cur["confidence"]] <= RANK[conf]:
+                ev += f" (was {cur['name']}: {cur['evidence'][:80]})"
+                del self.names[fa]
+            return self.put(fa, nm, conf, src, ev)
+
+        classes = {}  # vtable -> class name
+        ctor_class = {}  # function that stores the vtable -> class
+        ctor_of = {}
+        for fa, cs in self.consts.items():
+            names = []
+            for v in cs:
+                if self.code_lo <= v < self.code_hi:
+                    continue
+                o = e.off(v)
+                if o is None or e.d[o - 1] != 0:
+                    continue
+                st = e.cstr(v)
+                if st and clsre.fullmatch(st):
+                    names.append(st)
+            if len(names) != 1:
+                continue
+            cname = names[0]
+            best = None
+            for c in cs:
+                t = self.opd_target(c) if 0x10000 <= c < 0x80000000 else None
+                if t is None or self.ninsn.get(t, 999) > 64:
+                    continue
+                cands = [(self.vtable_len(v), v, t) for v in self.vtables_in(t)]
+                for c2 in self.calls.get(t, ()):
+                    cands += [(self.vtable_len(v), v, c2) for v in self.vtables_in(c2)]
+                for cand in cands:
+                    if best is None or cand[0] > best[0][0]:
+                        best = (cand, t)
+            if best is None:
+                continue
+            (n, vt, ctor), ic = best
+            if vt in classes:
+                continue
+            classes[vt] = cname
+            ctor_class[ctor] = cname
+            ctor_of[cname] = (ctor, ic)
+            put_over(fa, f"{cname}::GetPrivateStaticClass", "medium", "ue3_class",
+                     f"references class name \"{cname}\" and the descriptor of {ic:08X}")
+            put_over(ic, f"{cname}::InternalConstructor", "medium", "ue3_class",
+                     f"descriptor taken in {fa:08X} ({cname} registration); leads to vtable {vt:#x}")
+            if ctor != ic:
+                put_over(ctor, f"{cname}::{cname}", "medium", "ue3_class",
+                         f"stores vtable {vt:#x} ({n} slots), called from {cname}::InternalConstructor")
+        # parent class: the derived constructor calls the base constructor
+        parent = {}
+        for cname, (ctor, ic) in ctor_of.items():
+            for f in (ctor, ic):
+                for c2 in self.calls.get(f, ()):
+                    pc = ctor_class.get(c2)
+                    if pc and pc != cname:
+                        parent.setdefault(cname, pc)
+
+        def depth(c):
+            d = 0
+            while c in parent and d < 64:
+                c = parent[c]
+                d += 1
+            return d
+        self.ue3_parent = parent
+        # vtable slots: a function belongs to the base-most class whose vtable holds it
+        holders = collections.defaultdict(list)
+        for vt, cname in classes.items():
+            n = self.vtable_len(vt)
+            for i in range(n):
+                t = self.opd_target(e.u32(vt + 4 * i))
+                holders[t].append((n, cname, i))
+        named = 0
+        for t, lst in holders.items():
+            slots = {i for _, _, i in lst}
+            if len(slots) > 1:
+                continue  # identical-code-folded stub used at several slots
+            lst.sort(key=lambda x: (x[0], depth(x[1])))
+            n, cname, i = lst[0]
+            same = [x for x in lst if x[0] == n]
+            if len(same) > 1:
+                # equal-size vtables: prefer the class that is an ancestor of the others
+                anc = []
+                for cand in same:
+                    others = [o[1] for o in same if o is not cand]
+                    def is_anc(a, b):
+                        k = 0
+                        while b in parent and k < 64:
+                            b = parent[b]
+                            k += 1
+                            if b == a:
+                                return True
+                        return False
+                    if all(is_anc(cand[1], o) for o in others):
+                        anc.append(cand)
+                if len(anc) == 1:
+                    n, cname, i = anc[0]
+                    same = [anc[0]]
+            tie = len(same) > 1
+            label = cname
+            if tie:
+                # common ancestor of the tied classes, if the parent map links them
+                def chain(c):
+                    out = [c]
+                    while c in parent and len(out) < 64:
+                        c = parent[c]
+                        out.append(c)
+                    return out
+                common = None
+                chains = [chain(x[1]) for x in same]
+                for c in chains[0]:
+                    if all(c in ch for ch in chains[1:]):
+                        common = c
+                        break
+                label = f"{common}+" if common else f"{cname}?"
+            ev = f"slot {i} of the {n}-slot vtable of {cname}"
+            if len(lst) > 1:
+                ev += f"; also in {len(lst) - 1} other vtables"
+            if tie:
+                ev += f"; tie with {', '.join(x[1] for x in same[1:4])}"
+            if tie:
+                ev += f"; named {label} = a class derived from {label[:-1]}" if label.endswith("+")                     else f"; named {label}: owner unknown among the tied classes"
+            if put_over(t, f"{label}::vf{i}", "weak" if tie else "medium", "ue3_vtable", ev):
+                named += 1
+        self.stats["ue3_vtable"] = named
+        self.ue3_classes = classes
+        print(f"[sym] UE3 classes with vtables {len(classes)}, parents {len(parent)}, slots named {named}",
+              file=sys.stderr)
+
+    # -- weak: vtables of classes without RTTI or UE3 registration
+    def name_generic_vtables(self):
+        """Descriptor tables whose address code builds (constructor/destructor stores).
+        Label a table by the file/class of the functions that build it, else by the
+        name of one of them; slots go to the smallest table holding them."""
+        e = self.elf
+        refby = collections.defaultdict(set)
+        starts = set(self.vtable_starts())
+        for fa, cs in self.consts.items():
+            for v in cs:
+                if v in starts:
+                    refby[v].add(fa)
+        holders = collections.defaultdict(list)
+        labels = {}
+        for v in starts:
+            if v in getattr(self, "ue3_classes", {}):
+                continue
+            keys = collections.Counter()
+            names = []
+            for f in refby[v]:
+                info = self.names.get(f)
+                if not info or info["confidence"] == "weak":
+                    continue
+                k = tu_key(info)
+                if k:
+                    keys[k] += 1
+                elif not (info["source"] == "string_file"):  # header asserts say nothing
+                    names.append(re.sub(r"~\d+$", "", info["name"]))
+            if keys:
+                labels[v] = keys.most_common(1)[0][0]
+            elif names:
+                labels[v] = sorted(names, key=len)[0]
+            else:
+                continue
+            n = self.vtable_len(v)
+            for i in range(n):
+                holders[self.opd_target(e.u32(v + 4 * i))].append((n, v, i))
+        named = 0
+        for t, lst in holders.items():
+            if t in self.names or len({i for _, _, i in lst}) > 1:
+                continue
+            lst.sort()
+            n, v, i = lst[0]
+            refs = ", ".join(f"{f:08X}" for f in sorted(refby[v])[:3])
+            if self.put(t, f"vt[{labels[v]}]::vf{i}", "weak", "vtable",
+                        f"slot {i} of the {n}-slot table {v:#x} built in {refs}"
+                        + (f"; in {len(lst) - 1} more tables" if len(lst) > 1 else "")):
+                named += 1
+        self.stats["vtable"] = named
+        print(f"[sym] generic vtables labelled {len(labels)}, slots named {named}", file=sys.stderr)
+
+    # -- weak: translation-unit locality
+    def name_by_locality(self):
+        """The linker keeps one object file's functions together. An unnamed function whose
+        nearest keyed neighbours on both sides share a source file or class gets that key.
+        Leave-one-out precision of this rule on the keyed functions was about 97%."""
+        key = tu_key
+        keyed = [(fa, key(self.names[fa])) for fa in self.starts if fa in self.names]
+        keyed = [(fa, k) for fa, k in keyed if k]
+        addrs = [fa for fa, _ in keyed]
+        n = 0
+        for fa in self.starts:
+            if fa in self.names:
+                continue
+            i = bisect.bisect_left(addrs, fa)
+            if 0 < i < len(addrs) and keyed[i - 1][1] == keyed[i][1]:
+                k = keyed[i - 1][1]
+                self.put(fa, f"{k}:sub_{fa:08X}", "weak", "near",
+                         f"between {addrs[i - 1]:08X} ({self.names[addrs[i - 1]]['name']}) and "
+                         f"{addrs[i]:08X} ({self.names[addrs[i]]['name']}), same file/class")
+                n += 1
+        self.stats["near"] = n
+        print(f"[sym] locality names {n}", file=sys.stderr)
+
     # -- weak: call-graph propagation
     def propagate(self, rounds=3):
-        base = lambda n: re.sub(r"(_wrapper\d*|_callee\d*|_caller|_fnptr)$", "", n)
+        base = lambda n: re.sub(r"(_wrapper\d*|_callee\d*|_caller|_fnptr)+$", "", re.sub(r"~\d+$", "", n))
         for r in range(rounds):
             new = {}
             for fa in self.starts:
@@ -681,6 +948,16 @@ class Builder:
                         nm = self.names[c]["name"]
                         new[fa] = (base(nm) + ("_callee" if r == 0 else f"_callee{r + 1}"),
                                    f"only caller is {c:08X} ({nm})")
+                        continue
+                # most specific named callee (called from at most 50 functions)
+                spec = [(len(self.callers.get(c, ())), c) for c in named
+                        if self.names[c]["confidence"] != "weak" and len(self.callers.get(c, ())) <= 50]
+                if spec:
+                    k, c = min(spec)
+                    nm = self.names[c]["name"]
+                    new[fa] = (base(nm) + "_caller",
+                               f"calls {c:08X} ({nm}), which has only {k} callers")
+                    continue
             for fa in self.starts:
                 if fa in self.names or fa in new or self.callers.get(fa):
                     continue
@@ -715,6 +992,9 @@ class Builder:
         self.name_syscalls(small_only=True)
         self.name_strings()
         self.name_syscalls(small_only=False)
+        self.name_ue3_classes()
+        self.name_by_locality()
+        self.name_generic_vtables()
         self.propagate()
         self.dedupe()
         conf = collections.Counter(v["confidence"] for v in self.names.values())

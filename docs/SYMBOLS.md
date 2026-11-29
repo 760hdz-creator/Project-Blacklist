@@ -38,29 +38,40 @@ A weaker source never replaces a stronger one.
 | medium | `string_funcname` | unique string with `Class::Method(` text |
 | medium | `string_file` | references a source-file path: `<file>:<hint>` (hint = unique identifier-like string, else the address) |
 | medium | `string_unique` | references a text string no other function references: `s:<text>` |
+| medium | `ue3_class` | UE3 `IMPLEMENT_CLASS`: a function that references `"UClassName"`/`"AClassName"` and takes the descriptor of a small function (InternalConstructor) that, directly or through its callee (the constructor), builds a vtable address: `C::GetPrivateStaticClass`, `C::InternalConstructor`, `C::C` |
+| medium | `ue3_vtable` | slot of a UE3 class vtable: `C::vfN`. A function belongs to the smallest vtable that holds it; on equal sizes, to the class that is an ancestor of the others (parent = class whose constructor the derived constructor calls). Functions used at several slot indices (folded stubs) are skipped |
 | weak | `syscall_body` | larger function with inline `sc` (SDK inline syscalls): `uses_lv2:sys_a+sys_b`, applied after strings |
+| weak | `ue3_vtable` | unresolved size tie: `Base+::vfN` (some class derived from Base, the common ancestor of the tied classes) or `C?::vfN` (no common ancestor known) |
+| weak | `near` | translation-unit locality: the nearest keyed functions on both sides (same .cpp file or same class) agree: `<key>:sub_XXXXXXXX`. Leave-one-out precision on keyed functions: 97% |
+| weak | `vtable` | slot of a table of descriptors whose address code builds (classes without RTTI or UE3 registration): `vt[<label>]::vfN`, label = .cpp file/class of the functions that build it, else one of their names |
 | weak | `string_shared` | rarest text string shared by at most 4 functions |
-| weak | `propagated` | `_wrapper` (<=24 instructions, one callee), `_caller` (one named callee of <=3), `_callee` (sole caller is named), `_fnptr` (no direct callers, descriptor address taken in one named function), `uses:` (only calls a few imports); 3 rounds |
+| weak | `propagated` | `_wrapper` (<=24 instructions, one callee), `_caller` (one named callee of <=3), `_callee` (sole caller is named), `_fnptr` (no direct callers, descriptor address taken in one named function), `uses:` (only calls a few imports), `_caller` also for the most specific named callee (called from at most 50 functions); 3 rounds |
+
+Vtables sit back to back in .rodata, so a table ends at the next address that code builds as a table start.
 
 Address constants are tracked per function through `lis`/`addis`/`addi`/`addic`/`ori`, TOC-relative
 `lwz`/`ld` from r2, and `mr`. The game uses `lis` + `addic` for many string addresses.
 
 ## Coverage (2026-11-28, build of EBOOT v01.00)
-- 31,401 of 108,319 functions named (29.0%): strong 2,814, medium 11,532, weak 17,055.
-- out/m5/cc_run2.log: 309/970 hot functions named (31.9%; strong 36, medium 115, weak 158, none 661).
-  `[PROF]` leaf lr functions 32/51 named (4 strong/medium). 97.9% of non-HLE `[PROF]` sample weight is
-  named, but 92.8% of it is weak: idle-thread lv2 wait loops (`uses_lv2:...`).
-- out/m5/fb_run49.log: 357/1049 hot functions named (34.0%; strong 42, medium 126, weak 189, none 692);
-  leaf lr functions 27/39 (5 strong/medium).
+- 62,799 of 108,319 functions named (58.0%): strong 2,814, medium 28,859, weak 31,126.
+  2,779 UE3 classes with vtables (1,913 parent links); 17,466 UE3 vtable slots, 3,774 other tables.
+- out/m5/cc_run2.log: 575/970 hot functions named (59.3%; strong 36, medium 195, weak 344, none 395).
+  `[PROF]` leaf lr functions 39/51 named (5 strong/medium). 99.8% of non-HLE `[PROF]` sample weight is
+  named, but 94.7% of it is weak: idle-thread lv2 wait loops (`uses_lv2:...`).
+- out/m5/fb_run49.log: 620/1049 hot functions named (59.1%; strong 42, medium 188, weak 390, none 429);
+  leaf lr functions 32/39 (6 strong/medium).
+- Before the UE3/locality/table passes (commit f11116c): 29.0% overall, 31.9% / 34.0% of hot functions.
 - Spot checks: func_00BDE8B8 = `lv2:sys_timer_usleep~9` (30 instructions, `li r11,141; sc`, a usleep
-  back-off spin); func_00BDE7E0 = `uses_lv2:sys_timer_usleep~136` (the ldarx wait loop from STATE uses
+  back-off spin); func_00BDE7E0 = `uses_lv2:sys_timer_usleep~123` (the ldarx wait loop from STATE uses
   syscall 141, sys_timer_usleep); func_00192A08 = `s:MemArcAlloc~3` (weak); func_001906FC unnamed.
 - "Hot functions" = functions of `[PROF]` lr and chain addresses plus every `[GSTACK]` frame.
   `HLE ...` samples (about 9% of `[PROF]` weight) and addresses outside the EBOOT (LLE PRX, 0.2%)
   are reported separately and are not in the denominator.
 
 ## Known gaps
-- Most unnamed hot functions are mid-stack frames with no strings and with callers that are unnamed too.
-- UE3 classes have no C++ RTTI; their vtables are only reached through `_fnptr`/`_callee` propagation.
+- About 40% of hot functions remain unnamed: string-less helpers with several unnamed callers.
+- UObject itself (and some bases such as UEngine) is not matched by the registration pattern, so
+  UObject-level virtuals show up as `UField+::vfN`. Slot numbers are not mapped to UE3 method names.
+- Weak names (`near`, `vtable`, `_caller`) give location context, not identity.
 - LLE libspurs_jq (0x48100000) and SPU code are not covered.
 - Names from strings are hints, not proofs. Check `evidence` before relying on a medium/weak name.
