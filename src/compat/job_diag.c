@@ -77,6 +77,8 @@ static void ls_dump(const spu_context* c, const char* tag, uint32_t a, uint32_t 
  * element (EdgeGeomViewportInfo, matrices, ...; up to 0x200 bytes each). bl_job_drew is set by
  * the FIFOPUT scan (src/compat/bl_fifoput_diag.inc) when a draw header goes into the window.
  * Diff the two sets: near-camera meshes culled = wrong viewport/scissor/matrix inputs.
+ * Also "[edgecen] d|c view=<in13 ea> t=<translation words> idx=.. vtx=.." for the next 3000
+ * Edge jobs, for a distance census (decode with the view-projection from the dumps).
  */
 #include <windows.h>
 
@@ -97,10 +99,24 @@ static void edgecull_post(const spu_context* c, uint32_t size_bin)
     }
     if (secs < 0 || size_bin != 70688u) return;
     if (GetTickCount64() - t0 < (ULONGLONG)secs * 1000ull) return;
+    const uint32_t desc = 0x3FC00;              /* spurs_job.c: descriptor copy at LS_SIZE - 0x400 */
+    {   /* census: one compact line for each of the next 3000 Edge jobs. Edge input layout seen in
+         * fb_run62: in1 = indexes, in7 = vertices, in13 (0x80) = EdgeGeomViewportInfo (scissor,
+         * depth range, 4x4 view-projection, viewport scale/offset), in14 (0x30) = 3x4
+         * local-to-world (translation in words 3, 7, 11). Floats are printed as hex words. */
+        static volatile LONG n_cen;
+        if (InterlockedIncrement(&n_cen) <= 3000) {
+            const uint32_t e13 = lsw(c, desc + 0x30 + 13 * 8 + 4), e14 = lsw(c, desc + 0x30 + 14 * 8 + 4);
+            const uint32_t s14 = lsw(c, desc + 0x30 + 14 * 8) & 0x7FFFu;
+            fprintf(stderr, "[edgecen] %c view=%08X t=%08X,%08X,%08X idx=%X vtx=%X\n", drew ? 'd' : 'c', e13,
+                    s14 >= 0x30 && e14 ? be32(e14 + 12) : 0, s14 >= 0x30 && e14 ? be32(e14 + 28) : 0,
+                    s14 >= 0x30 && e14 ? be32(e14 + 44) : 0,
+                    lsw(c, desc + 0x30 + 1 * 8) & 0x7FFFu, lsw(c, desc + 0x30 + 7 * 8) & 0x7FFFu);
+        }
+    }
     volatile LONG* n = drew ? &n_drew : &n_cull;
     const LONG k = InterlockedIncrement(n);
     if (k > 8) return;
-    const uint32_t desc = 0x3FC00;              /* spurs_job.c: descriptor copy at LS_SIZE - 0x400 */
     fprintf(stderr, "[edgecull] %s #%ld guest desc 0x%08X\n", drew ? "drew" : "culled", (long)k,
             lsw(c, 0x3FBC0 + 0x2C));
     for (uint32_t o = 0; o < 0x100; o += 32) {
