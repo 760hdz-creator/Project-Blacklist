@@ -43,6 +43,7 @@ Tests: `.venv/Scripts/python -I scripts/run_tests.py` runs every `scripts/test_*
 | `scripts/log_slice.py census LOG` | Which tags fill the log (bytes and lines per `[tag]`, top line classes)? Shows what spam to silence. |
 | `scripts/log_slice.py window LOG --from S --to S [--tid N] [--tag T] [--grep RE] [--collapse]` | What happened between two watchdog marks, for one thread or tag, with repeated lines folded. |
 | `scripts/log_slice.py around LOG --grep RE [--nth K\|-1] [-B N] [-A N]` | Context around the K-th (or last) match, and its watchdog window. |
+| `scripts/fs_trace.py files\|fails\|timeline\|stalls LOG` | Filesystem view of a run (PS3_FSLOG, PS3_FSLOG_READS=<fd> `[fsread]` lines): per-file opens/reads/bytes and unique bytes (re-read factor), missing files the game asked for, per-path read timeline with SEQ/JUMP, streams that went quiet while open. |
 | `scripts/waitgraph.py LOG` | At the last watchdog snapshot: which thread waits on what, and who could wake it. |
 | `scripts/symbolize.py build` / `symbolize.py LOG` | Recover function names (out/symbols/symbols.json) and rewrite addresses in logs. |
 | `scripts/stub_audit.py` | Which imported HLE functions are stubs that fake success. |
