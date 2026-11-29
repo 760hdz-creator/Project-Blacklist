@@ -26,6 +26,14 @@ static int bl_zpass_on(void)
     return on;
 }
 
+/* MAIN timestamps (cellGcmGetTimeStampLocation) are opt-in: BLACKLIST_REPORT_TS=1. */
+static int bl_report_ts_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("BLACKLIST_REPORT_TS"); on = e && e[0] == '1'; }
+    return on;
+}
+
 static u32 bl_zpass_value(void)
 {
     static u32 n = 0x10000u;

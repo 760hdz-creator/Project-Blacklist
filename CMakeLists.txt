@@ -160,8 +160,9 @@ static u32 bl_up_GetReportDataLocation(u32 index, u32 location)"
         "u64 cellGcmGetTimeStampLocation(u32 index, u32 location)"
         "static u64 bl_up_GetTimeStampLocation(u32 index, u32 location)@SEMI@
 u64 cellGcmGetTimeStampLocation(u32 index, u32 location)
-{   /* Project Blacklist: CELL_GCM_LOCATION_MAIN (1) reads the guest report record's timer */
-    const u32 ea = location == 1u ? bl_main_report_ea(index) : 0u@SEMI@
+{   /* Project Blacklist: CELL_GCM_LOCATION_MAIN (1) reads the guest report record's timer, opt-in
+     * (BLACKLIST_REPORT_TS=1): fb_run77 aborted in the menu with it on (cause not proven) */
+    const u32 ea = location == 1u && bl_report_ts_on() ? bl_main_report_ea(index) : 0u@SEMI@
     if (ea) return ((u64)vm_read32(ea) << 32) | vm_read32(ea + 4u)@SEMI@
     return bl_up_GetTimeStampLocation(index, location)@SEMI@
 }
