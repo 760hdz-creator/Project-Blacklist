@@ -57,15 +57,15 @@ layout, which `rsx_fp_read_word` swaps itself.
 A name match means byte-identical HLSL, so the tool does not guess state up front.
 It decompiles each program under a sweep and looks every variant up in `--ref`.
 
-| State | Sweep | Base variant (GUESS) | Evidence from the 138 real files |
+| State | Sweep | Base variant (GUESS) | Evidence: variant hits in report.txt (59 VS, 59 PS; one PS file matched by two programs) |
 |---|---|---|---|
-| SHADER_CONTROL 0x40 (32-bit exports) | 0, 0x40 | clear | every FP hit has it clear |
+| SHADER_CONTROL 0x40 (32-bit exports) | 0, 0x40 | clear | clear in all 59 PS hits; two unmatched constant fills (P_01605, P_17ABA) return r0, so the game does use 0x40 |
 | SHADER_CONTROL 0x0E (depth export) | 0, 0x0E | CGB `+0x1B & 0x0E` | 59/59 FP hits agree with the CGB byte |
-| cube_mask | {0, 0x200} x each sampled unit | 0 | 41 hits need 0x200: unit 9 stays bound as a cube map under programs that never sample it |
+| cube_mask | {0, 0x200} x each sampled unit | 0 | 41 of 59 PS hits need 0x200: unit 9 stays bound as a cube map under programs that never sample it |
 | alpha test | off, func 0x200..0x206 | off | no hit had an alpha test (one near miss: GEQUAL) |
 | unnorm sizes | not swept (sizes are baked into the text) | none | none needed |
-| vtex_mask | 0, 0x1, TXL units | 0 | 1 hit needs unit 0 bound under a VP with no TXL |
-| VP branch bits | every combination of the bits that change the text (k <= 12) | 0 | 417/677 VPs use BRB/CLB; 26 hits need specific bit sets (e.g. 0x1FEB) |
+| vtex_mask | 0, 0x1, TXL units | 0 | 2 VS hits need unit 0 bound, at least one under a VP with no TXL |
+| VP branch bits | every combination of the bits that change the text (k <= 12) | 0 | 417/677 VPs use BRB/CLB; 32 of 59 VS hits need specific bit sets (e.g. 0x1FEB) |
 | VP load slot | not swept, slot 0 | 0 | 10 VPs have absolute branches; no hit needed a nonzero slot |
 
 CGB FP header (record +0x00..+0x1F), as far as the evidence goes:
@@ -94,9 +94,11 @@ uses neither: it gets both from the microcode.
      constants (for example 31 against 25). The game seems to patch its FP microcode
      after load, probably folding static (bool) branches. The archive bytes therefore
      are not the bytes the RSX runs. One of these also has an alpha test (GEQUAL).
-  2. 6 PS: no close archive program. These are short constant-colour fills, and
-     programs that read WPOS through `_rsx_inv_w`. They are probably built or patched
-     at run time, or come from somewhere other than the two `.sdat` archives.
+  2. 6 PS: no close archive program. Two are short constant-colour fills with 32-bit
+     export (r0). The other four are nearest to archive programs that differ a lot:
+     0225 reads WPOS (`_rsx_inv_w`) but the refs do not, and 1869 shares less than
+     half its lines with the refs. They are probably built or patched at run time, or
+     come from somewhere other than the two `.sdat` archives.
   3. 2 VS: no exact archive program; the nearest differs in its instructions
      (`vp_c[467]`). Same probable causes as group 2.
 - Group 1 is the open question for full coverage. A dev build that dumps the FP
