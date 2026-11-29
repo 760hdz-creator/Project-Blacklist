@@ -699,6 +699,22 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     Geometry 00BAB7F8/00BAB950, VertexBuffer 00BDDD50, IndexBuffer 00BDE7B8, CubeTextureData 00BDEC00,
     TextureData 00BDF234, VolumeTexture 00BDF6E4, SectionConfigInfo 00BECCA8/00BECD5C, SPURingBuffer 00BED64C,
     AnimBundleData 013DB7C0, IndexChunkAllocator 016EE2BC. cellGcmGetTiledPitchSize upstream looks right.
+  - [terminal B] fb_run69 (BL_FP_FIX=0) / fb_run70 (fixes ON): same camera, but frame_diff 14400 aligns only 141 of
+    186/209 draws (different resident sectors per run) -> screenshot A/B of FP fixes is not possible while the
+    resident set is random. Rock not on screen in either. Terminal C dropped that path (offline harness instead).
+  - [terminal B] fb_run71 (PPU_WWATCH on allocator lo 0x21F1D08) VOID: lr always inside gmmAlloc.cpp (00BDBA90 /
+    00BDA604), and the watch overhead changed timing -> NULL bctrs on tid 16 (func_013AA834 chain) and exit rc=3 at
+    ~82 s. Do not store-watch the allocator. Terminal A's gmm layout (SDK sample gmm): allocators A0 0x21F1BFC,
+    A1 0x21F1CF8 (stride 0xFC), A+0x10 linear bump ptr (A1: 0x21F1D08 = "lo"), A1+0x2C 0x21F1D24 tile/top list
+    head ("hi" = [[0x21F1D24]+0x14]), A1+0x34 0x21F1D2C free-list head (next +0x24, size +4 >> 5), block +0xC
+    fence, +0x14 address. Owner not stored: use lr at 00BE5604 entry.
+  - [terminal B] fb_run72 BLACKLIST_STREAM_BUDGET=1 (game_patches.cpp: 0xBCAEA8 / 0xBCAEAC floats 18 MB / 12 MB -> 0,
+    terminal A's constants; BLACKLIST_STREAM_CAP=<hex> raises the 40 MB cap at 0x1ABE270): THRASH GONE. fd 14:
+    460 reads, 38.9 MB total, 34.3 MB unique (x1.1 vs x110). Budget stays 0x02800000 (40 MB), used 36 MB; game's
+    free RSX-local falls to 13 MB (chunks come from GMM), no alloc failure, 2 null-calls (as usual), 720 s clean.
+    BUT THE NEAR WORLD IS STILL BLACK (lower half 5.2-5.5, only grass at lower right; frame 14400 195 draws). So
+    TexStreamThread = texture mip streaming; its thrash was real but is NOT the cause of the missing near world.
+    Keep the patch opt-in (real hardware would thrash the same way only if its gmm count is also this low: open).
   - USER REPORT 2026-11-28: the cutscene STUTTERS (seen live on the 2nd monitor). Suspects: log spam
     (~1.6M stderr lines/run), PPM dumps, interpreted SPU code. Check with a clean run (no diag env) after the stall.
   - [session A] FRAME PACING (2026-11-28): src/compat/frametime.cpp, BLACKLIST_FRAMETIME="from,to" polls
