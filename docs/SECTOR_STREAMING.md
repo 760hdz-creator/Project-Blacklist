@@ -331,3 +331,13 @@ record (value at +8, timer at +0). ZPASS reports carry a rising counter (step 0x
 `BLACKLIST_ZPASS=0` restores upstream (A/B). `[gcm-report]` logs the first 8 MAIN reads.
 Side effects to watch: frame timing (`00BE1404`, 3-report ring) and the GPU profiler sections now see
 real timestamps and non-zero counts. Zcull reports (types 2/3) are unchanged (value 0).
+
+**fb_run77 menu abort (not caused by the report patch).** "abort() is called from 012d61fc" is
+`__cxa_pure_virtual`: OPD 0x01FEF638 -> `012D3F48` (terminate handler, then abort) fills 2338 vtable
+slots. The stack: LoadingFiber body `00C00598` -> `00BFA374` -> USEQInterface `0031AEE4` / vf34
+`0031AD88` -> XMLParser.inl `00320A48` -> `012F3CBC` -> `012F1B24`, which calls vtable slot 3 at
+`012F1CC0` (a plain bctrl: capstone prints `bdnzctrl`, but the word 0x4E9E0421 has BO=20) on
+r23 = [elem+0xF0], where elem = [obj+0xC] + 4*[[obj+0xC]+0x150]. The callback object is abstract:
+destroyed or not yet constructed, so this is a race. fb_run50 died at the same lr 0x012F1CC4 ("stuck
+calling 0x72B73162"). It is intermittent and predates the patch. MAIN timestamps were made opt-in
+(BLACKLIST_REPORT_TS=1) anyway, since they are not needed for the occlusion fix.
