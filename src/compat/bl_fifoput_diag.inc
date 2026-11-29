@@ -17,6 +17,7 @@
  * 0x1818 INLINE_ARRAY), plus the busiest 1 MB pages OUTSIDE the windows that contain draw-like
  * words (in case the command buffer lives elsewhere).
  */
+#include <string.h>
 #include <time.h>
 
 #define BL_FP_IMAGES 24
