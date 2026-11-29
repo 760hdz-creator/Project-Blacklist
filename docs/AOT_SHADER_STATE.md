@@ -59,5 +59,22 @@ b0 b1 b3 + slots 0,1,4..7; 0x163B = b0 b1 b3 b4 + slots 0,4,5,7; 0x0B = b0 b1 b3
   aligned, size `(n+0x3F)&~0x3F`, fields: `+0x34` ucode address, `+0x38` size, `+0x5C` u16 size).
   With a flag clear it first runs `00BF4DD4`, a zero-run packer over 16-byte instructions (header
   byte, per-instruction non-zero byte masks), not a branch fold. **high** (what it does)
+- **Not in the SPU jobs either** (second pass, 2026-11-28). Scanned every SPU image: the 20 SPU
+  ELFs embedded in the EBOOT, the JOBCRT jobs/overlays at 0x01E4F780..0x01EB3740, the streamed jobs
+  in tools/spujobs (343F840C, A525A4C0), out/m3/miss2 and the libspurs_jq policy module. No SPU code
+  extracts a 6-bit opcode (`andi 0x3F`/`andbi 0x3F`: zero hits in ~1.6 MB) and no
+  half-word-swap shuffle mask (`02 03 00 01 ...`) exists in any image. **medium-high**
+- The FP microcode does go to the SPU, but only compressed: `dx9gcm/gcmshadercompression.cpp`.
+  The PPU packer `00BF4DD4` (called from pixel-shader creation `00BE82CC` when its flag is clear)
+  writes a gap list of all-zero 16-byte instructions (`0xFF` = +255) and then, per non-zero
+  instruction, 4 byte masks + the non-zero bytes. The SPU unpacker (job 343F840C LS 0x1C0..0x7E0;
+  also in the embedded SPU ELFs, strings at EBOOT file offsets 0x1E3C020 / 0x1E5D270; asserts
+  `uncompressedSize % 16 == 0`, `compressedSize % 4 == 0`, `instWritten < decompSize`,
+  `instWritten == decompSize`) restores exactly `decompSize` bytes. Its only masks are 255/15/3/508,
+  and it has no opcode test. So the pack/unpack pair is lossless and does not fold. **high**
+- Where the fold can still be: (a) prebuilt data: the game ships both copies (archive CGB and a
+  folded copy elsewhere) and picks one; (b) byte-level PPU code the pattern scans cannot see; (c) the
+  runtime cache or translator path in this port (worth ruling out: does the "folded" copy in
+  scratch/rsx_shader_cache_v2 come from guest memory or from a host-side transform?).
 - Next step (needs a run, so for session B/C): log `00BE8BFC` arguments (start, count, values) with
   the current FP id at draw time and compare with the fold codes in out/shader_precompile/report.txt.
