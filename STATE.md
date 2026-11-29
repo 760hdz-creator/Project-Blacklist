@@ -724,6 +724,20 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
        [0x02321EDC], sub-state [0x02321EF0], ctx [0x02003DB0]): 0/done 0 (6 s) -> 0/done 1 ctx 0x11408E50 (39 s) ->
        4/done 0/sub 1 (6 s) -> idle 0/done 1 for the rest. The machine completes; sublevels attach. Not the bug.
     Next lane (terminal A, static): per-mesh visibility (ZoneVisibility 0125B760 / CellVisibility 0125ADDC).
+  - [terminal B] fb_run74 (no 200/203 s skip presses, 900 s): gameplay still starts ~frame 12960. KEY: the in-engine
+    cinematics (e.g. frame 11520: rubble, fire, close terrain) draw the NEAR world correctly; it goes black only with
+    the gameplay camera. fb_run75 (BLACKLIST_DIAG_PROPS=1, terminal A 24fbfde, wraps DepthMaterialProps vf29
+    01235D08): vf29 never runs during cinematics; gameplay prop list n=24 (1 prop < 1000, 0 < 500), camera
+    (-19466,-1832,-239) = Edge census camera, near props fade 255. fb_run76 (LOD_SIZE/CULL_SCALE=0) stopped early,
+    void (superseded). fb_run77 (terminal A 3d116a8: MAIN report reads from the guest record + rising ZPASS count,
+    occlusion queries used to read 0): menu abort() at frame 2592 = __cxa_pure_virtual race on the LoadingFiber
+    (lr 0x012F1CC4, as fb_run50; terminal A doc section 11), intermittent. fb_run78 (identical rerun): reaches
+    gameplay; LENS FLARES / CORONAS now appear (occlusion-driven light visibility works), lower half 10-12 (flares),
+    but the prop list is still n=24 and the ground is still black.
+  - [terminal B] fb_run79 (5006c9f, occlusion-query census): the query group holds only 12-16 FAR objects (all
+    > 10000 units), occluded(bit2)=0, none near. MAIN report reads: 98,304, non-zcull 69,302 with 0 zeros (idx 6..23,
+    rising ZPASS values), zcull idx 10001/10002 = 0 as designed. PROP OCCLUSION IS NOT THE CULLER; the 24-prop list
+    is decided upstream (visibility / list builder inside vf29 01235D08, terminal A lane). Keep the report fix.
   - USER REPORT 2026-11-28: the cutscene STUTTERS (seen live on the 2nd monitor). Suspects: log spam
     (~1.6M stderr lines/run), PPM dumps, interpreted SPU code. Check with a clean run (no diag env) after the stall.
   - [session A] FRAME PACING (2026-11-28): src/compat/frametime.cpp, BLACKLIST_FRAMETIME="from,to" polls
