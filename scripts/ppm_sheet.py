@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+"""CLI utility for inspecting binary PPM (P6) frame dumps from PS3 static recompilation.
+
+Usage:
+    python3 scripts/ppm_sheet.py png IN.ppm [-o OUT.png] [--scale N]
+    python3 scripts/ppm_sheet.py sheet DIR -o OUT.png [--every K] [--first A] [--last B] [--cols C] [--thumb W] [--glob PATTERN]
+    python3 scripts/ppm_sheet.py stats DIR [--glob PATTERN]
+
+Subcommands:
+    png     Convert a single P6 PPM image to a standard RGB PNG (filter type 0),
+            with optional integer box-filter downscaling (--scale N).
+    sheet   Stream matching PPM frames from a directory sorted by frame number
+            (first integer following 'f' in the filename), downscale via area
+            averaging, render a contact sheet grid with 2px dark-grey gutters,
+            and stamp each frame number beneath its thumbnail using a 2x-scaled
+            3x5 bitmap font.
+    stats   Analyze matching PPM frames (subsampling every 4th pixel of every 4th
+            row), printing per-frame luma and black-pixel metrics followed by a
+            summary of total frames, black frames, and first/last non-black frames.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import re
+import struct
+import sys
+import zlib
+from pathlib import Path
+from typing import BinaryIO
+
+# 3x5 bitmap glyphs for digits '0'-'9', stored as 5 rows of 3-bit integers.
+FONT_3X5: dict[str, tuple[int, int, int, int, int]] = {
+    "0": (0b111, 0b101, 0b101, 0b101, 0b111),
+    "1": (0b010, 0b110, 0b010, 0b010, 0b111),
+    "2": (0b111, 0b001, 0b111, 0b100, 0b111),
+    "3": (0b111, 0b001, 0b111, 0b001, 0b111),
+    "4": (0b101, 0b101, 0b111, 0b001, 0b001),
+    "5": (0b111, 0b100, 0b111, 0b001, 0b111),
+    "6": (0b111, 0b100, 0b111, 0b101, 0b111),
+    "7": (0b111, 0b001, 0b001, 0b001, 0b001),
+    "8": (0b111, 0b101, 0b111, 0b101, 0b111),
+    "9": (0b111, 0b101, 0b111, 0b001, 0b111),
+}
+
+# f0001260.ppm, draw_f0001260_i0042_....ppm (LD_DRAW_DUMP) and frame_000030.ppm (LD_FRAME_DUMP)
+FRAME_RE = re.compile(r"(?:^|_)f(?:rame_)?(\d+)", re.IGNORECASE)
+
+
+class PPMError(ValueError):
+    """Raised when a file is not a valid P6 PPM image with maxval 255."""
+
+
+def extract_frame_number(path: Path) -> int:
+    """Frame number from 'f<digits>' or 'frame_<digits>' at the start or after '_'."""
+    match = FRAME_RE.search(path.name)
+    if not match:
+        raise PPMError(f"Filename does not contain a frame number ('f<digits>' or 'frame_<digits>'): {path.name}")
+    return int(match.group(1))
+
+
+def _read_header_tokens(fp: BinaryIO, count: int) -> list[bytes]:
+    """Read `count` whitespace-delimited tokens from a PPM header, skipping `#` comments."""
+    tokens: list[bytes] = []
+    current = bytearray()
+
+    while len(tokens) < count:
+        ch = fp.read(1)
+        if not ch:
+            raise PPMError("Unexpected EOF while parsing PPM header.")
+        if ch == b"#":
+            if current:
+                tokens.append(bytes(current))
+                current.clear()
+                if len(tokens) == count:
+                    # Still consume the rest of the comment line? No: in P6, the single
+                    # whitespace character terminating maxval starts raster data immediately.
+                    # A comment after maxval is non-standard, so stop once 4 tokens are read.
+                    break
+            while True:
+                c = fp.read(1)
+                if not c or c in (b"\n", b"\r"):
+                    break
+        elif ch in (b" ", b"\t", b"\n", b"\r", b"\x0b", b"\x0c"):
+            if current:
+                tokens.append(bytes(current))
+                current.clear()
+        else:
+            current.extend(ch)
+
+    return tokens
+
+
+def read_ppm(path: Path) -> tuple[int, int, bytes]:
+    """Read a binary PPM (P6, maxval 255) file and return (width, height, rgb_bytes)."""
+    try:
+        with path.open("rb") as fp:
+            tokens = _read_header_tokens(fp, 4)
+            magic, w_tok, h_tok, maxval_tok = tokens
+            if magic != b"P6":
+                raise PPMError(f"{path}: Unsupported PPM magic {magic!r}; expected b'P6'.")
+            try:
+                width = int(w_tok)
+                height = int(h_tok)
+                maxval = int(maxval_tok)
+            except ValueError as exc:
+                raise PPMError(f"{path}: Invalid integer in PPM header.") from exc
+
+            if width <= 0 or height <= 0:
+                raise PPMError(f"{path}: Invalid image dimensions {width}x{height}.")
+            if maxval != 255:
+                raise PPMError(f"{path}: Unsupported maxval {maxval}; expected 255.")
+
+            expected_bytes = width * height * 3
+            payload = fp.read(expected_bytes)
+            if len(payload) != expected_bytes:
+                raise PPMError(
+                    f"{path}: Truncated pixel data (got {len(payload)} bytes, expected {expected_bytes})."
+                )
+            return width, height, payload
+    except OSError as exc:
+        raise PPMError(f"Failed to read {path}: {exc}") from exc
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    """Pack a single PNG chunk with length, type, data, and CRC-32."""
+    crc = zlib.crc32(chunk_type)
+    crc = zlib.crc32(data, crc) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def encode_png_rgb(width: int, height: int, rgb: bytes | bytearray | memoryview) -> bytes:
+    """Encode raw 8-bit RGB rows into a valid PNG byte stream using filter type 0."""
+    row_stride = width * 3
+    if len(rgb) != height * row_stride:
+        raise ValueError(f"RGB buffer size {len(rgb)} does not match {width}x{height}x3.")
+
+    raw_rows = bytearray(height * (1 + row_stride))
+    view = memoryview(rgb)
+    for y in range(height):
+        dst_off = y * (1 + row_stride)
+        src_off = y * row_stride
+        raw_rows[dst_off] = 0  # Filter type 0 (None)
+        raw_rows[dst_off + 1 : dst_off + 1 + row_stride] = view[src_off : src_off + row_stride]
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    compressed = zlib.compress(bytes(raw_rows), level=6)
+
+    return b"".join(
+        (
+            b"\x89PNG\r\n\x1a\n",
+            _png_chunk(b"IHDR", ihdr),
+            _png_chunk(b"IDAT", compressed),
+            _png_chunk(b"IEND", b""),
+        )
+    )
+
+
+def downscale_box_integer(width: int, height: int, rgb: bytes, scale: int) -> tuple[int, int, bytes]:
+    """Downscale an RGB buffer by an integer factor `scale` via NxN block averaging."""
+    if scale < 1:
+        raise PPMError(f"--scale must be >= 1, got {scale}.")
+    if scale == 1:
+        return width, height, rgb
+
+    out_w = width // scale
+    out_h = height // scale
+    if out_w <= 0 or out_h <= 0:
+        raise PPMError(f"--scale {scale} is larger than image dimensions {width}x{height}.")
+
+    out = bytearray(out_w * out_h * 3)
+    block_area = scale * scale
+    half_area = block_area // 2
+    in_stride = width * 3
+
+    for oy in range(out_h):
+        sy0 = oy * scale
+        out_row_off = oy * out_w * 3
+        for ox in range(out_w):
+            sx0 = ox * scale
+            r_sum = 0
+            g_sum = 0
+            b_sum = 0
+            for dy in range(scale):
+                row_off = (sy0 + dy) * in_stride + sx0 * 3
+                for dx in range(scale):
+                    px_off = row_off + dx * 3
+                    r_sum += rgb[px_off]
+                    g_sum += rgb[px_off + 1]
+                    b_sum += rgb[px_off + 2]
+            dst = out_row_off + ox * 3
+            out[dst] = (r_sum + half_area) // block_area
+            out[dst + 1] = (g_sum + half_area) // block_area
+            out[dst + 2] = (b_sum + half_area) // block_area
+
+    return out_w, out_h, bytes(out)
+
+
+def downscale_area(width: int, height: int, rgb: bytes, target_w: int) -> tuple[int, int, bytes]:
+    """Downscale (or copy) an RGB image to `target_w` preserving aspect ratio via area averaging."""
+    if target_w <= 0:
+        raise PPMError(f"--thumb must be > 0, got {target_w}.")
+    if target_w >= width:
+        if target_w == width:
+            return width, height, rgb
+        # Nearest/bilinear upscale fallback if target_w > width, keeping aspect ratio
+        target_h = max(1, round(height * (target_w / width)))
+        out = bytearray(target_w * target_h * 3)
+        for oy in range(target_h):
+            sy = min(height - 1, int(oy * height / target_h))
+            for ox in range(target_w):
+                sx = min(width - 1, int(ox * width / target_w))
+                src = (sy * width + sx) * 3
+                dst = (oy * target_w + ox) * 3
+                out[dst : dst + 3] = rgb[src : src + 3]
+        return target_w, target_h, bytes(out)
+
+    target_h = max(1, round(height * (target_w / width)))
+    out = bytearray(target_w * target_h * 3)
+    in_stride = width * 3
+
+    # Precompute horizontal source intervals and weights for each output column.
+    x_spans: list[tuple[int, int, list[tuple[int, float]]]] = []
+    scale_x = width / target_w
+    for ox in range(target_w):
+        x0 = ox * scale_x
+        x1 = (ox + 1) * scale_x
+        ix0 = int(math.floor(x0))
+        ix1 = min(width, int(math.ceil(x1)))
+        weights: list[tuple[int, float]] = []
+        for ix in range(ix0, ix1):
+            overlap = min(x1, ix + 1.0) - max(x0, float(ix))
+            if overlap > 0.0:
+                weights.append((ix * 3, overlap))
+        x_spans.append((ix0, ix1, weights))
+
+    scale_y = height / target_h
+    for oy in range(target_h):
+        y0 = oy * scale_y
+        y1 = (oy + 1) * scale_y
+        iy0 = int(math.floor(y0))
+        iy1 = min(height, int(math.ceil(y1)))
+        y_weights: list[tuple[int, float]] = []
+        for iy in range(iy0, iy1):
+            overlap = min(y1, iy + 1.0) - max(y0, float(iy))
+            if overlap > 0.0:
+                y_weights.append((iy * in_stride, overlap))
+
+        out_row_off = oy * target_w * 3
+        for ox, (_, _, x_weights) in enumerate(x_spans):
+            r_acc = 0.0
+            g_acc = 0.0
+            b_acc = 0.0
+            w_total = 0.0
+            for row_off, wy in y_weights:
+                for col_off, wx in x_weights:
+                    w = wx * wy
+                    px = row_off + col_off
+                    r_acc += rgb[px] * w
+                    g_acc += rgb[px + 1] * w
+                    b_acc += rgb[px + 2] * w
+                    w_total += w
+            dst = out_row_off + ox * 3
+            if w_total > 0.0:
+                out[dst] = min(255, int(r_acc / w_total + 0.5))
+                out[dst + 1] = min(255, int(g_acc / w_total + 0.5))
+                out[dst + 2] = min(255, int(b_acc / w_total + 0.5))
+
+    return target_w, target_h, bytes(out)
+
+
+def draw_label_on_canvas(
+    canvas: bytearray,
+    canvas_w: int,
+    canvas_h: int,
+    x0: int,
+    y0: int,
+    strip_w: int,
+    strip_h: int,
+    text: str,
+    scale: int = 2,
+) -> None:
+    """Fill a black strip at (x0, y0, strip_w, strip_h) and draw white 3x5 digits at `scale`."""
+    # Fill strip with pure black (0, 0, 0)
+    for dy in range(strip_h):
+        yy = y0 + dy
+        if yy < 0 or yy >= canvas_h:
+            continue
+        row_start = (yy * canvas_w + x0) * 3
+        row_end = row_start + strip_w * 3
+        canvas[row_start:row_end] = b"\x00" * (strip_w * 3)
+
+    glyph_w = 3 * scale
+    glyph_h = 5 * scale
+    spacing = 1 * scale
+    pad_x = 2 * scale
+    pad_y = max(0, (strip_h - glyph_h) // 2)
+
+    cursor_x = x0 + pad_x
+    for ch in text:
+        glyph = FONT_3X5.get(ch)
+        if glyph is None:
+            continue
+        if cursor_x + glyph_w > x0 + strip_w:
+            break
+        for gy, row_bits in enumerate(glyph):
+            for gx in range(3):
+                if row_bits & (1 << (2 - gx)):
+                    for sy in range(scale):
+                        py = y0 + pad_y + gy * scale + sy
+                        if py < 0 or py >= canvas_h:
+                            continue
+                        for sx in range(scale):
+                            px = cursor_x + gx * scale + sx
+                            if px < 0 or px >= canvas_w:
+                                continue
+                            idx = (py * canvas_w + px) * 3
+                            canvas[idx] = 255
+                            canvas[idx + 1] = 255
+                            canvas[idx + 2] = 255
+        cursor_x += glyph_w + spacing
+
+
+def collect_sorted_frames(directory: Path, pattern: str) -> list[tuple[int, Path]]:
+    """Find matching PPM files in `directory` and sort them numerically by frame number."""
+    if not directory.is_dir():
+        raise PPMError(f"Directory does not exist: {directory}")
+
+    matched: list[tuple[int, Path]] = []
+    for path in directory.glob(pattern):
+        if path.is_file():
+            frame_num = extract_frame_number(path)
+            matched.append((frame_num, path))
+
+    matched.sort(key=lambda item: (item[0], item[1].name))
+    return matched
+
+
+def cmd_png(args: argparse.Namespace) -> int:
+    in_path = Path(args.input)
+    out_path = Path(args.output) if args.output else in_path.with_suffix(".png")
+
+    width, height, rgb = read_ppm(in_path)
+    width, height, rgb = downscale_box_integer(width, height, rgb, args.scale)
+    png_bytes = encode_png_rgb(width, height, rgb)
+
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(png_bytes)
+    except OSError as exc:
+        raise PPMError(f"Failed to write {out_path}: {exc}") from exc
+
+    return 0
+
+
+def cmd_sheet(args: argparse.Namespace) -> int:
+    if args.every < 1:
+        raise PPMError(f"--every must be >= 1, got {args.every}.")
+    if args.cols < 1:
+        raise PPMError(f"--cols must be >= 1, got {args.cols}.")
+    if args.thumb < 1:
+        raise PPMError(f"--thumb must be >= 1, got {args.thumb}.")
+    if args.first is not None and args.last is not None and args.first > args.last:
+        raise PPMError(f"--first ({args.first}) cannot be greater than --last ({args.last}).")
+
+    frames = collect_sorted_frames(Path(args.dir), args.glob)
+    if args.first is not None:
+        frames = [(f, p) for f, p in frames if f >= args.first]
+    if args.last is not None:
+        frames = [(f, p) for f, p in frames if f <= args.last]
+    frames = frames[:: args.every]
+
+    if not frames:
+        raise PPMError("No matching PPM frames found for contact sheet.")
+
+    # Peek at the first frame to establish thumbnail aspect ratio.
+    first_w, first_h, _ = read_ppm(frames[0][1])
+    thumb_w = args.thumb
+    thumb_h = max(1, round(first_h * (thumb_w / first_w)))
+
+    font_scale = 2
+    label_h = 5 * font_scale + 4  # 10px glyph height + 2px top/bottom padding = 14px black strip
+    gutter = 2
+    gutter_rgb = bytes((32, 32, 32))
+
+    total = len(frames)
+    cols = min(args.cols, total)
+    rows = math.ceil(total / cols)
+
+    cell_w = thumb_w
+    cell_h = thumb_h + label_h
+    canvas_w = cols * cell_w + (cols - 1) * gutter
+    canvas_h = rows * cell_h + (rows - 1) * gutter
+
+    # Initialize entire canvas with 2px dark grey gutters (32, 32, 32).
+    canvas = bytearray(gutter_rgb * (canvas_w * canvas_h))
+
+    # Stream one PPM at a time into the canvas so full-size frames are never held in memory.
+    for idx, (frame_num, path) in enumerate(frames):
+        w, h, rgb = read_ppm(path)
+        tw, th, thumb_rgb = downscale_area(w, h, rgb, thumb_w)
+        del rgb  # Release full-size frame immediately
+
+        row = idx // cols
+        col = idx % cols
+        cell_x = col * (cell_w + gutter)
+        cell_y = row * (cell_h + gutter)
+
+        copy_w = min(tw, thumb_w)
+        copy_h = min(th, thumb_h)
+        for y in range(copy_h):
+            src_off = y * tw * 3
+            dst_off = ((cell_y + y) * canvas_w + cell_x) * 3
+            canvas[dst_off : dst_off + copy_w * 3] = thumb_rgb[src_off : src_off + copy_w * 3]
+
+        draw_label_on_canvas(
+            canvas=canvas,
+            canvas_w=canvas_w,
+            canvas_h=canvas_h,
+            x0=cell_x,
+            y0=cell_y + thumb_h,
+            strip_w=thumb_w,
+            strip_h=label_h,
+            text=str(frame_num),
+            scale=font_scale,
+        )
+
+    png_bytes = encode_png_rgb(canvas_w, canvas_h, canvas)
+    out_path = Path(args.output)
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(png_bytes)
+    except OSError as exc:
+        raise PPMError(f"Failed to write {out_path}: {exc}") from exc
+
+    return 0
+
+
+def analyze_frame_fast(width: int, height: int, rgb: bytes) -> tuple[float, float, bool]:
+    """Sample every 4th pixel of every 4th row; return (mean_luma, black_fraction, is_black)."""
+    luma_sum = 0.0
+    black_count = 0
+    sample_count = 0
+    stride = width * 3
+
+    for y in range(0, height, 4):
+        row_off = y * stride
+        for x in range(0, width, 4):
+            px = row_off + x * 3
+            r = rgb[px]
+            g = rgb[px + 1]
+            b = rgb[px + 2]
+            luma_sum += 0.299 * r + 0.587 * g + 0.114 * b
+            if r == 0 and g == 0 and b == 0:
+                black_count += 1
+            sample_count += 1
+
+    mean_luma = luma_sum / sample_count if sample_count else 0.0
+    black_frac = black_count / sample_count if sample_count else 1.0
+    is_black = mean_luma < 2.0
+    return mean_luma, black_frac, is_black
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    frames = collect_sorted_frames(Path(args.dir), args.glob)
+    if not frames:
+        raise PPMError("No matching PPM frames found for stats.")
+
+    black_frames = 0
+    first_non_black: int | None = None
+    last_non_black: int | None = None
+
+    for frame_num, path in frames:
+        w, h, rgb = read_ppm(path)
+        mean_luma, black_frac, is_black = analyze_frame_fast(w, h, rgb)
+        del rgb
+
+        flag_str = " BLACK" if is_black else ""
+        print(
+            f"frame={frame_num} mean_luma={mean_luma:.2f} black_frac={black_frac:.4f}{flag_str}"
+        )
+
+        if is_black:
+            black_frames += 1
+        else:
+            if first_non_black is None:
+                first_non_black = frame_num
+            last_non_black = frame_num
+
+    first_nb_str = str(first_non_black) if first_non_black is not None else "none"
+    last_nb_str = str(last_non_black) if last_non_black is not None else "none"
+    print(
+        f"summary: count={len(frames)} black={black_frames} "
+        f"first_non_black={first_nb_str} last_non_black={last_nb_str}"
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ppm_sheet.py",
+        description="Inspect and convert P6 PPM frame dumps from PS3 static recompilation.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # 1. png subcommand
+    p_png = subparsers.add_parser("png", help="Convert one PPM file to PNG.")
+    p_png.add_argument("input", help="Input P6 PPM file path.")
+    p_png.add_argument("-o", "--output", help="Output PNG file path (defaults to IN.png).")
+    p_png.add_argument(
+        "--scale",
+        type=int,
+        default=1,
+        help="Integer box-filter downscale factor (default: 1).",
+    )
+    p_png.set_defaults(func=cmd_png)
+
+    # 2. sheet subcommand
+    p_sheet = subparsers.add_parser("sheet", help="Build a contact sheet PNG from a PPM directory.")
+    p_sheet.add_argument("dir", help="Directory containing PPM frames.")
+    p_sheet.add_argument("-o", "--output", required=True, help="Output contact sheet PNG path.")
+    p_sheet.add_argument("--every", type=int, default=1, help="Keep every K-th frame (default: 1).")
+    p_sheet.add_argument("--first", type=int, default=None, help="First frame number (inclusive).")
+    p_sheet.add_argument("--last", type=int, default=None, help="Last frame number (inclusive).")
+    p_sheet.add_argument("--cols", type=int, default=6, help="Number of grid columns (default: 6).")
+    p_sheet.add_argument("--thumb", type=int, default=240, help="Thumbnail width in pixels (default: 240).")
+    p_sheet.add_argument("--glob", default="*.ppm", help="Filename glob pattern (default: *.ppm).")
+    p_sheet.set_defaults(func=cmd_sheet)
+
+    # 3. stats subcommand
+    p_stats = subparsers.add_parser("stats", help="Compute luma and black-frame stats for PPMs.")
+    p_stats.add_argument("dir", help="Directory containing PPM frames.")
+    p_stats.add_argument("--glob", default="*.ppm", help="Filename glob pattern (default: *.ppm).")
+    p_stats.set_defaults(func=cmd_stats)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except PPMError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
