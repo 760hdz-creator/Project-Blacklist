@@ -78,3 +78,44 @@ b0 b1 b3 + slots 0,1,4..7; 0x163B = b0 b1 b3 b4 + slots 0,4,5,7; 0x0B = b0 b1 b3
   scratch/rsx_shader_cache_v2 come from guest memory or from a host-side transform?).
 - Next step (needs a run, so for session B/C): log `00BE8BFC` arguments (start, count, values) with
   the current FP id at draw time and compare with the fold codes in out/shader_precompile/report.txt.
+
+## (1b) FP fold rule: the CGB parameter table (2026-11-28, third pass)
+
+Every CGB FP record (out/shaders/fp/<id>.cgb, ucode size = u16 at +0x08, ucode at +0x20) ends
+with a Cg parameter table at `0x20 + ucode_size`:
+
+- `+0x10`: u16 ?, u16 **nparams**, u16 ?; then nparams 8-byte records `(u16 name, u16 parent,
+  u16 res, u16 0)`. `name` = offset into the string pool (pool base = first byte before the
+  strings); `parent` = index of the enclosing struct param or 0xFFFF; `res` = 0x0400 + n for uniforms
+  (steps of 3), the texture unit for samplers, 0xFFFF for structs. The last record has no padding.
+- Then **embedded-constant lists** starting in the last record's 4th field: `(u16 id, u16 n,
+  n x u16 byte offset into the ucode)`. Each offset is the 16-byte inline constant after the
+  instruction that reads it. Ids `>= 0x100` belong to the **bool parameters** (names `b*`), in
+  parameter order (466/466 IFE programs: bool-param count == count of lists with id >= 0x100).
+- Then the string pool (param names).
+
+**Rule (high, 1574/1582 IFEs):** for an IFE at instruction k, take the last instruction j < k with
+SET_COND (word0 bit 8). If j reads an inline constant (the constant is instruction j+1) and that
+offset belongs to bool list i, the IFE is controlled by bool param i. No program has two IFEs on
+the same bool. The other 8 IFEs (programs 0182, 0205, 1233, 1234) test a computed value: real
+dynamic branches, always "keep".
+
+So the fold is a **static bool specialisation**: the game knows each bool parameter's value
+(material/pass state; the bool params are the D3D9 pixel-shader BOOL constants of the layer above)
+and removes the arm not taken. A fold code is the vector of the program's bool values, evaluated
+through each IFE's condition. Offline variant space: sum over programs of 2^(bools) = 1,194,176
+instead of sum 3^(IFEs) = 1.57e9; 163 programs have 1 bool, 174 have 2, the largest have 14-18.
+
+Checks against out/shader_precompile/report.txt fold hits (program: hit -> bools in IFE order):
+1356 `FTTF` = bWaves F, bBloom T, bPost T, bNoise F, and `FFFk` = bPost F, so the bNoise IFE (nested
+in bPost's if-arm, IFE 28..60 contains 31..51) disappears; 1242 `TTTF` = bUseSideFade T,
+bUseDepthFade T, bUseVolumetricEffect T, bUseAlphaClipPlane F; 0184 `T` = bAlphaTest T.
+All consistent; which constant value means T for a given IFE follows from the condition mask.
+
+Still unknown (**not needed for the precompiler**): which PPU code performs the cut. It can read
+these tables and cut by offset, with no opcode test, which explains the empty pattern scans.
+Next lead for a real ship set: `Default/Shaders/ps3/ShaderDefinitions.sdat` (decrypted copies in
+userdata/dev_hdd1/edat_cache, 88,948 bytes, header u32 0xDD = 221 definitions, records of
+(u32 id, u32 offset, u16 flags 0x0020/0x0400 ...), no strings). It may list the (shader, bool set)
+pairs the materials use.
+
