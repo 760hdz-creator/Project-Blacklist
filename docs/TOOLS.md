@@ -31,6 +31,8 @@ Tests: `.venv/Scripts/python -I scripts/run_tests.py` runs every `scripts/test_*
 | Tool | What it does |
 |---|---|
 | `scripts/run_secondary.py [--timeout S] [--log F] -- <exe> <args>` | Launch a windowed run on the second monitor. Only terminal B launches the game. |
+| `scripts/pad_driver.py encode "8:START,28:CROSS,30:DOWN+CROSS"` | Build (or `--decode`) a PAD_SCRIPT string from button names. |
+| `scripts/pad_driver.py run --log LOG --pad-file PAD --plan PLAN` | Drive menus closed-loop next to a running game (game started with PAD_FILE=PAD): plan steps `wait /RE/`, `press CROSS [hold N]`, `expect /RE/ within S`, `goto L if /RE/ seen within S`. Waits for each press to be admitted. Never starts or stops the game. |
 
 ## Run logs (stderr of ProjectBlacklist.exe, often 1-2 GB)
 
