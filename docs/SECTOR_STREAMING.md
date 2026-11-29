@@ -380,3 +380,15 @@ candidates have fl = 0x0C, 0x02, 0x2C, 0x8C, 0x09, 0x06; only one (fl 0x0F) has 
 byte is the low byte of the GPU visibility word, so the main-view bits 0-1 never arrive, which is
 consistent with the dropped POINTS pass plus the missing readback. Note: X = [Q] = R+0x30, so
 L = [R+0x44] = [X+0x14].
+
+**Pass identified (terminal E, Claude + Codex + Gemini cross-checked, scratch/ai/d588_answer.md).**
+- Branches to the skip label `0128E440`: D724 (+0xFC == 0), D73C (bit 36), D760 (`013B5178` != -1),
+  D8E0 (2D & mask == 0), E09C ((+0x2C & ~0x10) != 0), E1F4 (fl & 3 != 3). Nothing else gates L.
+- Writer of the words: VisibilityPass `01289F88` (and `0128AB78`). It binds RT J =
+  [[Q+0x38] + 4*frame] at `0128A3BC`/`A3CC` (the RT that `0128E468` maps), optionally Clear(0xF),
+  sets POINTSIZE 1.0, SetTexture(0, [Q+0x10]) (likely occluder depth), ZENABLE 0, VS id 0x46, PS id 0xD9.
+  Then `01289730` -> `00BDFCB0`(dev, POINTLIST, 0, [Q+0x90]) with streams [Q+0x30] (stride 0x10) and
+  [Q+0x34] (stride 0x30), then byte Q+0xD0 = 1. No blend or logic-op state is set: each word is the PS
+  output. State ids follow Xbox 360 D3DRS numbering.
+- Fix (live-draw): POINTS as D3D12 POINTLIST with 1-px points, plus a copy-back of the RT to guest
+  memory before the label `0128E468` waits on.
