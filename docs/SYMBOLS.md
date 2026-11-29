@@ -97,6 +97,16 @@ Address constants are tracked per function through `lis`/`addis`/`addi`/`addic`/
   and 14 event-wrapper slots (78 functions renamed). Only 325 natives carry names (UObject, AActor,
   UCanvas, APlayerController, ...); game-class natives are registered by index without names, so a
   fuller map would need the UnrealScript packages (function names + native indices) from the game data.
+  Probe (2026-11-28): the script packages live in `Default/UMDs/Blacklist.umd` (EPCK: `EPCK`, u32
+  version 0x20000, u32 total size, u32 17 = 128 KiB chunks, then back-to-back zlib streams from 0x1D;
+  the first stream is an index of hashed names). Inside: 95 little-endian UE2 packages (magic
+  `C1 83 2A 9E`, version 102, licensee 116). Name table at header NameOffset+4 (compact length, chars,
+  u32 flags); imports right after it (16-byte records: u32 class name, i32 outer, u32 object name, u32;
+  the last one 12 bytes); exports right after (compact class, compact super, i32 outer, u32 name =
+  u16 index + u16 instance number, u32 flags, u32, compact size, compact offset). Header table offsets
+  and export offsets do not match the bundle layout, so object data (iNative) is not located yet.
+  Only ~1,100 script functions exist in total (most game logic is native C++), so the expected gain
+  is a few dozen slot names. PEC-Main.ass holds only hashed names.
   Classes whose vtable has fewer than 20 slots are treated as mismatches and skipped.
 - Weak names (`near`, `vtable`, `_caller`) give location context, not identity.
 - SPU code is not covered. Only LLE PRX modules with an image in `out/prx/<mod>` are named.
