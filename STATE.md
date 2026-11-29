@@ -2,6 +2,25 @@
 
 Splinter Cell: Blacklist (PS3, BLUS31025 v01.00, FW 4.46) static recomp with ps3recomp. Repo started 2026-11-27.
 
+## SINGLE-TERMINAL RESUME (2026-11-29 ~6 PM; lanes A-E folded back into one session)
+One terminal now does everything (static analysis, builds, runs). The lane rules below are history.
+Read the "E handoff", "B handoff" and "C HANDOFF" blocks for detail. Order of work (user plan: playable
+first, 60 fps last):
+1. WAIT for the detached driver (scratch/handoff_driver.sh, exe = 739c591): no game run or relink until
+   out/m5/handoff_driver.log says "all done" (~8:20 PM).
+2. Stability verdict: out/m5/boots_lin/summary.txt (10 boots; b1 = gameplay, 0 aborts, 0 [lin-guard]).
+   Any "READ THROUGH DELETED" / "shared-slot" / "cleared stale" / "waited" line says which cause of the
+   pure-virtual abort fired (docs/SECTOR_STREAMING.md section 14, src/compat/lin_guard.cpp). 0 aborts in
+   10 = stability stage done; that also covers the untested early-stall LFQueue fixes (61a2c7a/b2d9130).
+3. Visual blocker: C's FP fixes turn the gameplay sandbag walls black; the fpab_* bisect frames
+   (out/m5/fpab_N) from the driver decide which fix (C HANDOFF block).
+4. Renderer queue (B handoff): float textures in decode_guest_texture (0x9B/0xBB RGBA32F 1x1/3x3 fails,
+   likely the exposure target; FP16 clamped through RGBA8), deferred visibility readback (7-10 fps from 3
+   sync flushes/frame), real D3D12 occlusion queries (ZPASS is a fake counter relative to CLEAR, f04947e).
+5. Input/gameplay check with PAD_SCRIPT/PAD_STICK (keyboard fallback has no right stick).
+   Saves already work (SC6_SAVE.SAV load+save), log floods are gone (PS3_VERBOSE gating).
+6. Then level transition, then 60 fps (~1 ms per draw renderer cost).
+
 ## Commit & push protocol (all terminals share ONE working tree; set 2026-11-29 on the user's request)
 - Commit your own files as soon as a step is verified (builds, or run-tested if it changes runtime behaviour).
   Stage by path (`git add <files>`), never `git add -A` / `git add .` (game-derived files and other
