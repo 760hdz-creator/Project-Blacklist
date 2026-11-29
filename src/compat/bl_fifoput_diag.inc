@@ -137,6 +137,8 @@ static void bl_fp_report(long long elapsed_ms)
     }
 }
 
+extern __declspec(thread) int bl_job_drew;   /* src/compat/job_diag.c */
+
 static void bl_fp_put(spu_context* ctx, uint32_t ea, uint32_t lsa, uint32_t size)
 {
     if (!size || size > 0x4000u) return;
@@ -146,6 +148,7 @@ static void bl_fp_put(spu_context* ctx, uint32_t ea, uint32_t lsa, uint32_t size
     bl_fp_scan(ctx->ls + base, size, c);
     if (bl_fp_in_win(ea)) {
         const int s = bl_fp_slot(ctx->image_id);
+        if (c[0] + c[1] + c[2] + c[3]) bl_job_drew = 1;   /* BLACKLIST_DIAG_EDGECULL (job_diag.c) */
         __sync_fetch_and_add(&bl_fp_img[s].puts, 1);
         __sync_fetch_and_add(&bl_fp_img[s].bytes, (long long)size);
         __sync_fetch_and_add(&bl_fp_img[s].be, c[0]);

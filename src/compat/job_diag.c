@@ -69,9 +69,66 @@ static void ls_dump(const spu_context* c, const char* tag, uint32_t a, uint32_t 
     }
 }
 
+/*
+ * BLACKLIST_DIAG_EDGECULL=<seconds> (with BLACKLIST_DIAG_FIFOPUT=1; "1" = 420 s, past the
+ * prologue into gameplay): for Edge geometry jobs (binary 70688 B) that end after <seconds>,
+ * dump the first 8 that PUT no draw into the FIFO ("culled") and the first 8 that did ("drew"):
+ * the descriptor copy the job ran with, then the guest bytes of each input DMA and cache
+ * element (EdgeGeomViewportInfo, matrices, ...; up to 0x200 bytes each). bl_job_drew is set by
+ * the FIFOPUT scan (src/compat/bl_fifoput_diag.inc) when a draw header goes into the window.
+ * Diff the two sets: near-camera meshes culled = wrong viewport/scissor/matrix inputs.
+ */
+#include <windows.h>
+
+__declspec(thread) int bl_job_drew;
+
+static void edgecull_post(const spu_context* c, uint32_t size_bin)
+{
+    static long secs = -2;
+    static ULONGLONG t0;
+    static volatile LONG n_cull, n_drew;
+    const int drew = bl_job_drew;
+    bl_job_drew = 0;
+    if (secs == -2) {
+        const char* e = getenv("BLACKLIST_DIAG_EDGECULL");
+        secs = (e && *e && strcmp(e, "0")) ? (atol(e) == 1 ? 420 : atol(e)) : -1;
+        t0 = GetTickCount64();
+        if (secs >= 0) fprintf(stderr, "[edgecull] dumping Edge jobs (70688 B) after %ld s\n", secs);
+    }
+    if (secs < 0 || size_bin != 70688u) return;
+    if (GetTickCount64() - t0 < (ULONGLONG)secs * 1000ull) return;
+    volatile LONG* n = drew ? &n_drew : &n_cull;
+    const LONG k = InterlockedIncrement(n);
+    if (k > 8) return;
+    const uint32_t desc = 0x3FC00;              /* spurs_job.c: descriptor copy at LS_SIZE - 0x400 */
+    fprintf(stderr, "[edgecull] %s #%ld guest desc 0x%08X\n", drew ? "drew" : "culled", (long)k,
+            lsw(c, 0x3FBC0 + 0x2C));
+    for (uint32_t o = 0; o < 0x100; o += 32) {
+        fprintf(stderr, "[edgecull]   desc+%03X:", o);
+        for (uint32_t q = 0; q < 32; q += 4) fprintf(stderr, " %08X", lsw(c, desc + o + q));
+        fprintf(stderr, "\n");
+    }
+    const uint32_t n_dma = (lsw(c, desc + 0x08) & 0xFFFFu) / 8u;   /* sizeDmaList (be u16 at +0x0A) */
+    const uint32_t n_cache = lsw(c, desc + 0x24) / 8u;
+    for (uint32_t i = 0; i < n_dma + n_cache && i < 16; i++) {
+        const uint32_t e = desc + 0x30 + i * 8u;
+        const uint32_t sz = lsw(c, e) & 0x7FFFu, ea = lsw(c, e + 4);
+        fprintf(stderr, "[edgecull]   %s%u ea=0x%08X size=0x%X\n", i < n_dma ? "in" : "cache",
+                i < n_dma ? i : i - n_dma, ea, sz);
+        if (!ea || !sz) continue;
+        for (uint32_t o = 0; o < sz && o < 0x200; o += 32) {
+            fprintf(stderr, "[edgecull]     +%03X:", o);
+            for (uint32_t q = 0; q < 32 && o + q < sz; q += 4) fprintf(stderr, " %08X", be32(ea + o + q));
+            fprintf(stderr, "\n");
+        }
+    }
+    fflush(stderr);
+}
+
 void bl_job_post(const spu_context* c, uint32_t size_bin)
 {
     { extern void bl_job_prof_done(uint32_t); bl_job_prof_done(size_bin); }
+    edgecull_post(c, size_bin);
     static long want = -1;
     static int shown = 0;
     if (want < 0) { const char* e = getenv("BLACKLIST_DIAG_JOBSTOP"); want = e ? atol(e) : 0; }
