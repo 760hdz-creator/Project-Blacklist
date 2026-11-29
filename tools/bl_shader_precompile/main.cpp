@@ -108,6 +108,7 @@ struct Program {
     uint32_t vp_input_mask = 0xFFFF; int vp_input_exact = 0;
     uint32_t vp_txl_mask = 0; int vp_branch_bits_used = 0; int vp_branch_base_sensitive = 0;
     int vp_branch_bits_relevant = 0;
+    int fp_ife_count = 0;
     uint32_t fp_units = 0; uint32_t fp_ctrl_guess = 0; uint8_t fp_hdr[0x20] = {};
     std::vector<Variant> variants;
     // results
@@ -296,6 +297,118 @@ void build_fp(Program& p) {
                 v.label = b;
                 v.base = base;
                 p.variants.push_back(std::move(v));
+            }
+        }
+    }
+
+    // STATIC-BRANCH FOLD (docs/AOT_SHADERS_PRECOMPILE.md, group 1). The
+    // running game's FP microcode lacks IFE instructions the archive has: it
+    // folds static branches. Model: for each IFE pick an outcome; "true"
+    // deletes the IFE and its else arm, "false" deletes the IFE and its if arm
+    // (an inline constant slot goes with its instruction). Branch addresses of
+    // the remaining IFE/LOOP/REP (SRC1/SRC2 [0:30], byte offset / 4) are
+    // relocated. Every combination is tried for k <= 5 IFEs, otherwise each
+    // IFE alone plus all-true and all-false; at ctrl = guess, cube {0, 0x200},
+    // alpha off and GEQUAL.
+    struct Ins { uint32_t off, len, w[4]; };
+    std::vector<Ins> ins;
+    for (uint32_t off = 0; off + 16 <= size;) {
+        Ins i = {off, 16, {}};
+        for (int k = 0; k < 4; k++) i.w[k] = rsx_fp_read_word(&p.ucode[off + 4 * k]);
+        if ((i.w[1] & 3) == 2 || (i.w[2] & 3) == 2 || (i.w[3] & 3) == 2) i.len = 32;
+        ins.push_back(i);
+        off += i.len;
+        if (i.w[0] & 1) break;
+    }
+    auto is_flow = [](const Ins& i, uint32_t op) { return (i.w[2] >> 31) && ((i.w[0] >> 24) & 0x3F) == op; };
+    std::vector<size_t> ifes;
+    for (size_t n = 0; n < ins.size(); n++) if (is_flow(ins[n], 0x02)) ifes.push_back(n);
+    p.fp_ife_count = (int)ifes.size();
+    auto put = [](uint8_t* q, uint32_t w) {  // inverse of rsx_fp_read_word
+        const uint32_t be = (w << 16) | (w >> 16);
+        q[0] = (uint8_t)(be >> 24); q[1] = (uint8_t)(be >> 16); q[2] = (uint8_t)(be >> 8); q[3] = (uint8_t)be;
+    };
+    // outcome[j]: 0 keep, 1 true, 2 false for IFE j. Returns empty on failure.
+    auto fold_ucode = [&](const std::vector<int>& outcome) -> std::vector<uint8_t> {
+        std::vector<char> drop(ins.size(), 0);
+        for (size_t j = 0; j < ifes.size(); j++) {
+            if (!outcome[j] || drop[ifes[j]]) continue;
+            const Ins& f = ins[ifes[j]];
+            const uint32_t end_at = (f.w[3] & 0x7FFFFFFFu) << 2, e = (f.w[2] & 0x7FFFFFFFu) << 2;
+            const uint32_t else_at = e && e < end_at ? e : end_at;
+            if (end_at <= f.off) return {};
+            drop[ifes[j]] = 1;
+            for (size_t n = 0; n < ins.size(); n++) {
+                const uint32_t o = ins[n].off;
+                if (outcome[j] == 1 ? (o >= else_at && o < end_at) : (o > f.off && o < else_at)) drop[n] = 1;
+            }
+        }
+        if (drop.back()) return {};  // never fold away the END instruction
+        std::map<uint32_t, uint32_t> remap;  // old byte offset -> new
+        uint32_t no = 0;
+        for (size_t n = 0; n < ins.size(); n++) { remap[ins[n].off] = no; if (!drop[n]) no += ins[n].len; }
+        remap[size] = no;
+        auto rel = [&](uint32_t field) -> uint32_t {
+            const uint32_t old = (field & 0x7FFFFFFFu) << 2;
+            auto it = remap.lower_bound(old);
+            const uint32_t nw = it == remap.end() ? no : it->second;
+            return (field & 0x80000000u) | (nw >> 2);
+        };
+        std::vector<uint8_t> u;
+        for (size_t n = 0; n < ins.size(); n++) {
+            if (drop[n]) continue;
+            Ins i = ins[n];
+            if (is_flow(i, 0x02)) { i.w[2] = rel(i.w[2]); i.w[3] = rel(i.w[3]); }
+            else if (is_flow(i, 0x03) || is_flow(i, 0x04)) i.w[3] = rel(i.w[3]);
+            const size_t at = u.size();
+            u.resize(at + i.len);
+            for (int k = 0; k < 4; k++) put(&u[at + 4 * k], i.w[k]);
+            if (i.len == 32) memcpy(&u[at + 16], &p.ucode[i.off + 16], 16);
+        }
+        return u;
+    };
+    if (!ifes.empty()) {
+        std::vector<std::vector<int>> combos;
+        const size_t k = ifes.size();
+        if (k <= 5) {
+            uint32_t total = 1; for (size_t j = 0; j < k; j++) total *= 3;
+            for (uint32_t c = 1; c < total; c++) {
+                std::vector<int> o(k);
+                uint32_t x = c;
+                for (size_t j = 0; j < k; j++) { o[j] = x % 3; x /= 3; }
+                combos.push_back(o);
+            }
+        } else {
+            for (size_t j = 0; j < k; j++)
+                for (int v : {1, 2}) { std::vector<int> o(k, 0); o[j] = v; combos.push_back(o); }
+            combos.push_back(std::vector<int>(k, 1));
+            combos.push_back(std::vector<int>(k, 2));
+        }
+        std::set<std::vector<uint8_t>> useen;
+        std::set<std::string> pseen;
+        for (auto& o : combos) {
+            Program q = p;
+            q.variants.clear();
+            q.ucode = fold_ucode(o);
+            if (q.ucode.empty() || !useen.insert(q.ucode).second) continue;
+            q.ucode.resize(q.ucode.size() + 16, 0);  // slack: size check reads ahead
+            q.instrs = (int)((q.ucode.size() - 16) / 16);
+            std::string code;
+            for (size_t j = 0; j < k; j++) code += "kTF"[o[j]];
+            for (uint32_t cube : {0u, 0x200u}) {
+                int rc = 0;
+                const std::string text = fp_decompile(q, p.fp_ctrl_guess, cube, &rc);
+                if (rc <= 0) continue;
+                for (int af : {-1, 0x206}) {
+                    Variant v;
+                    v.hlsl = fp_patch(text, cube, af, &rc);
+                    if (rc <= 0 || !pseen.insert(v.hlsl).second) continue;
+                    char b[160];
+                    snprintf(b, sizeof b, "fold %s ctrl=0x%02X cube=0x%X alpha=%s", code.c_str(),
+                             p.fp_ctrl_guess, cube, af < 0 ? "off" : "0x206");
+                    v.label = b;
+                    p.variants.push_back(std::move(v));
+                }
             }
         }
     }
@@ -490,6 +603,7 @@ int main(int argc, char** argv) {
     int vp_txl = 0, vp_bb = 0, vp_base_sens = 0, vp_inexact = 0;
     std::map<int, int> vp_relbits_hist;
     std::map<uint32_t, int> fp_ctrl_guess_hist;
+    int fp_with_ife = 0, fp_ife_total = 0;
     int ctrl_guess_agree = 0, ctrl_guess_disagree = 0;
     std::vector<std::string> ctrl_disagree_examples;
     for (auto& p : progs) {
@@ -520,6 +634,8 @@ int main(int argc, char** argv) {
             vp_inexact += !p.vp_input_exact;
         } else {
             fp_ctrl_guess_hist[p.fp_ctrl_guess]++;
+            fp_with_ife += p.fp_ife_count > 0;
+            fp_ife_total += p.fp_ife_count;
             for (auto& h : p.hits) {
                 unsigned ctrl = 0;
                 sscanf(h.c_str(), "ctrl=0x%X", &ctrl);
@@ -565,13 +681,15 @@ int main(int argc, char** argv) {
     line("matched variant labels (program count):");
     for (auto& kv : hit_labels) line("  %5d  %s", kv.second, kv.first.c_str());
     line("");
-    line("FP SHADER_CONTROL guess from CGB header (+0x0E&0x40 | +0x1B&0x0E): agrees with %d ref hits, disagrees with %d",
+    line("FP SHADER_CONTROL guess from CGB header (+0x1B & 0x0E, 0x40 clear): agrees with %d ref hits, disagrees with %d",
          ctrl_guess_agree, ctrl_guess_disagree);
     for (auto& kv : fp_ctrl_guess_hist) line("  guess 0x%02X: %d programs", kv.first, kv.second);
     for (auto& s : ctrl_disagree_examples) line("  disagree: %s", s.c_str());
     line("");
     line("VP: %d use TXL (vertex textures), %d use BRB/CLB branch bits, %d change text with the load slot (absolute branches), %d inexact input analysis",
          vp_txl, vp_bb, vp_base_sens, vp_inexact);
+    line("FP: %d programs contain IFE (%d IFE instructions); fold variants are labelled 'fold' (k keep, T true, F false per IFE)",
+         fp_with_ife, fp_ife_total);
     for (auto& kv : vp_relbits_hist) line("  %d programs depend on %d branch bits", kv.second, kv.first);
     line("");
     line("ref files with no offline match (%zu):", ref_unmatched.size());
