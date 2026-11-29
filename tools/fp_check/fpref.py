@@ -546,7 +546,7 @@ def make_inputs(rng, ncase):
                 v.append([f32(rng.uniform(-0.25, 1.25)) for _ in range(4)])
             elif k == 2:   # fog
                 v.append([f32(rng.uniform(-2, 2)) for _ in range(4)])
-            elif k < 10:   # tc0..tc7: in (0,1) away from texel edges, w near 1 for TXP
+            elif k < 11:   # tc0..tc7 (k = 3..10): in (0,1) away from texel edges, w near 1 for TXP
                 tcv = [f32((rng.randrange(4) + rng.uniform(0.2, 0.8)) / 4.0) for _ in range(2)]
                 tcv += [f32(rng.uniform(-3, 3)), f32(rng.uniform(0.9, 1.1))]
                 v.append(tcv)
@@ -801,6 +801,20 @@ def split_insns(b: bytes):
     return out
 
 
+def randomise_constants(ucode: bytes, rng) -> bytes:
+    """Replace every inline constant with random values. Shipped ucode carries zero
+    placeholders (the game patches buffered constants at run time), which makes most
+    programs degenerate (RSQ(0) * 0 ...). Both sides read constants from the ucode."""
+    out = bytearray()
+    for raw in split_insns(ucode):
+        if len(raw) == 32:
+            k = [f32(rng.choice((rng.uniform(-2, 2), rng.uniform(0.05, 1.5), float(rng.randint(-2, 3)))))
+                 for _ in range(4)]
+            raw = raw[:16] + b"".join(write_word(bits32(x)) for x in k)
+        out += raw
+    return bytes(out)
+
+
 def truncations(ucode: bytes):
     """For each instruction k: program = insns[0..k] (END cleared) + MOV r0 <- dest(k), END."""
     raws = split_insns(ucode)
@@ -813,8 +827,13 @@ def truncations(ucode: bytes):
             w0 = read_word(bytes(r), 0) & ~1
             r[0:4] = write_word(w0)
             body += bytes(r)
+        unpack = {"PK2": 0x25, "PKB": 0x28, "PK4": 0x14, "PK16": 0x2A}.get(ins.name)
         if ins.no_dest or ins.name in ("KIL", "NOP", "FENCT", "FENCB"):
             mov = enc_insn(0x01, dreg=0, s0=enc_src(0, 0), end=1)          # just r0 as it is
+        elif unpack:
+            # a packed word can be a float denormal / NaN pattern: compare it unpacked,
+            # so lost bits show up at the PK step instead of at a later consumer
+            mov = enc_insn(unpack, dreg=0, s0=enc_src(0, ins.dreg, fp16=ins.dfp16), end=1)
         else:
             mov = enc_insn(0x01, dreg=0, s0=enc_src(0, ins.dreg, fp16=ins.dfp16), end=1)
         out.append(body + mov)
@@ -852,6 +871,7 @@ def main():
     c = sub.add_parser("corpus"); c.add_argument("--out", required=True); c.add_argument("--dir", default="out/shaders/fp")
     c.add_argument("--list", help="file with ucode basenames to include, one per line")
     c.add_argument("--cases", type=int, default=32); c.add_argument("--seed", type=int, default=1)
+    c.add_argument("--zero-constants", action="store_true", help="keep the shipped (zero) inline constants")
     k = sub.add_parser("check"); k.add_argument("dir"); k.add_argument("--limit", type=int, default=40)
     k.add_argument("--no-alias", action="store_true", help="model r/h as separate files (the backend's model)")
     dcd = sub.add_parser("decode"); dcd.add_argument("file")
@@ -886,12 +906,16 @@ def main():
             # Without a .cgb fall back to: r0 export unless the program only writes h0.
             cgb = os.path.join(a.dir, n + ".cgb")
             if os.path.exists(cgb) and os.path.getsize(cgb) > 0x1B:
-                ctrl = open(cgb, "rb").read()[0x1B]
+                # the runtime / bl_shader_precompile (140/140 byte-identical) use only the
+                # depth-export bits from the record; 0x40 is never set in this corpus
+                ctrl = open(cgb, "rb").read()[0x1B] & 0x4E
             else:
                 prog, _ = decode(b)
                 w_r0 = any(not i.no_dest and not i.dfp16 and i.dreg == 0 for i in prog)
                 w_h0 = any(not i.no_dest and i.dfp16 and i.dreg == 0 for i in prog)
                 ctrl = 0x00 if (w_h0 and not w_r0) else 0x40
+            if not a.zero_constants:
+                b = randomise_constants(b, rng)
             progs.append({"ctrl": ctrl, "ucode": b, "desc": n})
         write_job(os.path.join(a.out, "job.bin"), progs, make_textures(rng), make_inputs(rng, a.cases))
         with open(os.path.join(a.out, "meta.txt"), "w", encoding="utf-8") as fh:
