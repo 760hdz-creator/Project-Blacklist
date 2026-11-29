@@ -413,3 +413,21 @@ parameters: sHOM, bNormalVis, _depth_factor_precise.
 Proof of the missing readback: a real word always has low byte >= 0xE0, and none of fb_run80's near
 fl values do. Post-fix check: fl & 0xE0 == 0xE0 for every candidate. `0128AB78` is a different
 pass (light, VP 587 / FP 1874, 4 MRT).
+
+## 14. Pure-virtual abort on the LoadingFiber: lin reader lifetime (terminal A, 2026-11-29)
+The fb_run50/fb_run77 abort (section 11) calls vtable slot 3 of the current "lin" reader. The
+reader object belongs to the UE3 linear-load stack object L (strings "directlin", "lindebug"),
+managed by `012F2E68` (r3 = L, r4 = name: push if non-NULL, pop if NULL; r5 = cache flag,
+r6 = reader). L layout (8 slots): +0x2C[d] file, +0x50[d] u64 time, +0x90[d] name,
++0xF0[d] reader, +0x110[d] position, +0x130[d] refcount, +0x150 depth, +0x154/+0x158 cached
+file/reader, +0x15C in-flight IO count (`012F3A18`, atomic inc/dec). Readers: archive vf5
+`012F3CBC` and `012F3B0C` (both `012F1B24`). Vtable at 0x01BBEA54 (near "SparseFile").
+The pop with refcount 1 and [file+0x44] == 0 deletes the reader (vt slot 1, `012F2FC8`) and
+closes the file, and only then spins on +0x15C. The cache is never cleared. Candidates:
+(a) the deleted reader is still cached and the next cached push (`012F3188`/`31AC`) reinstalls
+it; (b) IO in flight on another thread; (c) a cached push shares one reader between slots d and
+d+1, so popping d+1 deletes the reader slot d reads next.
+`src/compat/lin_guard.cpp` (default on, BLACKLIST_LIN_GUARD=0 = off) wraps all three vtable
+targets: bounded 1500 ms wait on +0x15C before a deleting pop, clears a stale cache after it,
+logs `shared-slot` and `READ THROUGH DELETED READER` with every slot. BLACKLIST_LIN_LOG=1 traces
+push/pop. Needs about 10 boots to see which candidate fires.
