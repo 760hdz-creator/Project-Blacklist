@@ -175,7 +175,28 @@ static void props_census(uint32_t R, unsigned t, const char* ph)
             ph, t, R, X, S, rdf(S + 0x204), rdf(S + 0x2AC), rdf(S + 0x2B0), guest_ok(S + 0x2A9, 1) ? vm_base[S + 0x2A9] : 0xFF,
             alt ? "(view)" : "", cx, cy, cz, rdf(view + 0x150), rdf(view + 0x154), rdf(view + 0x158),
             [&] { const uint32_t p = rd32(X + 0x14); return p && p != 0xDEADDEADu && guest_ok(p + 4, 1) ? vm_base[p + 4] : 0xFFu; }());
-    const uint32_t L = rd32(R + 0x44);
+    /* Occlusion-query table read by 0129020C (Q = R+0x54E8): group [Q+0x70] + 16*[[X+0x14]+0]
+     * (+0 first entry, +8 count); entries [Q+0x80] + 0x14*i: +0 prop, +4 type, +8 query, +0xC skip.
+     * Query +8 begin / +0xC end report index (-1 = none); MAIN record value at IO 0x0E000000+16*idx+8
+     * = EA 0x10000000+16*idx+8 (MapEaIoAddress ea 0x10000000 io 0x0E000000). */
+    {
+        const uint32_t Q = R + 0x54E8, tx = rd32(X + 0x14);
+        const uint32_t gi = tx && tx != 0xDEADDEADu ? rd32(tx) : 0xDEADDEADu;
+        const uint32_t grp = gi < 0x10000 ? rd32(Q + 0x70) + gi * 16 : 0;
+        const uint32_t first = grp ? rd32(grp) : 0, cnt = grp ? rd32(grp + 8) : 0;
+        fprintf(stderr, "[diag-props]   queries group=%u first=%u count=%d\n", gi, first, (int)cnt);
+        const uint32_t ents = rd32(Q + 0x80);
+        for (uint32_t i = 0; grp && (int)cnt > 0 && cnt < 100000 && i < cnt && i < 4; i++) {
+            const uint32_t e = ents + (first + i) * 0x14, p = rd32(e), q = rd32(e + 8);
+            const uint32_t b = q ? rd32(q + 8) : 0xFFFFFFFFu, en = q ? rd32(q + 0xC) : 0xFFFFFFFFu;
+            auto val = [](uint32_t idx) { return idx < 0x10000 ? rd32(0x10000000u + idx * 16 + 8) : 0xFFFFFFFFu; };
+            const float dx = rdf(p + 0xD0) - cx, dy = rdf(p + 0xD4) - cy, dz = rdf(p + 0xD8) - cz;
+            fprintf(stderr, "[diag-props]   query[%u] prop=0x%08X d=%.0f flags2C=0x%02X type=%u skip=%u q=0x%08X begin=%d(0x%X) end=%d(0x%X) cnt3FC=0x%X\n",
+                    i, p, sqrtf(dx * dx + dy * dy + dz * dz), guest_ok(p + 0x2C, 1) ? vm_base[p + 0x2C] : 0xFF,
+                    rd32(e + 4), guest_ok(e + 0xC, 1) ? vm_base[e + 0xC] : 0xFF, q, (int)b, val(b), (int)en, val(en),
+                    rd32(p + 0x3FC));
+        }
+    }    const uint32_t L = rd32(R + 0x44);
     if (!L || L == 0xDEADDEADu) return;
     const uint32_t arr = rd32(L + 0x34);
     int n = (int)rd32(L + 0x38);
@@ -191,8 +212,10 @@ static void props_census(uint32_t R, unsigned t, const char* ph)
         int b = 0; while (d >= edge[b]) b++;
         hist[b]++;
         if (vm_base[p + 0x14A] == 0) fade0++; else if (vm_base[p + 0x14A] == 0xFF) fadefull++;
-        int k = nn < 6 ? nn++ : 5;
-        if (k == 5 && nn == 6 && d >= nr[5].d) continue;
+        int k;
+        if (nn < 6) k = nn++;
+        else if (d < nr[5].d) k = 5;
+        else continue;
         nr[k] = { d, p };
         for (; k > 0 && nr[k].d < nr[k - 1].d; k--) { Near tmp = nr[k]; nr[k] = nr[k - 1]; nr[k - 1] = tmp; }
     }

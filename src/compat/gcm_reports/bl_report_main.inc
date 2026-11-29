@@ -50,8 +50,20 @@ static u32 bl_main_report_ea(u32 index)
     return gcm_io2ea(0x0E000000u + index * 16u);
 }
 
+/* Logs the first 8 reads of zcull records (idx 10001/10002 = offsets 0x27110/0x27120) and,
+ * separately, the first 16 reads of every other index (occlusion / profiler queries); then a
+ * tally (all MAIN reads, how many returned 0, lowest/highest other index) every 16384 reads. */
 static void bl_main_report_log(const char* what, u32 index, u32 ea, u32 v)
 {
-    static int n = 0;
-    if (n < 8) { n++; printf("[gcm-report] %s(idx %u, MAIN) ea=0x%08X -> 0x%X\n", what, index, ea, v); }
+    static int nz = 0, no = 0;
+    static unsigned long total = 0, zero = 0, other = 0, other_zero = 0;
+    static u32 lo = 0xFFFFFFFFu, hi = 0;
+    const int zc = index == 10001u || index == 10002u;
+    total++; if (!v) zero++;
+    if (!zc) { other++; if (!v) other_zero++; if (index < lo) lo = index; if (index > hi) hi = index; }
+    if (zc ? nz++ < 8 : no++ < 16)
+        printf("[gcm-report] %s(idx %u, MAIN) ea=0x%08X -> 0x%X\n", what, index, ea, v);
+    if ((total & 16383u) == 0)
+        printf("[gcm-report] tally: %lu MAIN reads, %lu zero; non-zcull %lu (%lu zero), idx %u..%u\n",
+               total, zero, other, other_zero, other ? lo : 0u, hi);
 }
