@@ -392,3 +392,17 @@ L = [R+0x44] = [X+0x14].
   output. State ids follow Xbox 360 D3DRS numbering.
 - Fix (live-draw): POINTS as D3D12 POINTLIST with 1-px points, plus a copy-back of the RT to guest
   memory before the label `0128E468` waits on.
+
+**Visibility shaders (terminal E, scratch/ai/vis_shader.md).** VS 0x46 = VP 585 (6CB7E156D37C269C),
+PS 0xD9 = FP 1872 (F0A70144CA9DAD4A); the ids index ShaderDefinitions.sdat (221 definitions). CGB
+parameters: sHOM, bNormalVis, _depth_factor_precise.
+- VP: each point lands on its own pixel (gViewportOffset + pos). It outputs the object's bbox in HOM
+  UV, its min-corner depth, and the cull terms.
+- FP: about 14 taps of sHOM ([Q+0x10], depth stored as RGB8 = R/256 + G/65536), take the max Hmax;
+  visible = objZmin <= Hmax.
+- Output byte: bit0 = in view (clip planes, screen cull, cull group), bit1 = not occluded
+  (with bNormalVis), bit2 = (bit0 && camera near) || W, bit3 = W (camera inside radius), bit4 = size
+  class, bits 5-7 = always 1.
+Proof of the missing readback: a real word always has low byte >= 0xE0, and none of fb_run80's near
+fl values do. Post-fix check: fl & 0xE0 == 0xE0 for every candidate. `0128AB78` is a different
+pass (light, VP 587 / FP 1874, 4 MRT).
