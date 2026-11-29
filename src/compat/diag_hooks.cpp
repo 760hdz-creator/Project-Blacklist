@@ -133,6 +133,11 @@ static DWORD WINAPI stream_diag_thread(void*)
         const uint32_t gmm = rd32(0x020033EC);
         const uint32_t alc = rd32(0x021F1D24);
         const uint32_t v_hi = alc && alc != 0xDEADDEADu ? rd32(alc + 0x14) : 0, v_lo = rd32(0x021F1D08);
+        /* Terminal A: sublevel post-load state machine (ProcessPostAsyncLevelLoading 014D3BD0) state
+         * [0x023F56F0] 0..12 (7 = waits for LoadingFiber done [0x02321EDC] != 0), fiber sub-state
+         * [0x02321EF0] 0..3, LoadingFiber context [0x02003DB0]. */
+        fprintf(stderr, "[diag-postload] t=%u state=%u fiber_done=0x%X fiber_sub=%u fiber_ctx=0x%08X\n", t,
+                rd32(0x023F56F0), rd32(0x02321EDC), rd32(0x02321EF0), rd32(0x02003DB0));
         if (!st || st == 0xDEADDEADu) { if (t % 30 == 0) fprintf(stderr, "[diag-stream] t=%u no stream object yet\n", t); continue; }
         fprintf(stderr, "[diag-stream] t=%u used=0x%08X budget=0x%08X a4=0x%08X gmm_free=0x%08X v=0x%08X (hi 0x%08X lo 0x%08X)\n",
                 t, rd32(st + 0x98), rd32(st + 0x9C), rd32(st + 0xA4),

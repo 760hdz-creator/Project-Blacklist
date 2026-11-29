@@ -715,6 +715,15 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     BUT THE NEAR WORLD IS STILL BLACK (lower half 5.2-5.5, only grass at lower right; frame 14400 195 draws). So
     TexStreamThread = texture mip streaming; its thrash was real but is NOT the cause of the missing near world.
     Keep the patch opt-in (real hardware would thrash the same way only if its gmm count is also this low: open).
+    Use BLACKLIST_STREAM_BUDGET=1 in later runs anyway: it removes ~3.3 GB of re-reads per run (timing noise).
+  - [terminal B] fb_run73 (budget patch ON, [prim-drop] log in patched rsx_live_draw.c, [diag-postload] sampler):
+    1. live-draw "drop prim" (~3.6/frame in gameplay, 0 in menus) are ALL POINTS (prim 1, ~650 verts, from frame
+       1440): point-sprite particles (rain), not the ground. rsx_vertex_topology_plan takes only TRIANGLES/TRI_STRIP/
+       TRI_FAN/QUADS -> points/lines/QUAD_STRIP/POLYGON are dropped (renderer gap, low priority).
+    2. Sublevel post-load (terminal A: ProcessPostAsyncLevelLoading 014D3BD0, state [0x023F56F0], LoadingFiber done
+       [0x02321EDC], sub-state [0x02321EF0], ctx [0x02003DB0]): 0/done 0 (6 s) -> 0/done 1 ctx 0x11408E50 (39 s) ->
+       4/done 0/sub 1 (6 s) -> idle 0/done 1 for the rest. The machine completes; sublevels attach. Not the bug.
+    Next lane (terminal A, static): per-mesh visibility (ZoneVisibility 0125B760 / CellVisibility 0125ADDC).
   - USER REPORT 2026-11-28: the cutscene STUTTERS (seen live on the 2nd monitor). Suspects: log spam
     (~1.6M stderr lines/run), PPM dumps, interpreted SPU code. Check with a clean run (no diag env) after the stall.
   - [session A] FRAME PACING (2026-11-28): src/compat/frametime.cpp, BLACKLIST_FRAMETIME="from,to" polls

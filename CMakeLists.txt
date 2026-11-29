@@ -153,6 +153,14 @@ bl_patch_upstream(libs/video/cellGcmSys.c
 set(LD_COMPAT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/compat/live_draw")
 bl_patch_upstream(libs/video/rsx_live_draw.c
     REPLACE
+        # Terminal B: which primitives rsx_vertex_topology_plan rejects (it takes only TRIANGLES/STRIP/FAN/
+        # QUADS; ~3.6 draws/frame drop in gameplay, 0 in menus). Per-prim count, first 4 of each logged.
+        "        g_ld_stats.group_drop_primitive++@SEMI@"
+        "        g_ld_stats.group_drop_primitive++@SEMI@
+        {   static unsigned bl_pdrop[16]@SEMI@ const unsigned p = (unsigned)prim & 15u@SEMI@
+            if (++bl_pdrop[p] <= 4u || !(bl_pdrop[p] & (bl_pdrop[p] - 1u)))
+                fprintf(stderr, \"[prim-drop] prim %u verts %u frame %u (count for this prim %u)\\n\",
+                        (unsigned)prim, (unsigned)dc.n_verts, (unsigned)g_ld_frames, bl_pdrop[p])@SEMI@ }"
         "#define MAX_SURFACES     64"
         "#define MAX_SURFACES     1024  /* Project Blacklist: was 64, table filled before gameplay (256 too) */"
         "      if (PS3_LOG_FIRST(new_logs, 24))"
