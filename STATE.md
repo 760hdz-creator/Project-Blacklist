@@ -426,6 +426,13 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     the game stalled at frame 11968. RULE: no function splits in images whose code loops across the
     split (fall-through to a split becomes a nested host call). EXTRA_LIFT_ARGS is empty again; the
     6 overlays stay. NEXT: cc_run4 (overlays on, no splits): recursion? fps? Then BLACKLIST_JQ_OVERLAY=0 A/B.
+  - GAMEPLAY FPS FIXED (cc_run4, 2026-11-28, build 8:41 PM = 3191f22 tree): with the 6 JQ job overlays
+    lifted (no splits) gameplay runs 37.7-40.7 fps (watchdog 600 s frame 23296, 880 s frame 33856; dump
+    times 39.4 fps late) vs 8.7 fps with BLACKLIST_JQ_OVERLAY=0 (session B's fb_run53, same build) =
+    ~4.5x. No "[spu-depth]" recursion, no FATAL. SPU interpreter 4-5M steps/s left. Render tid 11 now
+    waits ~37% on RSX label 252 (lr 0x00BDE8D8): the GPU side (FIFO drain / live-draw) is the next limit.
+    The world below the horizon now shows faintly (out/m5/cc_ld4/frame_034560: runway, structures)
+    instead of pure black; still far too dark (lighting composite, see session B's fb_run53 note).
   - TOOLS (2026-11-28): scripts/run_report.py <log> [--frames DIR] = one-page run summary (fps per
     watchdog mark, stalls, resyncs, lwmutex/fiber state, pad, busy [PROF] threads, live-draw drops,
     render-target sizes, last-frame brightness whole/lower half). scripts/shader_extract.py = AOT
@@ -458,6 +465,20 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     + non-black count) to see which target holds the world and where it is lost.
     fb_run50 aborted at 47 s ("FATAL: stuck calling 0x72B73162", tid 6): a build linked while
     src/gen/spujob was being regenerated (mixed tree); lift_spujob.py now swaps a finished .new dir in.
+  - [session B] fb_run53 (BLACKLIST_JQ_OVERLAY=0, LD_SURF_DUMP=out/m5/surf_fb_run53 at frame 15500,
+    1024 PPMs + "[surf-dump] slot=N loc:off WxH nonblack= draw_gen= clear_gen=" lines): THE WORLD IS
+    DRAWN. 1137x640 targets at 0x0CFB0000 / 0CFB2400 / 0CFB3800 / 0CFB4C00 / 0CFB7400 / 0CFB8800
+    (slots 28, 26, 27, 43, 149, 150; offsets 0x1400 = one 1280x4 B row apart, i.e. MRT planes / overlapping
+    views of one buffer). Slot 150 = G-buffer-like (structure, railings, vehicle shapes in white/black),
+    slot 26 = cyan fill + horizon objects, slot 28/43 = lit scene: sky fine, below the horizon ~black.
+    So the LIGHTING/COMPOSITE pass does not see the G-buffer. MRT is supported in live draw (B..D via
+    ld_rt_count, line ~7476). Texture decodefail (7538) are small LUTs (fmt 0x81 32x32, 0x95 128x1, 0xBB
+    3x3), not the G-buffer. NEXT: which textures the lighting draws into slot 28 sample and how they resolve
+    (texture offset 0x0CFBxxxx at 1137x640 vs the surfaces keyed per offset+size; "surface window"/alias
+    logic, LD_TEXSRC_DBG / LD_ALIAS_DBG / RSX_DRAW_CSV with RSX_DRAW_CSV_FROM=<frame>). Also depth: the
+    lighting may sample the zeta (self_zeta_read / zdepth snapshot) -- check zeta for these passes.
+    Overlapping keys (same memory, offsets 0x1400 apart) are a red flag: a texture read at one offset will
+    not see pixels written through a surface keyed at another offset.
   - USER REPORT 2026-11-28: the cutscene STUTTERS (seen live on the 2nd monitor). Suspects: log spam
     (~1.6M stderr lines/run), PPM dumps, interpreted SPU code. Check with a clean run (no diag env) after the stall.
   - [session D] SYMBOLS (commit e46a493): scripts/symbolize.py, docs/SYMBOLS.md. `symbolize.py build` (~6 s)
