@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import struct
 import sys
@@ -50,7 +51,7 @@ FONT_3X5: dict[str, tuple[int, int, int, int, int]] = {
     "9": (0b111, 0b101, 0b111, 0b001, 0b111),
 }
 
-FRAME_RE = re.compile(r"(?:^|_)f(?:rame_)?(\d+)", re.IGNORECASE)
+FRAME_RE = re.compile(r"(?:^|[_.-])(?:f|frame_)([0-9]+)(?=$|[_.-])", re.IGNORECASE)
 
 
 class PPMError(ValueError):
@@ -65,7 +66,7 @@ def extract_frame_number(path: Path) -> int:
     return int(match.group(1))
 
 
-def _read_header_tokens(fp: BinaryIO, count: int) -> list[bytes]:
+def _read_header_tokens(fp: BinaryIO, count: int) -> tuple[list[bytes], bytes]:
     """Read `count` whitespace-delimited tokens from a PPM header, skipping `#` comments."""
     tokens: list[bytes] = []
     current = bytearray()
@@ -78,12 +79,11 @@ def _read_header_tokens(fp: BinaryIO, count: int) -> list[bytes]:
             if current:
                 tokens.append(bytes(current))
                 current.clear()
-                if len(tokens) == count:
-                    break
             while True:
                 c = fp.read(1)
                 if not c or c in (b"\n", b"\r"):
                     break
+            ch = c
         elif ch in (b" ", b"\t", b"\n", b"\r", b"\x0b", b"\x0c"):
             if current:
                 tokens.append(bytes(current))
@@ -91,18 +91,23 @@ def _read_header_tokens(fp: BinaryIO, count: int) -> list[bytes]:
         else:
             current.extend(ch)
 
-    return tokens
+    if not ch:
+        raise PPMError("Missing raster separator after maxval.")
+    return tokens, ch
 
 
-def read_ppm(path: Path) -> tuple[int, int, bytes]:
+def read_ppm(path: str | Path) -> tuple[int, int, bytes]:
     """Read a binary PPM (P6, maxval 255) file and return (width, height, rgb_bytes)."""
+    path = Path(path)
     try:
         with path.open("rb") as fp:
-            tokens = _read_header_tokens(fp, 4)
+            tokens, separator = _read_header_tokens(fp, 4)
             magic, w_tok, h_tok, maxval_tok = tokens
             if magic != b"P6":
                 raise PPMError(f"{path}: Unsupported PPM magic {magic!r}; expected b'P6'.")
             try:
+                if not all(token.isdigit() for token in (w_tok, h_tok, maxval_tok)):
+                    raise ValueError
                 width = int(w_tok)
                 height = int(h_tok)
                 maxval = int(maxval_tok)
@@ -115,6 +120,14 @@ def read_ppm(path: Path) -> tuple[int, int, bytes]:
                 raise PPMError(f"{path}: Unsupported maxval {maxval}; expected 255.")
 
             expected_bytes = width * height * 3
+            remaining = os.fstat(fp.fileno()).st_size - fp.tell()
+            # A lone CR is legal. Keep a leading LF pixel when the file
+            # already has exactly one raster after that CR.
+            if separator == b"\r" and remaining > expected_bytes and fp.peek(1)[:1] == b"\n":
+                fp.read(1)
+                remaining -= 1
+            if remaining < expected_bytes:
+                raise PPMError(f"{path}: Truncated pixel data ({remaining} of {expected_bytes} bytes).")
             payload = fp.read(expected_bytes)
             if len(payload) != expected_bytes:
                 raise PPMError(
@@ -134,29 +147,25 @@ def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
 
 def encode_png_rgb(width: int, height: int, rgb: bytes | bytearray | memoryview) -> bytes:
     """Encode raw 8-bit RGB rows into a valid PNG byte stream using filter type 0."""
+    if not (0 < width < 2**31 and 0 < height < 2**31):
+        raise PPMError(f"Invalid PNG dimensions {width}x{height}.")
     row_stride = width * 3
     if len(rgb) != height * row_stride:
         raise ValueError(f"RGB buffer size {len(rgb)} does not match {width}x{height}x3.")
 
-    raw_rows = bytearray(height * (1 + row_stride))
     view = memoryview(rgb)
-    for y in range(height):
-        dst_off = y * (1 + row_stride)
-        src_off = y * row_stride
-        raw_rows[dst_off] = 0
-        raw_rows[dst_off + 1 : dst_off + 1 + row_stride] = view[src_off : src_off + row_stride]
-
+    row = bytearray(1 + row_stride)
+    compressor = zlib.compressobj(level=6)
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    compressed = zlib.compress(bytes(raw_rows), level=6)
-
-    return b"".join(
-        (
-            b"\x89PNG\r\n\x1a\n",
-            _png_chunk(b"IHDR", ihdr),
-            _png_chunk(b"IDAT", compressed),
-            _png_chunk(b"IEND", b""),
-        )
-    )
+    chunks = [b"\x89PNG\r\n\x1a\n", _png_chunk(b"IHDR", ihdr)]
+    for offset in range(0, len(view), row_stride):
+        row[1:] = view[offset:offset + row_stride]
+        compressed = compressor.compress(row)
+        if compressed:
+            chunks.append(_png_chunk(b"IDAT", compressed))
+    chunks.append(_png_chunk(b"IDAT", compressor.flush()))
+    chunks.append(_png_chunk(b"IEND", b""))
+    return b"".join(chunks)
 
 
 def downscale_box_integer(width: int, height: int, rgb: bytes, scale: int) -> tuple[int, int, bytes]:
@@ -166,27 +175,27 @@ def downscale_box_integer(width: int, height: int, rgb: bytes, scale: int) -> tu
     if scale == 1:
         return width, height, rgb
 
-    out_w = width // scale
-    out_h = height // scale
-    if out_w <= 0 or out_h <= 0:
-        raise PPMError(f"--scale {scale} is larger than image dimensions {width}x{height}.")
+    out_w = (width + scale - 1) // scale
+    out_h = (height + scale - 1) // scale
 
     out = bytearray(out_w * out_h * 3)
-    block_area = scale * scale
-    half_area = block_area // 2
     in_stride = width * 3
 
     for oy in range(out_h):
         sy0 = oy * scale
+        block_h = min(scale, height - sy0)
         out_row_off = oy * out_w * 3
         for ox in range(out_w):
             sx0 = ox * scale
+            block_w = min(scale, width - sx0)
+            block_area = block_w * block_h
+            half_area = block_area // 2
             r_sum = 0
             g_sum = 0
             b_sum = 0
-            for dy in range(scale):
+            for dy in range(block_h):
                 row_off = (sy0 + dy) * in_stride + sx0 * 3
-                for dx in range(scale):
+                for dx in range(block_w):
                     px_off = row_off + dx * 3
                     r_sum += rgb[px_off]
                     g_sum += rgb[px_off + 1]
@@ -199,14 +208,18 @@ def downscale_box_integer(width: int, height: int, rgb: bytes, scale: int) -> tu
     return out_w, out_h, bytes(out)
 
 
-def downscale_area(width: int, height: int, rgb: bytes, target_w: int) -> tuple[int, int, bytes]:
+def downscale_area(width: int, height: int, rgb: bytes, target_w: int,
+                   max_h: int | None = None) -> tuple[int, int, bytes]:
     """Downscale (or copy) an RGB image to `target_w` preserving aspect ratio via area averaging."""
     if target_w <= 0:
         raise PPMError(f"--thumb must be > 0, got {target_w}.")
-    if target_w >= width:
-        if target_w == width:
-            return width, height, rgb
-        target_h = max(1, round(height * (target_w / width)))
+    target_h = max(1, round(height * (target_w / width)))
+    if max_h is not None and target_h > max_h:
+        target_w = max(1, max_h * width // height)
+        target_h = min(max_h, max(1, round(height * (target_w / width))))
+    if (target_w, target_h) == (width, height):
+        return width, height, rgb
+    if target_w >= width and target_h >= height:
         out = bytearray(target_w * target_h * 3)
         for oy in range(target_h):
             sy = min(height - 1, int(oy * height / target_h))
@@ -217,7 +230,8 @@ def downscale_area(width: int, height: int, rgb: bytes, target_w: int) -> tuple[
                 out[dst : dst + 3] = rgb[src : src + 3]
         return target_w, target_h, bytes(out)
 
-    target_h = max(1, round(height * (target_w / width)))
+    if width % target_w == height % target_h == 0 and width // target_w == height // target_h:
+        return downscale_box_integer(width, height, rgb, width // target_w)
     out = bytearray(target_w * target_h * 3)
     in_stride = width * 3
 
@@ -373,7 +387,8 @@ def cmd_sheet(args: argparse.Namespace) -> int:
     if not frames:
         raise PPMError("No matching PPM frames found for contact sheet.")
 
-    first_w, first_h, _ = read_ppm(frames[0][1])
+    first = read_ppm(frames[0][1])
+    first_w, first_h = first[:2]
     thumb_w = args.thumb
     thumb_h = max(1, round(first_h * (thumb_w / first_w)))
 
@@ -394,8 +409,9 @@ def cmd_sheet(args: argparse.Namespace) -> int:
     canvas = bytearray(gutter_rgb * (canvas_w * canvas_h))
 
     for idx, (frame_num, path) in enumerate(frames):
-        w, h, rgb = read_ppm(path)
-        tw, th, thumb_rgb = downscale_area(w, h, rgb, thumb_w)
+        w, h, rgb = first if idx == 0 else read_ppm(path)
+        first = None
+        tw, th, thumb_rgb = downscale_area(w, h, rgb, thumb_w, thumb_h)
         del rgb
 
         row = idx // cols
@@ -549,7 +565,7 @@ def mean_abs_rgb_diff(a: SampledFrame, b: SampledFrame) -> float:
     buf_a = a.samples
     buf_b = b.samples
     n = len(buf_a)
-    if n == 0:
+    if buf_a == buf_b:
         return 0.0
     total = 0
     for i in range(n):
@@ -567,22 +583,21 @@ class RunEvent:
 
 
 def cmd_motion(args: argparse.Namespace) -> int:
-    if args.freeze_thr < 0:
+    if not math.isfinite(args.freeze_thr) or args.freeze_thr < 0:
         raise PPMError(f"--freeze-thr must be >= 0, got {args.freeze_thr}.")
     if args.freeze_min < 1:
         raise PPMError(f"--freeze-min must be >= 1, got {args.freeze_min}.")
-    if args.cut_thr < 0:
+    if not math.isfinite(args.cut_thr) or args.cut_thr < 0:
         raise PPMError(f"--cut-thr must be >= 0, got {args.cut_thr}.")
 
     frames = collect_sorted_frames(Path(args.dir), args.glob)
     if not frames:
         raise PPMError("No matching PPM frames found for motion analysis.")
 
-    frame_numbers = [f for f, _ in frames]
-    total_frames = len(frame_numbers)
+    total_frames = len(frames)
     # Last 20% of frames by index (at least 1 frame when non-empty)
-    tail_start_idx = max(0, math.floor(total_frames * 0.8))
-    tail_frame_set = set(frame_numbers[tail_start_idx:])
+    tail_start_idx = total_frames * 4 // 5
+    frozen_in_tail: list[RunEvent] = []
 
     size_changes: list[dict[str, object]] = []
     cuts: list[dict[str, object]] = []
@@ -593,6 +608,7 @@ def cmd_motion(args: argparse.Namespace) -> int:
     active_start: int | None = None
     active_end: int | None = None
     active_pairs = 0
+    active_end_idx = -1
 
     def close_active_run() -> None:
         nonlocal active_kind, active_start, active_end, active_pairs
@@ -606,6 +622,8 @@ def cmd_motion(args: argparse.Namespace) -> int:
                 )
                 if active_kind == "frozen":
                     frozen_runs.append(ev)
+                    if active_end_idx >= tail_start_idx:
+                        frozen_in_tail.append(ev)
                 elif active_kind == "black":
                     black_runs.append(ev)
         active_kind = None
@@ -615,7 +633,7 @@ def cmd_motion(args: argparse.Namespace) -> int:
 
     prev_sampled: SampledFrame | None = None
 
-    for frame_num, path in frames:
+    for idx, (frame_num, path) in enumerate(frames):
         w, h, rgb = read_ppm(path)
         curr_sampled = extract_sampled_frame(frame_num, w, h, rgb)
         del rgb
@@ -649,8 +667,10 @@ def cmd_motion(args: argparse.Namespace) -> int:
                         }
                     )
 
-                if diff < args.freeze_thr:
-                    pair_kind = "black" if (prev_sampled.is_black and curr_sampled.is_black) else "frozen"
+                if (diff <= args.freeze_thr and diff <= args.cut_thr
+                        and prev_sampled.is_black == curr_sampled.is_black):
+                    pair_kind = "black" if curr_sampled.is_black else "frozen"
+                    active_end_idx = idx
                     if active_kind == pair_kind:
                         active_end = curr_sampled.frame_num
                         active_pairs += 1
@@ -666,14 +686,6 @@ def cmd_motion(args: argparse.Namespace) -> int:
         prev_sampled = curr_sampled
 
     close_active_run()
-
-    # Check if any reported non-black frozen run touches the last 20% of frames
-    frozen_in_tail: list[RunEvent] = [
-        run
-        for run in frozen_runs
-        if any(fn in tail_frame_set for fn in range(run.start_frame, run.end_frame + 1))
-        or run.end_frame in tail_frame_set
-    ]
 
     if frozen_in_tail:
         earliest_frozen_frame = min(run.start_frame for run in frozen_in_tail)

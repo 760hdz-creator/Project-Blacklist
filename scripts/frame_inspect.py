@@ -36,11 +36,14 @@ import csv
 import html
 import os
 import re
-import struct
 import sys
-import zlib
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from ppm_sheet import encode_png_rgb, read_ppm
 
 # ---------------------------------------------------------------------------
 # RSX format tables (CELL_GCM_* values)
@@ -459,48 +462,17 @@ def passes(fd: list[Draw]):
 # ---------------------------------------------------------------------------
 # Images
 
-def read_ppm(path: str):
-    with open(path, "rb") as fh:
-        data = fh.read()
-    toks, pos = [], 0
-    while len(toks) < 4:
-        while data[pos:pos + 1].isspace():
-            pos += 1
-        if data[pos:pos + 1] == b"#":
-            pos = data.index(b"\n", pos) + 1
-            continue
-        start = pos
-        while not data[pos:pos + 1].isspace():
-            pos += 1
-        toks.append(data[start:pos])
-    pos += 1
-    if toks[0] != b"P6":
-        raise ValueError("not P6")
-    w, h, mx = int(toks[1]), int(toks[2]), int(toks[3])
-    return w, h, data[pos:pos + w * h * 3]
-
-
 def thumb_png(path: str, max_w: int = 240) -> tuple[str, float]:
     w, h, px = read_ppm(path)
     step = max(1, (w + max_w - 1) // max_w)
     tw, th = (w + step - 1) // step, (h + step - 1) // step
-    rows = []
-    total = 0
+    pixels = bytearray()
     for y in range(0, h, step):
-        r = bytearray(b"\x00")
         base = y * w * 3
         for x in range(0, w, step):
-            p = px[base + x * 3: base + x * 3 + 3]
-            r += p
-            total += sum(p)
-        rows.append(bytes(r))
-    raw = b"".join(rows)
-
-    def chunk(t, d):
-        c = struct.pack(">I", len(d)) + t + d
-        return c + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
-    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", tw, th, 8, 2, 0, 0, 0))
-           + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+            pixels.extend(px[base + x * 3:base + x * 3 + 3])
+    png = encode_png_rgb(tw, th, pixels)
+    total = sum(pixels)
     mean = total / max(1, tw * th * 3)
     return "data:image/png;base64," + base64.b64encode(png).decode(), mean
 

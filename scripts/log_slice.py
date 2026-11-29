@@ -19,14 +19,18 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import heapq
+import math
 import re
 import sys
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
-HEX_RE = re.compile(r"0x[0-9a-fA-F]+")
-DEC_RE = re.compile(r"(?<![0-9a-zA-Z_])[0-9]+(?![0-9a-zA-Z_])")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from log_classes import class_key
+
 WATCHDOG_MARK_RE = re.compile(r"^\[WATCHDOG\]\s*-+\s*(\d+(?:\.\d+)?)\s*s\s*-+$")
 
 
@@ -70,17 +74,14 @@ def format_tag_label(tag: str) -> str:
 
 
 def normalize_line(line: str) -> str:
-    """Normalise hex addresses/values to 0x# and standalone decimals to #."""
-    text = line.rstrip("\r\n")
-    text = HEX_RE.sub("0x#", text)
-    text = DEC_RE.sub("#", text)
-    return text
+    """Return the same class key used by census and run_diff."""
+    return class_key(line.encode("utf-8")).decode("utf-8")
 
 
 def build_tid_pattern(tid: int) -> re.Pattern[str]:
     """Match `tid=N` or `guest-tid N` as a whole number."""
     return re.compile(
-        rf"(?:(?<![0-9a-zA-Z_])tid={tid}(?![0-9a-zA-Z_])|(?<![0-9a-zA-Z_])guest-tid\s+{tid}(?![0-9a-zA-Z_]))"
+        rf"(?<![\w-])(?:tid=|guest-tid\s+)0*{tid}(?!\w|\.\d)"
     )
 
 
@@ -101,31 +102,36 @@ def cmd_census(args: argparse.Namespace) -> int:
     if args.top < 0:
         raise LogSliceError(f"--top must be >= 0, got {args.top}")
 
-    tag_counts: Counter[str] = Counter()
-    tag_bytes: Counter[str] = Counter()
-    class_counts: Counter[str] = Counter()
+    tag_counts: Counter[bytes] = Counter()
+    tag_bytes: Counter[bytes] = Counter()
+    class_counts: Counter[bytes] = Counter()
     total_bytes = 0
 
     with open_log_stream(args.log) as fp:
         for raw_line in fp:
             line_bytes = len(raw_line)
             total_bytes += line_bytes
-            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-            tag = extract_tag(line)
+            # Preserve replacement semantics for malformed UTF-8 while keeping
+            # the usual ASCII path entirely in bytes.
+            line = raw_line if raw_line.isascii() else raw_line.decode("utf-8", "replace").encode()
+            start = line.find(b"[")
+            end = line.find(b"]", start + 1) if start >= 0 else -1
+            tag = line[start + 1:end] if end >= 0 else b"(untagged)"
             tag_counts[tag] += 1
             tag_bytes[tag] += line_bytes
-            class_counts[normalize_line(line)] += 1
+            if args.top:
+                class_counts[class_key(line)] += 1
 
     print(f"Total bytes: {total_bytes}")
     print("Tags (sorted by bytes):")
     for tag, b_count in sorted(tag_bytes.items(), key=lambda item: (-item[1], item[0])):
         pct = (b_count / total_bytes * 100.0) if total_bytes > 0 else 0.0
-        label = format_tag_label(tag)
+        label = format_tag_label(tag.decode())
         print(f"  {label}: lines={tag_counts[tag]} bytes={b_count} ({pct:.2f}%)")
 
     print(f"\nTop {args.top} normalised line classes:")
-    for cls_text, c_count in sorted(class_counts.items(), key=lambda item: (-item[1], item[0]))[: args.top]:
-        print(f"  {c_count}x  {cls_text}")
+    for cls_text, c_count in heapq.nsmallest(args.top, class_counts.items(), key=lambda item: (-item[1], item[0])):
+        print(f"  {c_count}x  {cls_text.decode()}")
 
     return 0
 
@@ -181,9 +187,9 @@ class Collapser:
 
 
 def cmd_window(args: argparse.Namespace) -> int:
-    if args.from_sec < 0:
+    if not math.isfinite(args.from_sec) or args.from_sec < 0:
         raise LogSliceError(f"--from must be >= 0, got {args.from_sec}")
-    if args.to_sec is not None and args.to_sec < args.from_sec:
+    if args.to_sec is not None and (not math.isfinite(args.to_sec) or args.to_sec < args.from_sec):
         raise LogSliceError(f"--to ({args.to_sec}) cannot be less than --from ({args.from_sec})")
     if args.max_lines is not None and args.max_lines < 1:
         raise LogSliceError(f"--max-lines must be >= 1, got {args.max_lines}")
@@ -200,6 +206,8 @@ def cmd_window(args: argparse.Namespace) -> int:
             cleaned = t[1:-1] if (t.startswith("[") and t.endswith("]") and len(t) > 1) else t
             allowed_tags.add(cleaned)
 
+    if args.tid is not None and args.tid < 0:
+        raise LogSliceError("--tid must be >= 0")
     tid_pattern = build_tid_pattern(args.tid) if args.tid is not None else None
 
     printed = 0

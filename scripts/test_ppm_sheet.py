@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import struct
@@ -18,6 +19,8 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import ppm_sheet
+from frame_inspect import thumb_png
+from run_report import mean_brightness
 
 
 def write_ppm(path: Path, width: int, height: int, pixels: bytes, header_comments: bool = False) -> None:
@@ -117,6 +120,37 @@ class TestPPMSheet(unittest.TestCase):
             sw, sh, sdecoded = decode_png_rgb(scaled_path.read_bytes())
             self.assertEqual((sw, sh), (2, 1))
             self.assertEqual(sdecoded, bytes([45, 55, 65, 170, 180, 189]))
+
+    def test_header_separators_shared_by_thumbnail_and_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "f1.ppm"
+            for separator, pixels in ((b"\r\n", b"# \n"), (b"\r", b"\n# "),
+                                      (b"\n", b"\n# "), (b"# comment\n", b" #\n")):
+                with self.subTest(separator=separator):
+                    path.write_bytes(b"P6\r\n1 1\r\n255" + separator + pixels)
+                    self.assertEqual(ppm_sheet.read_ppm(path), (1, 1, pixels))
+                    uri, _ = thumb_png(str(path))
+                    self.assertEqual(decode_png_rgb(base64.b64decode(uri.split(",")[1])), (1, 1, pixels))
+                    self.assertEqual(mean_brightness(path), (pixels[0], pixels[0]))
+            for header in (b"P6 1_0 1 255\n", b"P6 999999999999999999999 1 255\n",
+                           b"P6 1 1 255# no newline"):
+                path.write_bytes(header)
+                with self.assertRaises(ppm_sheet.PPMError):
+                    ppm_sheet.read_ppm(path)
+
+    def test_png_dimensions_and_odd_scale(self):
+        with self.assertRaises(ppm_sheet.PPMError):
+            ppm_sheet.encode_png_rgb(0, 1, b"")
+        pixels = b"".join(bytes([i]) * 3 for i in range(9))
+        self.assertEqual(ppm_sheet.downscale_box_integer(3, 3, pixels, 2),
+                         (2, 2, b"\x02" * 3 + b"\x04" * 3 + b"\x07" * 3 + b"\x08" * 3))
+        self.assertEqual(ppm_sheet.downscale_box_integer(3, 3, pixels, 10), (1, 1, b"\x04" * 3))
+
+    def test_mixed_aspect_thumbnail_fits_entire_image(self):
+        image = bytes(range(100)) * 3
+        w, h, pixels = ppm_sheet.downscale_area(1, 100, image, 4, 2)
+        self.assertEqual((w, h), (1, 2))
+        self.assertGreater(pixels[0], image[0])
 
     def test_sheet_dimensions_for_7_frames_3_cols(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -269,6 +303,22 @@ class TestPPMSheet(unittest.TestCase):
             self.assertIn("6..11 (len=5)", live_text)  # black frames are 6..11
             self.assertIn("\nLIVE\n", live_text)
 
+    def test_motion_freeze_boundaries_and_sparse_frame_numbers(self):
+        cases = (
+            ((0, 2), ("--freeze-thr", "2"), 0),
+            ((100, 110), ("--freeze-thr", "20", "--cut-thr", "5"), 0),
+            ((100, 100), ("--freeze-thr", "0"), 1),
+        )
+        for (a, b), flags, expected in cases:
+            with self.subTest(a=a, b=b), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                write_ppm(directory / "f1.ppm", 1, 1, bytes([a]) * 3)
+                write_ppm(directory / "f999999999999.ppm", 1, 1, bytes([b]) * 3)
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(ppm_sheet.main(["motion", tmp, "--freeze-min", "1", *flags]), expected)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(ppm_sheet.main(["motion", "unused", "--freeze-thr", "nan"]), 2)
+
     def test_motion_size_change_event_and_cut(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmpdir = Path(tmp)
@@ -292,6 +342,8 @@ class TestFrameNames(unittest.TestCase):
             "draw_f0001260_i0042_1A2B3C4D.ppm": 1260,
             "frame_000030.ppm": 30,
             "fFFF_surf_01.ppm": None,
+            "f123bad.ppm": None,
+            "capture-frame_15.ppm": 15,
         }
         for name, want in cases.items():
             if want is None:

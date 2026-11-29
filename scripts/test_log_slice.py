@@ -39,12 +39,12 @@ class TestLogSlice(unittest.TestCase):
         norm = log_slice.normalize_line(
             "[spurs-job] dispatch HIT fp=0x103A738E23E89EB5 image=870882997 job=0x117E5680"
         )
-        self.assertEqual(norm, "[spurs-job] dispatch HIT fp=0x# image=# job=0x#")
+        self.assertEqual(norm, "[spurs-job] dispatch HIT fp=# image=# job=#")
 
         norm_tid = log_slice.normalize_line(
             "[WAIT] event_queue_receive(q=27 timeout=0) tid=36 cia=0x01FDB1A8"
         )
-        self.assertEqual(norm_tid, "[WAIT] event_queue_receive(q=# timeout=#) tid=# cia=0x#")
+        self.assertEqual(norm_tid, "[WAIT] event_queue_receive(q=# timeout=#) tid=# cia=#")
 
     def test_census_ordering_and_counts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -63,7 +63,7 @@ class TestLogSlice(unittest.TestCase):
             self.assertLess(wait_pos, evt_pos)
             self.assertLess(evt_pos, spurs_pos)
             self.assertIn(
-                "3x  [WAIT] event_queue_receive(q=# timeout=#) tid=# cia=0x# lr=0x#",
+                "3x  [WAIT] event_queue_receive(q=# timeout=#) tid=# cia=# lr=#",
                 text,
             )
 
@@ -144,6 +144,38 @@ class TestLogSlice(unittest.TestCase):
             self.assertEqual(lines[1], "[WATCHDOG]   guest-tid 3   in HLE sys_lwcond_wait")
             self.assertEqual(lines[2], ">>> [WAIT] event_queue_receive(q=1 timeout=0) guest-tid 3 cia=0x01000004")
             self.assertEqual(lines[3], "[WATCHDOG] ---- 300 s ----")
+
+    def test_invalid_bytes_and_zero_top(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            data = b"[bad\xff] item=1.25\r\n[bad\xfe] item=2.50"
+            path.write_bytes(data)
+            for top in (0, 1):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(log_slice.main(["census", str(path), "--top", str(top)]), 0)
+                self.assertIn(f"[bad\ufffd]: lines=2 bytes={len(data)}", out.getvalue())
+                self.assertEqual("2x  [bad\ufffd] item=#" in out.getvalue(), bool(top))
+
+    def test_whole_tid_and_nonfinite_window(self):
+        pattern = log_slice.build_tid_pattern(3)
+        for line in ("tid=3", "tid=003", "guest-tid 003", "tid=3."):
+            self.assertIsNotNone(pattern.search(line), line)
+        for line in ("tid=3.5", "tid=30", "tid=3e2", "owner-tid=3"):
+            self.assertIsNone(pattern.search(line), line)
+        with redirect_stderr(io.StringIO()):
+            for start, end in (("nan", "3"), ("0", "inf")):
+                self.assertEqual(log_slice.main(["window", "unused", "--from", start, "--to", end]), 2)
+
+    def test_last_adjacent_match_and_truncated_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            path.write_bytes(b"match 1\r\nmatch 2\r\nend \xff")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(log_slice.main(["around", str(path), "--grep", "match",
+                                                 "--nth", "-1", "-B", "1", "-A", "5", "--collapse"]), 0)
+            self.assertEqual(out.getvalue().splitlines()[1:], ["match 1", ">>> match 2", "end \ufffd"])
 
     def test_missing_file_exits_2(self) -> None:
         err = io.StringIO()

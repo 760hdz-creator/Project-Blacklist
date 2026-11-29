@@ -23,6 +23,7 @@ import sys
 # Sibling imports must work under the project's "python -I" convention (no script dir on sys.path).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from log_classes import class_key
 from run_report import COUNTERS, MILESTONES, RE_FRAME, RE_WD
 from symbolize import Symbols, rewrite
 from waitgraph import RE as WAIT_RE
@@ -39,27 +40,11 @@ WAIT_CALLS = {name: re.compile(WAIT_RE[key].pattern.encode("ascii"))
               for name, key in (("event_queue_receive", "q_recv"),
                                 ("event_flag_wait", "flag_wait"))}
 HLE_SHIM_RETURN = re.compile(rb"^\[hle-shim\].*\) ->")
-NUMBER = re.compile(
-    rb"func_[0-9a-f]{8}\b|\b0x[0-9a-f]+\b|\b[0-9a-f]{8,16}\b"
-    rb"|(?<![\w.])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?(?![\w.])"
-    rb"|\b\d+(?=x\d+\b)|(?<=x)\d+\b",
-    re.I,
-)
 CONTEXT = 2
 
 
-# CELL error codes (0x8001xxxx sysutil, 0x8002xxxx gcm/spurs, ...) name the failure, not a
-# moving value: keep them so a new error code in B is a new class, not a "#" collision.
-CELL_ERROR = re.compile(rb"(?:0x)?80[0-9a-f]{6}", re.I)
-
-
-def _mask(match):
-    token = match.group(0)
-    return token if CELL_ERROR.fullmatch(token) else b"#"
-
-
 def normalize(line):
-    return b" ".join(NUMBER.sub(_mask, line).split()).decode("utf-8", "replace")
+    return class_key(line).decode("utf-8", "replace")
 
 
 def scan(path, baseline=None):

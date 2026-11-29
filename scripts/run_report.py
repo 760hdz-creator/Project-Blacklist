@@ -25,6 +25,10 @@ import re
 import sys
 from collections import Counter, OrderedDict
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from ppm_sheet import PPMError, read_ppm
+
 RE_FRAME = re.compile(rb"^\[live-draw\] frame (\d+) ")
 RE_WD = re.compile(rb"^\[WATCHDOG\] ---- (\d+) s ----")
 RE_PROF_TID = re.compile(rb"^\[PROF\] guest-tid (\d+): (\d+) samples")
@@ -57,16 +61,8 @@ MILESTONES = OrderedDict([
 def mean_brightness(path):
     """(whole, lower half) mean of a binary P6 PPM, or None."""
     try:
-        with open(path, "rb") as f:
-            data = f.read()
-    except OSError:
-        return None
-    parts = data.split(b"\n", 3)
-    if len(parts) < 4 or parts[0] != b"P6":
-        return None
-    w, h = map(int, parts[1].split())
-    px = parts[3][: w * h * 3]
-    if len(px) < w * h * 3:
+        w, h, px = read_ppm(path)
+    except PPMError:
         return None
     half = (h // 2) * w * 3
     whole = sum(px[::97]) / max(1, len(px[::97]))
