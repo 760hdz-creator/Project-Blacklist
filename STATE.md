@@ -82,6 +82,24 @@ fb_run100 (scratch/run100.sh) = FP32_RT=1 + draw CSV + LD_DRAW_DUMP at 14400: fi
     Remaining visible: rainbow-striped poles/tree trunks (top of frame) = next texture issue. Why the guest mip
     levels stay zero is still unknown (game-side streaming path not emulated?); the clamp re-decodes the full
     chain if they ever fill (refresh hash covers the span).
+  - fb_run111 (frame 14401): the blocky multicolour SANDBAGS = draw 420 (PSO 03c23fa5, 168 verts) binding
+    0x0AC49880 (512x512 DXT1, guest data = part of a CHARACTER FACE, line-interleaved) and 0x0ABB4200 (256x256 DXT1,
+    pure rainbow noise): the texture's memory still holds OLD assets. Same family as the zero mips: streamed texture
+    data does not fully land in RSX memory. Hypothesis (advisor): a dropped GPU memory-to-memory copy (NV0039 M2MF:
+    mips copied from the old allocation / defrag relocation). gcm_2d_method (cellGcmSys.c) silently returns on
+    unknown methods of subchannels 2-7, so a dropped M2MF never logs. fb_run112 = GCM2D_TRACE=1: look for methods
+    0x0320/0x0324/0x0328 (LINE_COUNT/FORMAT/BUFFER_NOTIFY). If present: implement NV0039 (OFFSET_IN/OUT, PITCH_IN/OUT,
+    LINE_LENGTH_IN, LINE_COUNT, FORMAT, fire on BUFFER_NOTIFY, memmove order, engine_wrote), verify with span dumps,
+    then BLACKLIST_MIP_CLAMP=0. If absent: log fs/AIO read destinations in local memory, SPU DMA puts, zlib output.
+  - ROOT CAUSE FOUND AND FIXED (2026-11-30 ~3:50 PM): Blacklist sends NV0039 M2MF copies on FIFO SUBCHANNEL 1
+    (fb_run113: 0x0184/0x0188 DMA, 0x030C/0x0310 offsets, 0x0314/0x0318 pitch, 0x031C len, 0x0320 count, 0x0324
+    fmt 0x101, 0x0328 notify). Upstream cellGcmSys.c read subchannel 1 as 3D state (GCM_SUBCH1_2D default 0) and
+    had no NV0039 object, so every GPU copy was dropped: streamed textures kept zero mips or old contents (face/
+    noise on sandbags, rainbow poles). Fix: src/compat/gcm_2d/bl_nv0039.inc + GCM_SUBCH1_2D default 1 (CMakeLists
+    cellGcmSys.c patch). fb_run114 (default config): 65536+ copies / 154 MB by frame ~14000, 0 [mip-clamp] hits,
+    all 82 bound textures >= 512 have filled mips, frame 14400 clean (no rainbow poles, no blocky sandbags).
+    bl_mip_clamp.inc stays as a safety net (no longer fires). Possible fps cost: copies out of render targets call
+    rsx_draw_engine_guest_read (surface writeback) - compare frames/900 s with fb_run110 (16160).
   - NEXT: re-test BL_FP_FIX bit 2 (_rsx_q16) with the mip clamp (its "black wall" was likely this bug), then
     rainbow poles, then fps (3 sync flushes/frame).
   - Side fix (fb_run107, default ON, src/compat/live_draw/bl_dxt_surf_alias.inc, BLACKLIST_DXT_SURF=0 = off): DXT

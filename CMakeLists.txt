@@ -169,7 +169,17 @@ u64 cellGcmGetTimeStampLocation(u32 index, u32 location)
     return bl_up_GetTimeStampLocation(index, location)@SEMI@
 }
 static u64 bl_up_GetTimeStampLocation(u32 index, u32 location)"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/compat/gcm_reports/bl_report_main.inc")
+        # NV0039 memory-to-memory copies (src/compat/gcm_2d/bl_nv0039.inc): Blacklist binds NV0039 to
+        # subchannel 1 (fb_run113: OFFSET_IN/OUT, PITCH, LINE_LENGTH, LINE_COUNT, FORMAT 0x101, BUFFER_NOTIFY).
+        # Upstream read subchannel 1 as 3D state unless GCM_SUBCH1_2D=1, so every copy was dropped (streamed
+        # textures kept zero mips / stale contents). Default now 2D; GCM_SUBCH1_2D=0 restores the old routing.
+        "s1_2d = e ? atoi(e) : 0@SEMI@"
+        "s1_2d = e ? atoi(e) : 1@SEMI@"
+        "    if (subch == 2 || subch == 3) {         /* NV3062 context surface 2D */"
+        "#include \"${CMAKE_CURRENT_SOURCE_DIR}/src/compat/gcm_2d/bl_nv0039.inc\"
+    if (subch == 2 || subch == 3) {         /* NV3062 context surface 2D */"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/compat/gcm_reports/bl_report_main.inc"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/compat/gcm_2d/bl_nv0039.inc")
 
 # Live draw engine: render-target table. Slots are never freed, and Blacklist burns them
 # on several bloom/luminance downsample chains (512x256 .. 512x1). By gameplay the table
