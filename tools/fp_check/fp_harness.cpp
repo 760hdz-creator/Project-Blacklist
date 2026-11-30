@@ -6,20 +6,24 @@
 // from rsx_fp_collect_constants, and draws one point per test case into an
 // R32G32B32A32_FLOAT row (plus D32 depth). Writes result.bin for `fpref.py check`.
 //
-//   fp_harness <dir> [--hlsl-dir D] [--mutate] [--hw]
+//   fp_harness <dir> [--hlsl-dir D] [--mutate] [--hw] [--trace X,Y [--only N]]
 //     --hlsl-dir  save every emitted HLSL as D/<index>.hlsl
 //     --mutate    deliberately break each shader (first ".xyzw" in main -> ".yxzw") to prove
 //                 the checker detects differences
 //     --hw        use the default hardware adapter instead of WARP
+//     --trace     write trace_<index>.bin; case C is pixel (C,0)
+//     --only      run a single job index in trace mode
 //
-// Upstream decompiler sources are compiled as-is (never edited, never copied).
+// The build compiles a patched copy of the upstream decompiler.
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
 #include <windows.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -99,11 +103,12 @@ struct Gpu {
     }
 };
 
-static ComPtr<ID3D12Resource> buffer(Gpu& g, uint64_t size, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES st) {
+static ComPtr<ID3D12Resource> buffer(Gpu& g, uint64_t size, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES st,
+                                       D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
     D3D12_HEAP_PROPERTIES hp = {heap};
     D3D12_RESOURCE_DESC d = {};
     d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = size; d.Height = 1; d.DepthOrArraySize = 1;
-    d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR; d.Flags = flags;
     ComPtr<ID3D12Resource> r;
     CHECK(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, st, nullptr, IID_PPV_ARGS(&r)));
     return r;
@@ -117,15 +122,33 @@ static void barrier(Gpu& g, ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RE
     g.cl->ResourceBarrier(1, &br);
 }
 
+static constexpr uint32_t kTraceInvocations = 4, kTraceSteps = 1024, kTraceStepBytes = 1584;
+static constexpr uint32_t kTraceInvocationBytes = 4384 + kTraceSteps * kTraceStepBytes;
+
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "usage: fp_harness <dir> [--hlsl-dir D] [--mutate] [--hw]\n"); return 1; }
+    if (argc < 2) { fprintf(stderr, "usage: fp_harness <dir> [--hlsl-dir D] [--mutate] [--hw] [--trace X,Y [--only N]]\n"); return 1; }
     std::string dir = argv[1], hlsl_dir;
-    bool mutate = false, hw = false;
+    bool mutate = false, hw = false, trace = false;
+    unsigned trace_x = 0, trace_y = 0, only = UINT32_MAX;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--hlsl-dir") && i + 1 < argc) hlsl_dir = argv[++i];
         else if (!strcmp(argv[i], "--mutate")) mutate = true;
         else if (!strcmp(argv[i], "--hw")) hw = true;
         else if (!strcmp(argv[i], "--ieee")) g_compile_flags |= D3DCOMPILE_IEEE_STRICTNESS;
+        else if (!strcmp(argv[i], "--trace")) {
+            char extra;
+            if (++i == argc || sscanf(argv[i], "%u,%u%c", &trace_x, &trace_y, &extra) != 2) {
+                fprintf(stderr, "--trace requires X,Y (case C is pixel C,0)\n");
+                return 1;
+            }
+            trace = true;
+        } else if (!strcmp(argv[i], "--only")) {
+            char extra;
+            if (++i == argc || sscanf(argv[i], "%u%c", &only, &extra) != 1 || only == UINT32_MAX) {
+                fprintf(stderr, "--only requires a program index\n");
+                return 1;
+            }
+        }
     }
 
     // ---- job
@@ -133,6 +156,15 @@ int main(int argc, char** argv) {
     if (job.size() < 12 || memcmp(job.data(), "FPJ1", 4)) { fprintf(stderr, "bad job.bin\n"); return 1; }
     uint32_t nprog, ncase;
     memcpy(&nprog, &job[4], 4); memcpy(&ncase, &job[8], 4);
+    if ((trace && (trace_x >= ncase || trace_y != 0)) ||
+        (only != UINT32_MAX && (!trace || only >= nprog))) {
+        fprintf(stderr, "trace pixel or program index is outside this job\n");
+        return 1;
+    }
+    if (_putenv_s("BL_FP_TRACE", trace ? "all" : "") != 0) {
+        fprintf(stderr, "could not set BL_FP_TRACE\n");
+        return 1;
+    }
     size_t off = 12;
     std::vector<float> tex(16 * kTexW * kTexH * 4);
     memcpy(tex.data(), &job[off], tex.size() * 4); off += tex.size() * 4;
@@ -167,12 +199,17 @@ int main(int argc, char** argv) {
 
     // ---- root signature: b1 root CBV, t0..t15 table, s0..s15 static point/clamp
     D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 16, 0, 0, 0};
-    D3D12_ROOT_PARAMETER rp[2] = {};
+    D3D12_ROOT_PARAMETER rp[3] = {};
     rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; rp[0].Descriptor.ShaderRegister = 1;
     rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     rp[1].DescriptorTable.NumDescriptorRanges = 1; rp[1].DescriptorTable.pDescriptorRanges = &range;
     rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    if (trace) {
+        rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        rp[2].Descriptor = {7, 0};
+        rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    }
     D3D12_STATIC_SAMPLER_DESC ss[16] = {};
     for (int i = 0; i < 16; i++) {
         ss[i].Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
@@ -180,7 +217,7 @@ int main(int argc, char** argv) {
         ss[i].MaxLOD = D3D12_FLOAT32_MAX; ss[i].ShaderRegister = i;
         ss[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     }
-    D3D12_ROOT_SIGNATURE_DESC rsd = {2, rp, 16, ss, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+    D3D12_ROOT_SIGNATURE_DESC rsd = {trace ? 3u : 2u, rp, 16, ss, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
     ComPtr<ID3DBlob> rsb, rse;
     CHECK(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &rse));
     ComPtr<ID3D12RootSignature> root;
@@ -266,6 +303,24 @@ int main(int argc, char** argv) {
     ComPtr<ID3D12Resource> cb = buffer(g, 64 * 1024, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     uint8_t* cbp; CHECK(cb->Map(0, nullptr, (void**)&cbp));
 
+    ComPtr<ID3D12Resource> trace_gpu, trace_upload, trace_readback;
+    size_t trace_bytes = 0;
+    if (trace) {
+        const uint32_t header[16] = {0x54464C42, 2, trace_x, trace_y, 0, kTraceInvocations,
+                                    kTraceSteps, kTraceStepBytes, kTraceInvocationBytes};
+        trace_bytes = sizeof header + size_t(header[5]) * header[8];
+        trace_gpu = buffer(g, trace_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        trace_upload = buffer(g, trace_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        trace_readback = buffer(g, trace_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        void* mp;
+        D3D12_RANGE empty = {0, 0};
+        CHECK(trace_upload->Map(0, &empty, &mp));
+        memset(mp, 0, trace_bytes);
+        memcpy(mp, header, sizeof header);
+        trace_upload->Unmap(0, nullptr);
+    }
+
     std::string err;
     ComPtr<ID3DBlob> vs = compile(kVS, "vs_5_0", &err);
     if (!vs) { fprintf(stderr, "VS: %s\n", err.c_str()); return 2; }
@@ -281,10 +336,19 @@ int main(int argc, char** argv) {
         int32_t status = 0;
         std::fill(col.begin(), col.end(), kSentinel);
         std::fill(dep.begin(), dep.end(), 1.0f);
+        if (only != UINT32_MAX && pi != only) {
+            const int32_t skipped = -4;
+            fwrite(&skipped, 4, 1, out);
+            fwrite(col.data(), 16, ncase, out);
+            fwrite(dep.data(), 4, ncase, out);
+            continue;
+        }
         uint32_t nconst = 0;
         int rc = rsx_fp_decompile_buffered_ex(p.ucode.data(), (uint32_t)p.ucode.size(), p.ctrl, 0,
                                               hlsl.data(), (uint32_t)hlsl.size(), &nconst);
         std::string text = rc > 0 ? std::string(hlsl.data()) : std::string();
+        if (trace && rc > 0 && text.find("RWByteAddressBuffer _bl_trace") == std::string::npos)
+            rc = -1;
         if (rc <= 0) { status = -1; fprintf(errlog, "#%u decompile rc=%d\n", pi, rc); }
         if (!status && mutate) {
             // swap x/y of the first full swizzle in main(): every program reads a
@@ -334,7 +398,9 @@ int main(int argc, char** argv) {
             // PSConstants: fp_constants[nconst] then fp_alpha (zero: no WPOS flip/bias)
             rsx_fp_constant_block blk = {};
             int nc = rsx_fp_collect_constants(p.ucode.data(), (uint32_t)p.ucode.size(), &blk);
-            memset(cbp, 0, 4096);
+            // The shader caps the trace's constant count at 256. The live
+            // cbuffer keeps the full array and the original fp_alpha offset.
+            memset(cbp, 0, trace ? (std::max(nconst, 1u) + 1) * 16 : 4096);
             if (nc > 0) memcpy(cbp, blk.values, (size_t)nc * 16);
             D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvh->GetCPUDescriptorHandleForHeapStart();
             D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsvh->GetCPUDescriptorHandleForHeapStart();
@@ -348,6 +414,12 @@ int main(int argc, char** argv) {
             g.cl->SetDescriptorHeaps(1, heaps);
             g.cl->SetGraphicsRootConstantBufferView(0, cb->GetGPUVirtualAddress());
             g.cl->SetGraphicsRootDescriptorTable(1, srvh->GetGPUDescriptorHandleForHeapStart());
+            if (trace) {
+                barrier(g, trace_gpu.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+                g.cl->CopyBufferRegion(trace_gpu.Get(), 0, trace_upload.Get(), 0, trace_bytes);
+                barrier(g, trace_gpu.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                g.cl->SetGraphicsRootUnorderedAccessView(2, trace_gpu->GetGPUVirtualAddress());
+            }
             g.cl->SetPipelineState(pso.Get());
             D3D12_VIEWPORT vp = {0, 0, (float)ncase, 1, 0, 1};
             D3D12_RECT sc = {0, 0, (LONG)ncase, 1};
@@ -356,6 +428,15 @@ int main(int argc, char** argv) {
             g.cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
             g.cl->IASetVertexBuffers(0, 1, &vbv);
             g.cl->DrawInstanced(ncase, 1, 0, 0);
+            if (trace) {
+                D3D12_RESOURCE_BARRIER uav = {};
+                uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                uav.UAV.pResource = trace_gpu.Get();
+                g.cl->ResourceBarrier(1, &uav);
+                barrier(g, trace_gpu.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                g.cl->CopyBufferRegion(trace_readback.Get(), 0, trace_gpu.Get(), 0, trace_bytes);
+                barrier(g, trace_gpu.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
             barrier(g, rt.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
             barrier(g, ds.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
             D3D12_TEXTURE_COPY_LOCATION s1 = {rt.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
@@ -372,7 +453,21 @@ int main(int argc, char** argv) {
             void* mp;
             CHECK(rtrb->Map(0, nullptr, &mp)); memcpy(col.data(), mp, (size_t)ncase * 16); rtrb->Unmap(0, nullptr);
             CHECK(dsrb->Map(0, nullptr, &mp)); memcpy(dep.data(), mp, (size_t)ncase * 4); dsrb->Unmap(0, nullptr);
-            n_ok++;
+            if (trace) {
+                const std::string path = dir + "/trace_" + std::to_string(pi) + ".bin";
+                std::ofstream file(path, std::ios::binary);
+                D3D12_RANGE range = {0, trace_bytes}, empty = {0, 0};
+                CHECK(trace_readback->Map(0, &range, &mp));
+                file.write(static_cast<const char*>(mp), trace_bytes);
+                trace_readback->Unmap(0, &empty);
+                file.close();
+                if (!file) {
+                    fprintf(errlog, "#%u could not write %s\n", pi, path.c_str());
+                    status = -5;
+                }
+            }
+            if (!status) n_ok++;
+            else n_bad++;
         } else {
             n_bad++;
         }

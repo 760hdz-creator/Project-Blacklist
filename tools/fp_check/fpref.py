@@ -243,7 +243,7 @@ ALIAS = True
 
 
 class Machine:
-    def __init__(self, inputs, textures):
+    def __init__(self, inputs, textures, *, alias=None):
         """inputs: dict name -> float4; textures: list of 16 textures, each [h][w] -> float4."""
         # One register file, as on NV40 (RPCS3 FPOpcodes get_register_file_range):
         # r(n) = 4 x 32-bit words; h(2n)/h(2n+1) are their 16-bit halves:
@@ -252,6 +252,7 @@ class Machine:
         self.words = [[0] * 4 for _ in range(64)]
         self.Hsep = [[0.0] * 4 for _ in range(128)]
         self.CC = [[0.0] * 4, [0.0] * 4]
+        self.alias = ALIAS if alias is None else alias
         self.inputs = inputs
         self.tex = textures
         self.ops_used = set()
@@ -259,7 +260,7 @@ class Machine:
     def get(self, fp16, idx):
         if not fp16:
             return [from_bits32(w) for w in self.words[idx]]
-        if not ALIAS:
+        if not self.alias:
             return list(self.Hsep[idx])
         w = self.words[idx >> 1]
         base = (idx & 1) * 2
@@ -273,7 +274,7 @@ class Machine:
         if not fp16:
             self.words[idx][c] = bits32(val)
             return
-        if not ALIAS:
+        if not self.alias:
             self.Hsep[idx][c] = val
             return
         w = self.words[idx >> 1]
@@ -289,9 +290,10 @@ class Machine:
     def H(self):
         return [self.get(1, i) for i in range(96)]
 
-    def read_src(self, ins, s: Src, loops):
+    def read_src(self, ins, s: Src, loops, *, read_register=None):
         if s.type == 0:
-            v = self.get(s.fp16, s.idx)
+            register = self.get if read_register is None else read_register
+            v = register(s.fp16, s.idx)
             prec = s.prec
             if s.fp16 and prec == 1:
                 prec = 0
@@ -534,8 +536,17 @@ class BreakLoop(Exception):
     pass
 
 
-def run_flow(m, prog):
-    """Execute structured regions using instruction indices mapped from word offsets."""
+def run_flow(m, prog, execute=None):
+    """Execute structured regions using instruction indices mapped from word offsets.
+
+    An optional execute(pc, ins, loops) handles data instructions in place of
+    m.step and observes flow instructions before their register-neutral transfer.
+    """
+    if execute is None:
+        def execute(pc, ins, loops):
+            if ins.op not in FLOW:
+                m.step(ins, loops)
+
     offsets = {}
     word = 0
     for pc, ins in enumerate(prog):
@@ -559,9 +570,9 @@ def run_flow(m, prog):
             if steps_left < 0:
                 raise Unsupported("flow execution exceeds reference step limit")
             ins = prog[pc]
+            execute(pc, ins, loops)
             pc += 1
             if ins.op not in FLOW:
-                m.step(ins, loops)
                 if ins.end:
                     return True
                 continue
@@ -606,9 +617,9 @@ def run_flow(m, prog):
     region(0, len(prog))
 
 
-def run_program(prog, ctrl, inputs, textures):
+def run_program(prog, ctrl, inputs, textures, *, alias=None):
     """Returns (color float4 or None if killed, depth or None, ops_used)."""
-    m = Machine(inputs, textures)
+    m = Machine(inputs, textures, alias=alias)
     try:
         if any(ins.op in FLOW for ins in prog):
             run_flow(m, prog)
@@ -849,7 +860,7 @@ def close(a, b, tol_abs, tol_rel):
     return abs(a - b) <= tol_abs + tol_rel * abs(b)
 
 
-def check(dirpath, verbose=False, limit=40):
+def check(dirpath, verbose=False, limit=40, *, passing=None, alias=None, emit=print):
     progs, textures, cases = read_job(os.path.join(dirpath, "job.bin"))
     res = read_result(os.path.join(dirpath, "result.bin"), len(progs), len(cases))
     meta = {}
@@ -879,7 +890,7 @@ def check(dirpath, verbose=False, limit=40):
         bad, nan_only, unsupported = [], True, None
         for ci, case in enumerate(cases):
             try:
-                exp, edepth, _ = run_program(prog, p["ctrl"], case_inputs(case, ci), textures)
+                exp, edepth, _ = run_program(prog, p["ctrl"], case_inputs(case, ci), textures, alias=alias)
             except Unsupported as e:
                 unsupported = str(e)
                 break
@@ -909,13 +920,15 @@ def check(dirpath, verbose=False, limit=40):
                           f"{len(bad)}/{len(cases)} cases, first: case {bad[0][0]} {bad[0][1]} got {bad[0][2]}"))
         else:
             stats["pass"] += 1
-    print(f"{dirpath}: {len(progs)} programs x {len(cases)} cases: " + ", ".join(f"{k} {v}" for k, v in stats.items()))
+            if passing is not None:
+                passing.append(pi)
+    emit(f"{dirpath}: {len(progs)} programs x {len(cases)} cases: " + ", ".join(f"{k} {v}" for k, v in stats.items()))
     if unsup_ops:
-        print("unsupported by the reference: " + ", ".join(f"{k} {v}" for k, v in sorted(unsup_ops.items(), key=lambda x: -x[1])))
+        emit("unsupported by the reference: " + ", ".join(f"{k} {v}" for k, v in sorted(unsup_ops.items(), key=lambda x: -x[1])))
     for pi, desc, why in fails[:limit]:
-        print(f"  FAIL #{pi} {desc}: {why}")
+        emit(f"  FAIL #{pi} {desc}: {why}")
     if len(fails) > limit:
-        print(f"  ... {len(fails) - limit} more")
+        emit(f"  ... {len(fails) - limit} more")
     return stats
 
 
@@ -995,6 +1008,12 @@ def cmd_validate(d):
         print("  " + x)
 
 
+def disassemble(ins):
+    return (f"{ins.name:<6} d={'h' if ins.dfp16 else 'r'}{ins.dreg} mask={''.join('xyzw'[k] for k in range(4) if ins.mask[k])}"
+            f" srcT={[x.type for x in ins.src]} attr={ins.attr} tex={ins.tex} sat={ins.sat} scale={ins.scale}"
+            + (f" const={ins.const}" if ins.const else ""))
+
+
 def main():
     global ALIAS
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1062,9 +1081,7 @@ def main():
     elif a.cmd == "decode":
         prog, size = decode(open(a.file, "rb").read())
         for i, ins in enumerate(prog):
-            print(f"{i:3} {ins.name:<6} d={'h' if ins.dfp16 else 'r'}{ins.dreg} mask={''.join('xyzw'[k] for k in range(4) if ins.mask[k])}"
-                  f" srcT={[x.type for x in ins.src]} attr={ins.attr} tex={ins.tex} sat={ins.sat} scale={ins.scale}"
-                  + (f" const={ins.const}" if ins.const else ""))
+            print(f"{i:3} {disassemble(ins)}")
     elif a.cmd in ("triage-build", "triage-report"):
         ALIAS = not a.no_alias
         if a.cmd == "triage-build":

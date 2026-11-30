@@ -24,3 +24,8 @@ target_include_directories(fp_harness PRIVATE
 target_compile_features(fp_harness PRIVATE cxx_std_17)
 target_compile_definitions(fp_harness PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
 target_link_libraries(fp_harness PRIVATE d3d12 dxgi d3dcompiler)
+# Traced shaders (BL_FP_TRACE) are long and fxc recurses deeply on them: the
+# default 1 MB main-thread stack overflowed (0xC00000FD). 256 MB reserve.
+if(MSVC)
+    target_link_options(fp_harness PRIVATE "/STACK:268435456")
+endif()
