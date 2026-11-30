@@ -24,7 +24,7 @@
 static int bl_fp32_rt_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char* e = getenv("BLACKLIST_FP32_RT"); on = (e && e[0] == '1') ? 1 : 0;
+    if (on < 0) { const char* e = getenv("BLACKLIST_FP32_RT"); on = !(e && e[0] == '0');  /* default ON since 2026-11-30 (fb_run116) */
                   fprintf(stderr, "[float-rt] FP32 targets as FP16 %s (BLACKLIST_FP32_RT)\n", on ? "on" : "off"); }
     return on;
 }
@@ -32,7 +32,7 @@ static int bl_fp32_rt_on(void)
 static int bl_alpha_ref_fix_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char* e = getenv("BLACKLIST_ALPHA_REF_FIX"); on = (e && e[0] == '1') ? 1 : 0;
+    if (on < 0) { const char* e = getenv("BLACKLIST_ALPHA_REF_FIX"); on = !(e && e[0] == '0');  /* default ON since 2026-11-30 (fb_run116) */
                   fprintf(stderr, "[float-rt] alpha ref format fix %s (BLACKLIST_ALPHA_REF_FIX)\n", on ? "on" : "off"); }
     return on;
 }

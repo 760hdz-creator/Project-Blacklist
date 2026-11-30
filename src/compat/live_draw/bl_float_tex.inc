@@ -17,7 +17,7 @@
 static int bl_float_tex_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char* e = getenv("BLACKLIST_FLOAT_TEX"); on = (e && e[0] == '1') ? 1 : 0;
+    if (on < 0) { const char* e = getenv("BLACKLIST_FLOAT_TEX"); on = !(e && e[0] == '0');  /* default ON since 2026-11-30 (fb_run116) */
                   fprintf(stderr, "[float-tex] raw FP16/FP32 texture upload %s (BLACKLIST_FLOAT_TEX)\n", on ? "on" : "off"); }
     return on;
 }

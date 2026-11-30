@@ -836,6 +836,17 @@ set_source_files_properties("${CMAKE_BINARY_DIR}/patched/ppu_fs.cpp" PROPERTIES
 # sys_fs.c is built inside the runtime library's directory scope.
 set_source_files_properties("${PS3RECOMP_DIR}/runtime/syscalls/sys_fs.c"
     TARGET_DIRECTORY ps3recomp_runtime PROPERTIES COMPILE_OPTIONS "${FS_INJECT_FLAG}")
+# BL_PERF_PROFILE=ON: build the live-draw renderer with YZ_PERF_PROFILE, which prints a "[rsx-perf]" line every
+# 64th frame and on slow frames (time split: decompile / shader compile / PSO / flush / fence / draw CPU, flush
+# reasons, texture uploads). For the fps work; default OFF.
+option(BL_PERF_PROFILE "live-draw [rsx-perf] profiling (YZ_PERF_PROFILE)" OFF)
+if(BL_PERF_PROFILE)
+    set_source_files_properties("${CMAKE_BINARY_DIR}/patched/rsx_live_draw.c"
+        TARGET_DIRECTORY ps3recomp_runtime PROPERTIES COMPILE_DEFINITIONS "YZ_PERF_PROFILE=1")
+    set(BL_PERF_STUBS "${CMAKE_CURRENT_SOURCE_DIR}/src/compat/live_draw/bl_perf_stubs.c")
+else()
+    set(BL_PERF_STUBS "")
+endif()
 
 # Firmware modules lifted by scripts/lift_prx.py (src/gen/prx/<name>/): each folder's
 # lifted TUs include their own <name>_recomp.h, so the include path is per source.
@@ -856,6 +867,7 @@ endforeach()
 
 add_executable(ProjectBlacklist
     ${COMPAT_SOURCES}
+    ${BL_PERF_STUBS}
     ${PS3RECOMP_SCAFFOLD}
     ${RECOMP_SOURCES}
     ${PRX_SOURCES}
