@@ -36,12 +36,17 @@ static void bl_present_pace(void)
     if (!on) return;
     /* Gameplay is not paced (fb_run120, 2026-11-30): the guest presents an EMPTY frame (0 draws) after most drawn
      * frames, and holding that one ~40 ms held the game: pacing off gave +20% drawn frames (7.4 vs 6.2/s). Only
-     * light frames (1..128 draw packets: Bink video, menus, loading screens), the case this pacer exists for,
-     * are paced; empty and heavy frames present at once. */
+     * light frames (1..128 draw packets: Bink video = 5, menus, loading screens), the case this pacer exists for,
+     * are paced. An empty present inherits the class of the frame before it: the video's back-to-back flips
+     * are empty presents after a light frame (fb_run122: 0-packet frames between 5-packet ones, judder when
+     * they were not paced), gameplay's are empty presents after a heavy frame. */
     {   static unsigned long long last_packets;
+        static int prev_heavy;
         const unsigned long long p = g_ld_stats.packets_seen, d = p - last_packets;
         last_packets = p;
-        if (d == 0 || d > 128) return;
+        const int heavy = d > 128 || (d == 0 && prev_heavy);
+        if (d) prev_heavy = d > 128;
+        if (heavy) return;
     }
     static int have_last; static double last_arrival, last_present;
     static double iv[16]; static u32 n_iv;

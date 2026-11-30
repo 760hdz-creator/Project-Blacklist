@@ -887,7 +887,11 @@ target_include_directories(ProjectBlacklist PRIVATE
 target_link_libraries(ProjectBlacklist PRIVATE ps3recomp_runtime)
 set_target_properties(ProjectBlacklist PROPERTIES LINKER_LANGUAGE CXX)
 if(WIN32)
-    target_link_libraries(ProjectBlacklist PRIVATE dbghelp user32 gdi32 winmm)
+    target_link_libraries(ProjectBlacklist PRIVATE dbghelp user32 gdi32 winmm psapi)
+    # BL_PERF_PROFILE: a linker map for scripts/hostprof_sym.py (BLACKLIST_HOSTPROF samples -> functions).
+    if(BL_PERF_PROFILE)
+        target_link_options(ProjectBlacklist PRIVATE "/MAP:${CMAKE_BINARY_DIR}/ProjectBlacklist.map")
+    endif()
 endif()
 
 if(BLACKLIST_RSX STREQUAL "null")
