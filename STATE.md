@@ -31,6 +31,13 @@ first, 60 fps last):
    left wall is black again (87.6% at frame 14400). Same symptom as _rsx_q16: a value that clamping hid (>1 or
    fp16-range) likely turns into NaN/inf on that wall. Float fixes stay default OFF. NEXT: bisect the three float
    switches (one 900 s run each), then find the NaN source (LD_DRAW_DUMP from 14400, composite 0x0CFB0000).
+   FLOAT SWITCH BISECT (fb_run86-88, one switch each, 900 s, 0 aborts each; wall black% at 13200/14400/15600):
+   baseline run84 14/16/16, FLOAT_TEX run86 8/43/44 (walls visible, orange stripes), FP32_RT run87 78/83/81 (walls
+   BLACK = the culprit of run85), ALPHA_REF_FIX run88 29/38/37 (walls visible, noisy). Camera differs per run, so
+   only run87 is clear-cut. All three stay default off. The wall itself is broken in every variant (blocky
+   multicolour / stripes): its G-buffer draw is frame-draw 429 of fpab_cap (PSO 0e41bae12ba6a4eb, 3348 verts,
+   DXT1/DXT45 1024x1024 at 0x0994CD00/0x0984CC80/0x09B4CE00/0x0A0A2480/0x099F7800/0x09F4CF00). Looks like DXT
+   decoded from stale or not-yet-streamed VRAM: NEXT check those textures (LD_TEXRGBA_DUMP=86/88, tex-refresh).
    FP BISECT (fpab_N frame 14400 left wall): mask 0 stripes 53% black, mask 1 textured 20%, mask 3 81%, 7 86%,
    15 90% -> bit 2 (fp16 rounding _rsx_q16) blacks the wall. Default BL_FP_FIX now 13. fpab_cap: G-buffer wall is
    fine; composite 0x0CFB0000 goes black from its first draw (PSO 78e8b1103a73d7c8 / d2b0b13e54f02a27 fullscreen
