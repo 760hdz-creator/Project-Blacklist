@@ -125,7 +125,24 @@ fb_run100 (scratch/run100.sh) = FP32_RT=1 + draw CSV + LD_DRAW_DUMP at 14400: fi
     texture_content_hash 4.3% (per-frame full-span rehash of every used texture), get_pso 2.9%. SPU "spurs pm"
     threads ~50% running each, 16% of samples in spu_lockline_lock (atomic reservation contention), spu_wrch 8%;
     "spurs jc 0" 72% running, VCRUNTIME (memcpy) 22%. PPU threads mostly waiting.
-  - fb_run126: bl_tex_hint.inc (hinted index first in texture_srv_slot, BLACKLIST_TEX_HINT=0 off) fps test.
+  - fb_run126 (cb8a442, bl_tex_hint.inc): draw_cpu 53.5 -> 32.0 ms per drawn frame, 12.8 presents/s (was 11.9),
+    p50 120 ms, 0 problems.
+  - RESUME HERE (2026-11-30 ~8:30 PM, single terminal). World renders correctly (NV0039 fix), stable 900 s runs.
+    Gameplay ~12.8 presents/s (~7-8 drawn frames/s). Run recipe: the standard one WITHOUT BLACKLIST_JQ_OVERLAY=0
+    (scratch/run124.sh is the template; add BLACKLIST_FRAMETIME=700,880 for fps, BLACKLIST_HOSTPROF=720,780 for
+    the sampler). build/d3d12 is configured with -DBL_PERF_PROFILE=ON ([rsx-perf] lines + /MAP); fine for dev.
+    fps queue, in order:
+    1. spu_lockline_lock = ONE global spinlock (external/ps3recomp/runtime/spu/spu_coherency.c:50) for every SPU
+       GETLLAR/PUTLLC and every coherent PPU store; ~16% of each "spurs pm" thread's samples. Idea: shard by
+       1 KiB block (a bitmap byte covers 8 lines = 1 KiB, so one shard per byte keeps the bitmap RMW safe);
+       the SPU-context table written under the lock needs its own lock. Patch via src/compat, upstream
+       untouched; verify with stability runs (lin_guard/pure-virtual counts) before fps.
+    2. texture_content_hash (4.3%): full-span rehash of every used texture every frame -> hash only when the
+       guest wrote the range (write tracking) or sample-hash big textures.
+    3. sink_end_impl 4.7%, get_pso 2.9% (render thread).
+    4. Who is the critical path: render thread runs only ~36%, PPU threads mostly wait (JQ jobs / RSX labels):
+       re-run BLACKLIST_HOSTPROF after 1-2 and compare.
+    Then: level transition test, write-up of reusable PS3 findings (memory: ps3-recomp-reference-goal).
   - NEXT (old): re-test BL_FP_FIX bit 2 (_rsx_q16) with the mip clamp (its "black wall" was likely this bug), then
     rainbow poles, then fps (3 sync flushes/frame).
   - Side fix (fb_run107, default ON, src/compat/live_draw/bl_dxt_surf_alias.inc, BLACKLIST_DXT_SURF=0 = off): DXT
