@@ -673,6 +673,22 @@ _Thread_local int bl_svc_from_interp@SEMI@ /* Project Blacklist: kernel service 
 # and never fetched a job.
 bl_patch_upstream(runtime/spu/spu_channels.c
     REPLACE
+        # BLACKLIST_PUTLLC_BACKOFF (src/compat/bl_lockline_stats.inc), A/B only.
+        "        spu_lockline_unlock()@SEMI@
+        if (ctx->atomic_stat == 0) {
+            spu_taskset_line_committed(ea & ~127u)@SEMI@"
+        "        spu_lockline_unlock()@SEMI@
+        if (ctx->atomic_stat != 0) { extern void bl_putllc_backoff(void)@SEMI@ bl_putllc_backoff()@SEMI@ } /* Project Blacklist */
+        if (ctx->atomic_stat == 0) {
+            spu_taskset_line_committed(ea & ~127u)@SEMI@"
+        # BLACKLIST_LOCKLINE_STATS: PUTLLC commits per line (src/compat/bl_lockline_stats.inc).
+        "        spu_lockline_lock()@SEMI@
+        if (ctx->resv_valid && ctx->resv_ea == ea &&"
+        "        spu_lockline_lock()@SEMI@
+        { extern void bl_lls_note_putllc(uint32_t, int, int, uint32_t, int)@SEMI@ /* Project Blacklist */
+          bl_lls_note_putllc(ea, ctx->resv_valid && ctx->resv_ea == ea, memcmp(mem, ls, MFC_ATOMIC_LINE) == 0, (uint32_t)ctx->pc, ctx->image_id)@SEMI@
+          if (ctx->resv_valid && ctx->resv_ea == ea) { extern void bl_lls_diff_putllc(uint32_t, const uint8_t*, const uint8_t*, uint32_t, int)@SEMI@ bl_lls_diff_putllc(ea, (const uint8_t*)mem, (const uint8_t*)ls, (uint32_t)ctx->pc, ctx->image_id)@SEMI@ } }
+        if (ctx->resv_valid && ctx->resv_ea == ea &&"
         "        extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls, g_spurs_pm_exited@SEMI@"
         "        extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls, g_spurs_pm_exited@SEMI@
         extern _Thread_local int bl_svc_from_interp@SEMI@ const int bl_fi = bl_svc_from_interp@SEMI@ bl_svc_from_interp = 0@SEMI@ /* Project Blacklist */"
@@ -710,6 +726,21 @@ int spu_overlay_register_verified_sig(const uint8_t sig[16], uint32_t load_lsa,
 }
 void spu_overlay_register_sig(const uint8_t sig[16], int image_id)"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/compat/bl_fifoput_diag.inc")
+
+# Diagnostics: BLACKLIST_LOCKLINE_STATS=<s> prints spu_lockline_lock contention and hold
+# time per call site every <s> seconds (src/compat/bl_lockline_stats.inc). Off = upstream lock.
+bl_patch_upstream(runtime/spu/spu_coherency.c
+    REPLACE
+        "void spu_lockline_lock(void)
+{
+    static int s_sleep = -1@SEMI@"
+        "static void bl_lockline_lock_upstream(void)   /* Project Blacklist: wrapped below */
+{
+    static int s_sleep = -1@SEMI@"
+        "void spu_lockline_unlock(void) { _InterlockedExchange(&g_lockline, 0)@SEMI@ }"
+        "#include <string.h>
+#include \"${CMAKE_CURRENT_SOURCE_DIR}/src/compat/bl_lockline_stats.inc\""
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/compat/bl_lockline_stats.inc")
 
 # Diagnostics: BLACKLIST_DIAG_JOBSIZE=<bytes> dumps a job's LS layout + descriptor (src/compat/job_diag.c).
 bl_patch_upstream(runtime/spu/spurs_job.c

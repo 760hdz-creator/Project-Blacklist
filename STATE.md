@@ -132,7 +132,20 @@ fb_run100 (scratch/run100.sh) = FP32_RT=1 + draw CSV + LD_DRAW_DUMP at 14400: fi
     (scratch/run124.sh is the template; add BLACKLIST_FRAMETIME=700,880 for fps, BLACKLIST_HOSTPROF=720,780 for
     the sampler). build/d3d12 is configured with -DBL_PERF_PROFILE=ON ([rsx-perf] lines + /MAP); fine for dev.
     fps queue, in order:
-    1. spu_lockline_lock = ONE global spinlock (external/ps3recomp/runtime/spu/spu_coherency.c:50) for every SPU
+    1. DONE / CLOSED 2026-11-30 ~6:40 PM (lock instrumentation, src/compat/bl_lockline_stats.inc):
+       BLACKLIST_LOCKLINE_STATS=<s> prints per call site (rva; symbolize with build/d3d12/ProjectBlacklist.map,
+       VA = 0x140000000 + rva) acquires/contended/wait/hold, plus PUTLLC per line (resv lost, unchanged data)
+       and every 2^18th commit's changed words. Costs ~5% fps when on (fb_run127 12.2 vs fb_run126 12.8).
+       Finding (fb_run127-130): 3-4M acquires/s all run; 85% = PUTLLC (spu_wrch+0x1268), ~13% PUTLLUC
+       (+0x1075); GETLLAR slow path and PPU coherent stores are negligible. ALL PUTLLCs hit ONE line,
+       0x11390A00 = the JobQueue header: 7 JQ policy modules (img 832307498) take/release a spinlock bit
+       (word +0x64, 0x00010800 <-> 0x00018800; take pc 0x1A50, release pc 0x2F20) ~1M times/s, 68% of
+       PUTLLCs fail (reservation lost), unchanged-data commits = 0. Lock held ~27% of wall time, 50% of
+       acquires contended, s_coh_n 7 (no leak). SHARDING IS USELESS (one line).
+       A/B fb_run131 BLACKLIST_PUTLLC_BACKOFF=1000 (pauses after a failed PUTLLC, default 0): lock wait
+       7.1 s -> 0.75 s per 10 s, PUTLLC fails 68% -> 13%, fps 12.2 -> 12.6, p50 124 -> 120 ms. Small: the
+       lock is NOT the frame's critical path. Backoff left OFF (gain within ~noise; not stability-tested).
+    1-old. spu_lockline_lock = ONE global spinlock (external/ps3recomp/runtime/spu/spu_coherency.c:50) for every SPU
        GETLLAR/PUTLLC and every coherent PPU store; ~16% of each "spurs pm" thread's samples. Idea: shard by
        1 KiB block (a bitmap byte covers 8 lines = 1 KiB, so one shard per byte keeps the bitmap RMW safe);
        the SPU-context table written under the lock needs its own lock. Patch via src/compat, upstream
