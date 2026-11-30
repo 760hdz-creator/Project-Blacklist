@@ -31,6 +31,14 @@ first, 60 fps last):
    left wall is black again (87.6% at frame 14400). Same symptom as _rsx_q16: a value that clamping hid (>1 or
    fp16-range) likely turns into NaN/inf on that wall. Float fixes stay default OFF. NEXT: bisect the three float
    switches (one 900 s run each), then find the NaN source (LD_DRAW_DUMP from 14400, composite 0x0CFB0000).
+   INPUT WORKS (input_run1, 2026-11-30 ~3:45 AM): PAD_STICK="128,0,200,128,560,800" (left stick forward + slight
+   right turn, seconds) moves Sam and the camera in gameplay: frame dumps (LD_FRAME_DUMP_FROM=12900, every 120)
+   show him crouched with goggles on, in new positions through grass and along the water. Run reached frame
+   18208 in 900 s (run99: 15072), 0 aborts, present pacer on (waits on 59% of gameplay frames, avg 17 ms, at
+   its 50 ms clamp: it does pace gameplay; no fps loss seen). Shader work: session F found the wall
+   (0e41bae1 = corpus 1103) and ambient (d2b0b13e = corpus 0174) FPs translate correctly on synthetic inputs
+   (fp_check); the dark/black comes from real inputs -> FP pixel tracer (session F + Codex/Gemini building it,
+   runtime part BLACKLIST_FP_TRACE goes to the game terminal). FP bytes per CSV key: LD_FP_DUMP=<dir>.
    INTRO VIDEO GLITCH = PRESENT JUDDER (2026-11-30 ~2:30 AM). scripts/video_check.py (Codex wrote it, Gemini
    reviewed, 11 tests) on vid_run1 (BLACKLIST_VIDEO_LOG=1 LD_TEX_RACE=1 BLACKLIST_FRAMETIME SPU_INTERP_STATS):
    Bink decode 29.6 fps, 2% held, 0 Y/chroma mismatch, 0.012% torn, SPU interpreter IDLE in the video (no
