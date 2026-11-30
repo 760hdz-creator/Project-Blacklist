@@ -375,7 +375,53 @@ static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)"
                     t.format & 0xFF, t.width, t.height)@SEMI@"
         "            fprintf(file, \"%u:%u:%X:%02X:%ux%u rm%u=%04X \", u, t.location, t.offset,
                     t.format & 0xFF, t.width, t.height, u, t.remap & 0xFFFFu)@SEMI@"
-    DEPENDS "${LD_COMPAT_DIR}/bl_volume_tex.inc" "${LD_COMPAT_DIR}/bl_b8_alpha.inc" "${LD_COMPAT_DIR}/bl_zeta_color.inc" "${LD_COMPAT_DIR}/bl_alias_reinterp.inc" "${LD_COMPAT_DIR}/bl_draw_dump_mrt.inc"
+        # Float colour surfaces (src/compat/live_draw/bl_float_rt.inc, both default off): BLACKLIST_FP32_RT=1 keeps
+        # the FP32 exposure chain (SURFACE_FORMAT 0xC) as FP16 instead of RGBA8; BLACKLIST_ALPHA_REF_FIX=1 decodes
+        # the alpha reference of FP16/FP32 targets as a float (upstream checks formats 14-16 instead of 11-13).
+        "static void decode_render_state(render_state_t* rs)
+{"
+        "#include \"${LD_COMPAT_DIR}/bl_float_rt.inc\"
+static void decode_render_state(render_state_t* rs)
+{"
+        "    rs->alpha_ref_format = alpha_surface.color_format@SEMI@
+    rs->rt_fp16 = alpha_surface.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16@SEMI@"
+        "    rs->alpha_ref_format = bl_alpha_ref_fmt(alpha_surface.color_format)@SEMI@
+    rs->rt_fp16 = (u32)bl_color_fmt_fp16(alpha_surface.color_format)@SEMI@"
+        "                                 sf.clip_w, sf.clip_h,
+                                 sf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16"
+        "                                 sf.clip_w, sf.clip_h,
+                                 bl_color_fmt_fp16(sf.color_format)"
+        "                                      msf.clip_w, msf.clip_h,
+                                      msf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16"
+        "                                      msf.clip_w, msf.clip_h,
+                                      bl_color_fmt_fp16(msf.color_format)"
+        # Float data textures (src/compat/live_draw/bl_float_tex.inc, BLACKLIST_FLOAT_TEX=1, default off): 0x9A/0x9B
+        # uploaded raw as FP16/FP32 (upstream: 0x9A clamped through RGBA8, 0x9B white); SRV maps the remap.
+        "static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
+{"
+        "#include \"${LD_COMPAT_DIR}/bl_float_tex.inc\"
+static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
+{
+    if (bl_float_tex_dxgi(t) != DXGI_FORMAT_UNKNOWN) return bl_float_tex_decode(t)@SEMI@"
+        "    } else {
+        srv_write(SRV_TEXTURE_BASE + index, entry->tex)@SEMI@
+    }
+}"
+        "    } else if (!bl_float_tex_srv(index, entry)) {
+        srv_write(SRV_TEXTURE_BASE + index, entry->tex)@SEMI@
+    }
+}"
+        # texture_source_span: W32 float is 16 B/texel (upstream returned 0, so its content hash never refreshed).
+        "    case RSX_TEX_FMT_W16Z16Y16X16_FLOAT: texel_size = 8@SEMI@ break@SEMI@
+    case TEX_FMT_A8R8G8B8:
+    case TEX_FMT_DEPTH24_D8: texel_size = 4@SEMI@ break@SEMI@
+    default: return 0@SEMI@"
+        "    case RSX_TEX_FMT_W16Z16Y16X16_FLOAT: texel_size = 8@SEMI@ break@SEMI@
+    case RSX_TEX_FMT_W32Z32Y32X32_FLOAT: texel_size = 16@SEMI@ break@SEMI@
+    case TEX_FMT_A8R8G8B8:
+    case TEX_FMT_DEPTH24_D8: texel_size = 4@SEMI@ break@SEMI@
+    default: return 0@SEMI@"
+    DEPENDS "${LD_COMPAT_DIR}/bl_float_rt.inc" "${LD_COMPAT_DIR}/bl_float_tex.inc" "${LD_COMPAT_DIR}/bl_volume_tex.inc" "${LD_COMPAT_DIR}/bl_b8_alpha.inc" "${LD_COMPAT_DIR}/bl_zeta_color.inc" "${LD_COMPAT_DIR}/bl_alias_reinterp.inc" "${LD_COMPAT_DIR}/bl_draw_dump_mrt.inc"
             "${LD_COMPAT_DIR}/bl_zeta_reuse.inc" "${LD_COMPAT_DIR}/bl_pso_manifest.inc"
             "${LD_COMPAT_DIR}/bl_pso_timing.inc")
 
@@ -427,7 +473,29 @@ bl_patch_upstream(runtime/syscalls/sys_event.c
                     extern void ppu_dump_guest_stack(ppu_context*, const char*)@SEMI@ ppu_dump_guest_stack(ctx, \"longwait\")@SEMI@ fflush(stderr)@SEMI@ } }"
         # Log volume: a full queue is routine in gameplay (~530K lines per 1200 s run).
         "fprintf(stderr, \"[evt] port_send(port=%u): queue %d FULL -> EBUSY%c\","
-        "if (ps3_log_verbose()) fprintf(stderr, \"[evt] port_send(port=%u): queue %d FULL -> EBUSY%c\",")
+        "if (ps3_log_verbose()) fprintf(stderr, \"[evt] port_send(port=%u): queue %d FULL -> EBUSY%c\","
+        # HAL worker stop race (src/compat/bl_hal_stop.inc, boots b9/b10 2026-11-29): the owner's stop-wait must not
+        # return before the worker's "done" send, else the object is freed under the worker's OnExit call.
+        "int64_t sys_event_queue_receive(ppu_context* ctx)
+{"
+        "#include \"${CMAKE_CURRENT_SOURCE_DIR}/src/compat/bl_hal_stop.inc\"
+int64_t sys_event_queue_receive(ppu_context* ctx)
+{"
+        "    const int64_t rc = event_queue_receive_pinned(ctx, q, queue_id, event_addr, timeout_us)@SEMI@
+    event_queue_end(queue_id)@SEMI@
+    return rc@SEMI@"
+        "    uint32_t bl_hal_tid = 0@SEMI@
+    const uint32_t bl_hal_obj = bl_hal_stop_enter(ctx, queue_id, timeout_us, &bl_hal_tid)@SEMI@
+    const int64_t rc = event_queue_receive_pinned(ctx, q, queue_id, event_addr, timeout_us)@SEMI@
+    event_queue_end(queue_id)@SEMI@
+    if (bl_hal_obj) bl_hal_stop_leave(ctx, bl_hal_obj, bl_hal_tid, rc)@SEMI@
+    return rc@SEMI@"
+        "    uint64_t data3   = LV2_ARG_U64(ctx, 3)@SEMI@
+    static int s_send_stack"
+        "    uint64_t data3   = LV2_ARG_U64(ctx, 3)@SEMI@
+    bl_hal_note_send(ctx, port_id)@SEMI@
+    static int s_send_stack"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/compat/bl_hal_stop.inc")
 
 # Log volume: the per-task SPU workload prints (~470K lines per 1200 s run) only with
 # PS3_VERBOSE. All guest threads print through one FILE lock (see ps3_log.h).
