@@ -31,6 +31,16 @@ first, 60 fps last):
    left wall is black again (87.6% at frame 14400). Same symptom as _rsx_q16: a value that clamping hid (>1 or
    fp16-range) likely turns into NaN/inf on that wall. Float fixes stay default OFF. NEXT: bisect the three float
    switches (one 900 s run each), then find the NaN source (LD_DRAW_DUMP from 14400, composite 0x0CFB0000).
+   WALL TEXTURES CHECKED (fb_run89-93, src/compat/live_draw/bl_tex_watch.inc + tools/tex_check from session
+   F): BLACKLIST_TEX_DUMP_AT=<frame> dumps every texture bound in the first frame >= <frame> to
+   scratch/texwatch/bound_<OFF>_<FMT>.dds/.bin (BLACKLIST_TEX_WATCH=all|<offsets> logs/dumps decodes; the counter can
+   skip frames, load timing differs per run). fb_run93 frame 14400: the terrain layer-blend draws (PSO
+   0e41bae12ba6a4eb, = fpab_cap draw 429 that writes the 'wall' region) bind 13 units, ALL valid: DXT1 albedo layers
+   (units 0/2/4), DXT5 normals remap AA22 (1/3), DXT5 (5), 8x8 constants, DXT5 128x128 (9), B8 512x512 swizzled road
+   mask (12, clean image). The DXT path decodes correctly (200 load dumps match Pillow), textures are decoded once and
+   never change. So the blocky/black wall is NOT texture data: next suspects are the FP translation of this PSO
+   (layer blend math, unit 12 B8 remap AAFF) or vertex attributes/UVs. Next: dump this PSO's HLSL (LD_HLSL_DUMP) and
+   run its FP ucode through tools/fp_check with the real constants.
    FLOAT SWITCH BISECT (fb_run86-88, one switch each, 900 s, 0 aborts each; wall black% at 13200/14400/15600):
    baseline run84 14/16/16, FLOAT_TEX run86 8/43/44 (walls visible, orange stripes), FP32_RT run87 78/83/81 (walls
    BLACK = the culprit of run85), ALPHA_REF_FIX run88 29/38/37 (walls visible, noisy). Camera differs per run, so

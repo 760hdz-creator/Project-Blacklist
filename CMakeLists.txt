@@ -400,8 +400,10 @@ static void decode_render_state(render_state_t* rs)
         "static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
 {"
         "#include \"${LD_COMPAT_DIR}/bl_float_tex.inc\"
+#include \"${LD_COMPAT_DIR}/bl_tex_watch.inc\"
 static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
 {
+    bl_tex_watch(t)@SEMI@
     if (bl_float_tex_dxgi(t) != DXGI_FORMAT_UNKNOWN) return bl_float_tex_decode(t)@SEMI@"
         "    } else {
         srv_write(SRV_TEXTURE_BASE + index, entry->tex)@SEMI@
@@ -411,6 +413,12 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
         srv_write(SRV_TEXTURE_BASE + index, entry->tex)@SEMI@
     }
 }"
+        # BLACKLIST_TEX_DUMP_AT=<frame> (bl_tex_watch.inc): dump every texture bound in that frame.
+        "        if (!t.enabled) continue@SEMI@
+        texture_mask |= 1u << u@SEMI@"
+        "        if (!t.enabled) continue@SEMI@
+        bl_tex_dump_bound(&t)@SEMI@
+        texture_mask |= 1u << u@SEMI@"
         # texture_source_span: W32 float is 16 B/texel (upstream returned 0, so its content hash never refreshed).
         "    case RSX_TEX_FMT_W16Z16Y16X16_FLOAT: texel_size = 8@SEMI@ break@SEMI@
     case TEX_FMT_A8R8G8B8:
@@ -421,7 +429,7 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
     case TEX_FMT_A8R8G8B8:
     case TEX_FMT_DEPTH24_D8: texel_size = 4@SEMI@ break@SEMI@
     default: return 0@SEMI@"
-    DEPENDS "${LD_COMPAT_DIR}/bl_float_rt.inc" "${LD_COMPAT_DIR}/bl_float_tex.inc" "${LD_COMPAT_DIR}/bl_volume_tex.inc" "${LD_COMPAT_DIR}/bl_b8_alpha.inc" "${LD_COMPAT_DIR}/bl_zeta_color.inc" "${LD_COMPAT_DIR}/bl_alias_reinterp.inc" "${LD_COMPAT_DIR}/bl_draw_dump_mrt.inc"
+    DEPENDS "${LD_COMPAT_DIR}/bl_float_rt.inc" "${LD_COMPAT_DIR}/bl_float_tex.inc" "${LD_COMPAT_DIR}/bl_tex_watch.inc" "${LD_COMPAT_DIR}/bl_volume_tex.inc" "${LD_COMPAT_DIR}/bl_b8_alpha.inc" "${LD_COMPAT_DIR}/bl_zeta_color.inc" "${LD_COMPAT_DIR}/bl_alias_reinterp.inc" "${LD_COMPAT_DIR}/bl_draw_dump_mrt.inc"
             "${LD_COMPAT_DIR}/bl_zeta_reuse.inc" "${LD_COMPAT_DIR}/bl_pso_manifest.inc"
             "${LD_COMPAT_DIR}/bl_pso_timing.inc")
 
