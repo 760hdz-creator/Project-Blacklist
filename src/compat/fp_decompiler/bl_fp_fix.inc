@@ -30,9 +30,10 @@
  * BL_FP_FIX=0 turns all of it off (upstream output, for A/B runs); any other
  * value is a mask of the parts kept: 1 = destination precision (1), 2 = fp16
  * rounding (4), 4 = aliasing and raw packed words (2, 3), 8 = flow-control
- * condition on any lane (below). Unset = 13 (bit 2 off, 2026-11-29: the fpab bisect, out/m5/fpab_N frame 14400,
- * left wall: mask 1 textured sandbags, masks 3/7/15 81-90% pixels exactly black; fp16 rounding is the cause,
- * the draw it breaks is still to be found in out/m5/fpab_cap). The SRC2
+ * condition on any lane (below). Unset = 15 (all on). Bit 2 was off 2026-11-29..30 after the fpab bisect
+ * (masks 3/7/15 left 81-90% of the left wall black); that black came from dropped NV0039 texture copies
+ * (streamed textures with zero mips / stale data, fixed in src/compat/gcm_2d/bl_nv0039.inc). fb_run115
+ * (BL_FP_FIX=15 + that fix) frame 14400 matches the mask-13 run (13.4% vs 14.7% black pixels). The SRC2
  * abs decode fix in fp_patch.cmake is a plain decode correction and stays on.
  */
 
@@ -44,7 +45,7 @@ typedef struct {
 static int bl_fp_fix_enabled(void)
 {
     const char* e = ps3_env_once("BL_FP_FIX");
-    return (e && e[0]) ? (int)(strtoul(e, NULL, 0) & 15u) : 13;
+    return (e && e[0]) ? (int)(strtoul(e, NULL, 0) & 15u) : 15;
 }
 
 static int bl_fp_is_pack(u32 op)
