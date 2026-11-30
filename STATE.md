@@ -74,6 +74,16 @@ fb_run100 (scratch/run100.sh) = FP32_RT=1 + draw CSV + LD_DRAW_DUMP at 14400: fi
     wall samples the zero mips -> G-buffer plane D floor -> ambient 3e-8 -> black. ROOT CAUSE = guest mip levels of
     streamed textures never filled. NEXT: fb_run109 = same without BLACKLIST_STREAM_BUDGET (it zeroes LEAD::Stream's
     budget floats; docs/SECTOR_STREAMING.md mentions a TextureMipsAtlas) -> are the mips filled then?
+  - fb_run109 (no BLACKLIST_STREAM_BUDGET): same zero mips (25 of 83 bound textures >= 512) -> not the budget.
+  - FIX (2026-11-30 ~2:30 PM, default ON, src/compat/live_draw/bl_mip_clamp.inc, BLACKLIST_MIP_CLAMP=0 = off):
+    decode_guest_texture's 2D DXT path uploads only the levels before the first all-zero level (base non-zero).
+    fb_run110 (DEFAULT config): wall trace units 0-5 now sample real data, plane D (0.54,0.80,0.67) instead of
+    0.0255; frame 14400 right hillside/grass/guardrail textured and lit (was black), left bank still dim.
+    Remaining visible: rainbow-striped poles/tree trunks (top of frame) = next texture issue. Why the guest mip
+    levels stay zero is still unknown (game-side streaming path not emulated?); the clamp re-decodes the full
+    chain if they ever fill (refresh hash covers the span).
+  - NEXT: re-test BL_FP_FIX bit 2 (_rsx_q16) with the mip clamp (its "black wall" was likely this bug), then
+    rainbow poles, then fps (3 sync flushes/frame).
   - Side fix (fb_run107, default ON, src/compat/live_draw/bl_dxt_surf_alias.inc, BLACKLIST_DXT_SURF=0 = off): DXT
     texture units were bound to stale gen=0 render surfaces at the same address (4096+ hits by frame 12483, e.g.
     0x08215700 128x128 -> 640x1 RT). Not the wall's cause; visual effect not checked yet.
