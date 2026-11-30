@@ -18,7 +18,19 @@ CHUNK_BYTES = {0x81: 1, 0x85: 4, 0x86: 8, 0x87: 16, 0x88: 16}
 IDENTITY = 0xAAE4
 SEAM_LIMIT = 1.6
 COHERENCE_LIMIT = 0.90
-VERDICTS = ("ZERO", "PARTIAL", "FLAT", "NOISY", "OK")
+VERDICTS = ("ZERO", "PARTIAL", "FLAT", "NOISY", "GRAINY", "OK")
+# NOISY vs GRAINY: both have no block-to-block structure (coh >= 0.90). Real fine-grain textures
+# (rock detail, dither/noise maps) keep seam near 1 (0.99-1.15 in fb_run93); garbage read as
+# DXT shows its block edges (random DXT1 1.55, DXT5 2.05). Raw formats have no blocks, so random
+# raw bytes also land in GRAINY.
+GRAIN_SEAM = 1.3
+# hypo: below this max-min RGB range the seam score is quantisation noise (fb_run93 0x078C1500,
+# a flat 123-132 normal map, "won" a 16-bit swap).
+FLAT_RANGE = 24
+
+
+def channel_range(rgba):
+    return max(max(rgba[c::4]) - min(rgba[c::4]) for c in range(3)) if rgba else 0
 DUMP_NAME = re.compile(r"([0-9a-f]{8})_f(\d+)_(\d+)\.(dds|bin)", re.I)
 # BLACKLIST_TEX_DUMP_AT=<frame>: every texture bound in that frame, once per offset+format.
 BOUND_NAME = re.compile(r"bound_([0-9a-f]{8})_([0-9a-f]{2})\.(dds|bin)", re.I)
@@ -320,7 +332,8 @@ def rank_hypotheses(texture):
         if not ranked:
             baseline = accepted = result
             accepted_pixels = rgba
-        elif (score is not None and baseline.score is not None and
+            too_flat = channel_range(rgba) < FLAT_RANGE
+        elif (not too_flat and score is not None and baseline.score is not None and
               score < SEAM_LIMIT and score <= 0.75 * baseline.score and
               score < score_key(accepted)):
             accepted, accepted_pixels = result, rgba
@@ -360,6 +373,14 @@ def scan_texture(texture, remap):
     return line, rgba
 
 
+def storage_zero_flags(texture):
+    """All-zero flag per stored chunk in memory order (a BC block, or 16 raw texels)."""
+    step = texture.chunk_size * (1 if texture.fmt in FOURCC.values() else 16)
+    data = texture.data
+    zero = bytes(step)
+    return [data[i:i + step] == zero[:len(data) - i] for i in range(0, len(data), step)]
+
+
 def scan_statistics(texture, remap):
     rgba = decode(texture)
     w, h = texture.width, texture.height
@@ -385,27 +406,45 @@ def scan_statistics(texture, remap):
     zero = zero_count / count
     luma = pixel_luma(rgba)
     score = seam_from_luma(luma, w, h)
-    coh = coherence_from_luma(luma, w, h)
     details = ""
     if not compressed:
         if all(map(power_of_two, (w, h))):
-            swizzled = seam(decode(texture, morton=True), w, h)
+            swizzled_rgba = decode(texture, morton=True)
+            swizzled_luma = pixel_luma(swizzled_rgba)
+            swizzled = seam_from_luma(swizzled_luma, w, h)
             linear_key = 0 if score is None else score
             swizzled_key = 0 if swizzled is None else swizzled
             smoother = ("swizzled" if swizzled_key < linear_key else
                         "linear" if linear_key < swizzled_key else "tie")
             details += f" swizzled_seam={score_text(swizzled)} smoother={smoother}"
+            if smoother == "swizzled":
+                # Judge (and write) the texture in the layout that explains it: a Morton-stored
+                # mask read linearly looks like scattered zero rows and noise (fb_run93 unit 12).
+                rgba, luma = swizzled_rgba, swizzled_luma
         else:
             details += " smoother=linear (swizzled unavailable)"
+    coh = coherence_from_luma(luma, w, h)
+    # Data that has not been streamed in yet is a zero run at the start or end of the buffer.
+    # Zero blocks elsewhere are usually real black (DXT) or empty mask areas, so they only show
+    # up in zero_blk%, not in the verdict.
+    flags = storage_zero_flags(texture)
+    head = next((i for i, z in enumerate(flags) if not z), len(flags))
+    tail = next((i for i, z in enumerate(reversed(flags)) if not z), len(flags))
+    edge = max(head, tail) / max(len(flags), 1)
     if zero >= 0.95:
         verdict = "ZERO"
-    elif zero >= 0.05:
+    elif edge >= 0.05:
         verdict = "PARTIAL"
-        details += f" nonzero_rows={first}-{last}"
+        details += (f" zero_head%={100 * head / len(flags):.2f}"
+                    f" zero_tail%={100 * tail / len(flags):.2f}")
+        if compressed:
+            details += f" nonzero_rows={first}-{last}"
     elif coh is None:
         verdict = "FLAT"
+    elif channel_range(rgba) < FLAT_RANGE:
+        verdict = "FLAT"  # near-constant: coherence and seam measure quantisation noise
     elif coh >= COHERENCE_LIMIT:
-        verdict = "NOISY"
+        verdict = "GRAINY" if score is not None and score < GRAIN_SEAM else "NOISY"
     else:
         verdict = "OK"
 
@@ -626,7 +665,10 @@ def command_hypo(args):
     best = ranked[0]
     print(f"as-stored seam={score_text(baseline.score)}"
           f" best={best.name} seam={score_text(best.score)}")
-    if accepted == baseline:
+    spread = channel_range(decode(texture))
+    if spread < FLAT_RANGE:
+        print(f"too flat to judge layout (RGB range {spread} < {FLAT_RANGE})")
+    elif accepted == baseline:
         print("as-stored is the best explanation")
     else:
         print(f"winner={accepted.name}")

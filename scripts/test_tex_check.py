@@ -124,7 +124,7 @@ def test_scoring():
     zeros = tc.Texture(0x86, 32, 32, bytes(len(data)))
     partial = tc.Texture(0x86, 32, 32, bytes(len(data) // 2) + data[len(data) // 2:])
     assert "verdict=ZERO" in tc.scan_texture(zeros, None)[0]
-    assert "verdict=PARTIAL nonzero_rows=4-7" in tc.scan_texture(partial, None)[0]
+    assert "verdict=PARTIAL zero_head%=50.00 zero_tail%=0.00 nonzero_rows=4-7" in tc.scan_texture(partial, None)[0]
     assert tc.compare(zeros, partial) == (
         "differing_blk%=50.00 rows=4-7 zero_to_nonzero=32 nonzero_to_zero=0 pattern=band")
 
@@ -175,7 +175,7 @@ def test_cli(root):
     scan = invoke("scan", dumps, "--log", log, "--out", output)
     assert "fmt=0x81 8x8 remap=0xAAFF" in scan
     assert "frame=11 seq=1 fmt=0x86 32x32 remap=0xAA22" in scan
-    assert "verdict=ZERO" in scan and "verdict=PARTIAL nonzero_rows=4-7" in scan
+    assert "verdict=ZERO" in scan and "verdict=PARTIAL zero_head%=50.00 zero_tail%=0.00 nonzero_rows=4-7" in scan
     rgb_header = b"P6\n32 32\n255\n"
     alpha_header = b"P5\n32 32\n255\n"
     ppm = (output / (second.stem + ".ppm")).read_bytes()
@@ -184,8 +184,8 @@ def test_cli(root):
     assert pgm == alpha_header + bytes((255,)) * (32 * 32)
     summary = scan.splitlines()[-1]
     assert summary == (
-        "summary ZERO=1 PARTIAL=1 FLAT=0 NOISY=1 OK=0"
-        " ZERO_offsets=0x0994CD00 PARTIAL_offsets=0x0994CD00 NOISY_offsets=0x097A2180"
+        "summary ZERO=1 PARTIAL=1 FLAT=0 NOISY=0 GRAINY=1 OK=0"
+        " ZERO_offsets=0x0994CD00 PARTIAL_offsets=0x0994CD00 NOISY_offsets=-"
     ), summary
     assert "coh=flat" in scan
     assert invoke("scan", dumps, "--log", log, "--out", output) == scan
@@ -254,7 +254,28 @@ def test_bound_dumps(root):
     assert "bound fmt=0x81 8x8 remap=0xAAFF" in rows and "no dump" not in rows, rows
 
 
+def test_swizzled_mask():
+    """fb_run93 unit 12: a Morton-stored B8 road mask, mostly zero, must not be called PARTIAL."""
+    size = 32
+    stored = bytearray(size * size)
+    for y in range(size):
+        for x in range(size):
+            if abs(x - (8 + y // 2)) <= 2:  # a diagonal road through every quadrant
+                stored[tc.morton_index(x, y, size, size)] = 200
+    line, _ = tc.scan_texture(tc.Texture(0x81, size, size, bytes(stored)), 0xAAFF)
+    assert "smoother=swizzled" in line and "verdict=PARTIAL" not in line, line
+    assert "verdict=OK" in line, line
+    streamed = tc.Texture(0x86, 32, 32, bytes(len(gradient()) // 4) + gradient()[len(gradient()) // 4:])
+    assert "verdict=PARTIAL zero_head%=25.00" in tc.scan_texture(streamed, None)[0]
+    # near-flat texture (fb_run93 0x078C1500): no layout may "win" on quantisation noise
+    flat = b"".join(bc1((30 + (i % 3)) << 5, 30 << 5, [i % 4] * 16) for i in range(64))
+    swapped = tc.Texture(0x86, 32, 32, tc.swap_words(flat, 2))
+    ranked, accepted, _ = tc.rank_hypotheses(swapped)
+    assert accepted.name == "as stored", (accepted, ranked)
+
+
 if __name__ == "__main__":
+    test_swizzled_mask()
     test_decoding()
     test_remap_and_morton()
     test_scoring()

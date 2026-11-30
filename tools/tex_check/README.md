@@ -44,17 +44,24 @@ size from the log or draw.csv is assumed square. `draw` matches them by offset A
   differences between deterministically chosen pairs across the image.
   Lower values mean nearby blocks are more alike. `coh=flat` means the
   chosen far pairs have zero mean difference.
-- `ZERO` means at least 95% zero blocks. `PARTIAL` means at least 5% and below
-  95%, with the first and last nonzero block rows, numbered from zero.
-  After those checks, `FLAT` means coherence is undefined, `NOISY` means
-  coherence is at least 0.90, and `OK` covers lower coherence scores.
+- Raw B8/A8R8G8B8 textures are judged in whichever layout (linear or Morton-swizzled) has the
+  lower seam; `smoother=` says which, and the written PPM uses that layout.
+- `ZERO` means at least 95% zero blocks. `PARTIAL` means a run of zero blocks at the start or
+  end of the buffer covers at least 5% of it (`zero_head%`, `zero_tail%`): the pattern of data
+  that has not been streamed in yet. Zero blocks elsewhere (real black areas, empty parts of a
+  mask) only show in `zero_blk%`.
+  After those checks, `FLAT` means the texture is near-constant (RGB range below 24) or
+  coherence is undefined. If coherence is at least 0.90, nearby blocks are no more alike than
+  far ones: `GRAINY` when seam stays below 1.3 (real fine-grain or noise textures; random raw
+  bytes too), `NOISY` when the block edges show (garbage read as DXT). `OK` covers the rest.
   The summary counts dumps by verdict and lists unique offsets for
   `ZERO`, `PARTIAL`, and `NOISY`. An offset can appear in multiple lists
   if separate dumps at that offset receive different verdicts.
 - `hypo` ranks by seam and shows coherence for each candidate. It tries half
   and double block-grid widths at the same block count, and a row stride
   with one extra block. A candidate wins if its seam improves by at least
-  25% and falls below 1.6. It scores all available blocks. The chosen PPM
+  25% and falls below 1.6. A near-flat texture (RGB range below 24) never gets a winner:
+  "too flat to judge layout". It scores all available blocks. The chosen PPM
   uses the candidate's dimensions and pads any missing trailing blocks
   with black.
 - `diff` reports the changed block percentage, the first and last changed
@@ -84,3 +91,8 @@ and to 2.0–2.6 in Morton order. The tool uses seam to compare layouts.
   Morton block order and one padding block per row. On 20 clean textures it answered
   "as-stored is the best explanation" every time.
 - Speed: `scan` takes about 0.5 s per texture (90 s for 200, 512x128 to 1024x1024).
+- fb_run93, every texture bound in frame 14400 (289): the wall draw's 13 units all come out valid.
+  The first version called its B8 road mask (Morton-stored, mostly empty) `PARTIAL`, a fine-grain
+  rock texture `NOISY`, and gave a flat normal map a fake 16-bit-swap "fix". That led to the
+  swizzled-layout, edge-run `PARTIAL`, `GRAINY` and flat rules above. What is left: ZERO 3,
+  FLAT 15, GRAINY 4, NOISY 4 (DXT1 128-256 px with stripes that no layout fixes), OK 263.
