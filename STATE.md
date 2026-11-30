@@ -8,6 +8,34 @@ Read the "E handoff", "B handoff" and "C HANDOFF" blocks for detail. Order of wo
 first, 60 fps last):
 1. WAIT for the detached driver (scratch/handoff_driver.sh, exe = 739c591): no game run or relink until
    out/m5/handoff_driver.log says "all done" (~8:20 PM).
+   [2026-11-29 5:50 PM] A leftover boots_lin.sh 10 loop (5:17 PM) ran alongside the driver until killed at
+   ~5:47 PM: b2-b5 had two games at once writing the same log -> INVALID, dropped (user: not used). Verdict =
+   b1 + b6-b10. The summary's 'waited' column is a false hit on the '[quit] ... waited 0 ms' line; count
+   real lin-guard waits with grep '^\[lin-guard\].*waited'.
+   Float fixes written, NOT built yet (default off): src/compat/live_draw/bl_float_rt.inc (BLACKLIST_FP32_RT=1:
+   fmt 0xC exposure chain as FP16, was RGBA8; BLACKLIST_ALPHA_REF_FIX=1: upstream rsx_fp_alpha_ref checks
+   formats 14-16 instead of 11-13) and bl_float_tex.inc (BLACKLIST_FLOAT_TEX=1: raw FP16/FP32 data textures,
+   e.g. 512x1 0x0CA80000 read by the light pass; was clamped RGBA8). CMakeLists pairs dry-run clean (44/44).
+   [2026-11-29 7:45 PM] DRIVER RESULTS. Boots b6/b7/b8 clean (gameplay, 0 aborts, 0 [lin-guard]); b9 FATAL
+   'stuck calling 0x01BD06A0' at frame ~2272, b10 stalled (WAIT_SIGNAL loop) after the same event: HAL worker stop
+   race, NOT the lin_guard cause. Owner stop 0x00196B24 sets quit (obj+0xA7), wakes the worker (port obj+0xBC),
+   waits on queue obj+0xAC for the worker's done (port obj+0xB0, sent at 0x00197438 after OnExit vtable+0x18)
+   without checking the rc, then tears the object down (vtable+0x08). The queue can hold a STALE event, so the
+   wait returns at once and the object is freed under the worker's OnExit (r9/r10 = ASCII of reused memory).
+   Fix: src/compat/bl_hal_stop.inc (sys_event.c patch): records each worker done-send, and an owner stop-wait that
+   returns without it waits for it (3 s max), '[hal-stop] EARLY ... done seen after N ms'. BLACKLIST_HAL_JOIN=0 =
+   log only. fb_run84 confirmed: EARLY on obj 0x16A96CB0 rc=0, done 1 ms later.
+   fb_run84 (defaults: mask 13, HAL wait) 900 s, frame 16640, 0 aborts, 9 EARLY stops caught, wall not black but
+   blocky multicolour sandbag texture (mask 1 shows the same blocks: a texture issue, not FP). fb_run85 = + FP32_RT +
+   ALPHA_REF_FIX + FLOAT_TEX: 0 aborts, image ~17% darker (exposure no longer clamped), blocky texture gone, BUT the
+   left wall is black again (87.6% at frame 14400). Same symptom as _rsx_q16: a value that clamping hid (>1 or
+   fp16-range) likely turns into NaN/inf on that wall. Float fixes stay default OFF. NEXT: bisect the three float
+   switches (one 900 s run each), then find the NaN source (LD_DRAW_DUMP from 14400, composite 0x0CFB0000).
+   FP BISECT (fpab_N frame 14400 left wall): mask 0 stripes 53% black, mask 1 textured 20%, mask 3 81%, 7 86%,
+   15 90% -> bit 2 (fp16 rounding _rsx_q16) blacks the wall. Default BL_FP_FIX now 13. fpab_cap: G-buffer wall is
+   fine; composite 0x0CFB0000 goes black from its first draw (PSO 78e8b1103a73d7c8 / d2b0b13e54f02a27 fullscreen
+   lighting reading the G-buffer, tex0 0x0CFB2400 as Y16X16F). Root cause in _rsx_q16 still open (needs a mask-1
+   capture to diff, and the HLSL of d2b0b13e was not dumped).
 2. Stability verdict: out/m5/boots_lin/summary.txt (10 boots; b1 = gameplay, 0 aborts, 0 [lin-guard]).
    Any "READ THROUGH DELETED" / "shared-slot" / "cleared stale" / "waited" line says which cause of the
    pure-virtual abort fired (docs/SECTOR_STREAMING.md section 14, src/compat/lin_guard.cpp). 0 aborts in
