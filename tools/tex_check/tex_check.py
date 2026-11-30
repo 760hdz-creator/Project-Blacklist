@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+import math
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -19,6 +20,9 @@ SEAM_LIMIT = 1.6
 COHERENCE_LIMIT = 0.90
 VERDICTS = ("ZERO", "PARTIAL", "FLAT", "NOISY", "OK")
 DUMP_NAME = re.compile(r"([0-9a-f]{8})_f(\d+)_(\d+)\.(dds|bin)", re.I)
+# BLACKLIST_TEX_DUMP_AT=<frame>: every texture bound in that frame, once per offset+format.
+BOUND_NAME = re.compile(r"bound_([0-9a-f]{8})_([0-9a-f]{2})\.(dds|bin)", re.I)
+BOUND_FRAME = -1
 SIZE = re.compile(r"(\d+)[xX](\d+)")
 BINDING = re.compile(r"(\d+):(\d+):([\da-f]+):([\da-f]+):(\d+)[xX](\d+)", re.I)
 BINDING_REMAP = re.compile(r"rm(\d+)=([\da-f]+)", re.I)
@@ -485,10 +489,19 @@ def read_log(path):
 
 
 def dump_id(path):
+    """(offset, frame, seq); bound_<OFF>_<FMT> dumps get frame BOUND_FRAME and seq = format."""
     match = DUMP_NAME.fullmatch(path.name)
     if match:
         return int(match[1], 16), int(match[2]), int(match[3])
+    match = BOUND_NAME.fullmatch(path.name)
+    if match:
+        return int(match[1], 16), BOUND_FRAME, int(match[2], 16)
     return None
+
+
+def bound_format(path):
+    match = BOUND_NAME.fullmatch(path.name)
+    return int(match[2], 16) if match else None
 
 
 def dumps(directory):
@@ -498,7 +511,11 @@ def dumps(directory):
 
 def dump_metadata(path, log):
     offset, frame, _ = dump_id(path) or (None, None, None)
-    return log.get((offset, None), {}) | log.get((offset, frame), {})
+    metadata = log.get((offset, None), {}) | log.get((offset, frame), {})
+    fmt = bound_format(path)
+    if fmt is not None:
+        metadata = metadata | {"fmt": f"{fmt:X}"}
+    return metadata
 
 
 def read_texture(path, metadata=None, fmt=None, size=None, *, allow_bc_mismatch=False):
@@ -513,6 +530,10 @@ def read_texture(path, metadata=None, fmt=None, size=None, *, allow_bc_mismatch=
         metadata = metadata or {}
         fmt = fmt if fmt is not None else int(metadata.get("fmt", "0"), 16)
         size = size if size is not None else metadata.get("size")
+        if size is None and fmt in CHUNK_BYTES and bound_format(path) is not None:
+            side = math.isqrt(len(data) // CHUNK_BYTES[fmt])
+            if side * side * CHUNK_BYTES[fmt] == len(data):
+                size = f"{side}x{side}"  # bound dumps carry no size: assume square
         if fmt not in (0x81, 0x85) or size is None:
             raise ValueError(f"{path.name}: raw dump needs B8 or A8R8G8B8 format and size")
         texture = Texture(fmt, *dimensions(size), data)
@@ -535,7 +556,8 @@ def scan_dump(path, metadata, out=None):
     if out is not None:
         write_images(out / (path.stem + ".ppm"), rgba, texture.width, texture.height, alpha=True)
     remap_label = f"0x{remap:04X}" if remap is not None else "unknown"
-    return (f"offset=0x{offset:08X} frame={frame} seq={seq} fmt=0x{texture.fmt:02X}"
+    where = "bound" if frame == BOUND_FRAME else f"frame={frame} seq={seq}"
+    return (f"offset=0x{offset:08X} {where} fmt=0x{texture.fmt:02X}"
             f" {texture.width}x{texture.height} remap={remap_label} {line}"), verdict
 
 
@@ -639,7 +661,8 @@ def command_draw(args):
             fmt_label = FORMATS.get(fmt, f"0x{fmt:02X}")
             mapping = remap_words(remap) if remap is not None else "remap=unknown"
             print(f"unit={unit} offset=0x{offset:08X} fmt={fmt_label} {w}x{h} {mapping}")
-            paths = by_offset.get(offset, ())
+            paths = [path for path in by_offset.get(offset, ())
+                     if bound_format(path) in (None, fmt)]
             if not paths:
                 print("  no dump")
             for path in paths:

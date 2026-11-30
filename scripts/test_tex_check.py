@@ -232,10 +232,34 @@ def test_cli(root):
     invoke("draw", draw, error=True)
 
 
+def test_bound_dumps(root):
+    """BLACKLIST_TEX_DUMP_AT names: bound_<OFFSET>_<FMT>.dds / .bin (B8 = w*h bytes, no size)."""
+    bound = root / "bound"
+    bound.mkdir()
+    write_dds(bound / "bound_0994CD00_86.dds", gradient())
+    (bound / "bound_097A2180_81.bin").write_bytes(bytes(64))
+    (bound / "bound_097A2180_85.bin").write_bytes(bytes(range(256)))  # same offset, other format
+    scan = invoke("scan", bound, "--out", root / "bound_images")
+    assert "offset=0x0994CD00 bound fmt=0x86 32x32" in scan, scan
+    assert "offset=0x097A2180 bound fmt=0x81 8x8" in scan, scan  # square size assumed
+    assert "offset=0x097A2180 bound fmt=0x85 8x8" in scan, scan
+    draw = root / "bound_draw.csv"
+    with draw.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["draw", "frame", "pso_key", "verts", "tex"])
+        writer.writerow([429, 14400, "0e41bae1", 3348,
+                         "0:0:994CD00:86:32x32 rm0=AAE4 12:0:97A2180:81:8x8 rm12=AAFF"])
+    rows = invoke("draw", draw, "--draw", 429, "--dumps", bound)
+    assert rows.count(" bound fmt=") == 2, rows  # the 0x85 alias at 097A2180 is not this unit's
+    assert "bound fmt=0x81 8x8 remap=0xAAFF" in rows and "no dump" not in rows, rows
+
+
 if __name__ == "__main__":
     test_decoding()
     test_remap_and_morton()
     test_scoring()
     with TemporaryDirectory() as directory:
         test_cli(Path(directory))
+    with TemporaryDirectory() as directory:
+        test_bound_dumps(Path(directory))
     print("tex_check tests passed")

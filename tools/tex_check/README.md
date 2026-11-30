@@ -26,6 +26,9 @@ output directory is `tex_check_out`. DDS headers supply the format and size.
 Raw dumps need format and size from the log. `draw` can also take them from
 the selected binding. For raw `diff`, pass `--log` or `--fmt` and `--size`.
 B8 is assumed to supply the same byte to R, G, B and A before remapping.
+Dumps named `bound_<OFFSET>_<FMT>.dds|.bin` (BLACKLIST_TEX_DUMP_AT=<frame>: every texture bound in
+that frame) print `bound` instead of frame/seq and take the format from the name; a raw one with no
+size from the log or draw.csv is assumed square. `draw` matches them by offset AND format.
 
 - `zero_blk%` counts all-zero stored blocks. `const_blk%` counts blocks whose
   decoded texels are identical. Raw textures use 4×4 groups of texels.
