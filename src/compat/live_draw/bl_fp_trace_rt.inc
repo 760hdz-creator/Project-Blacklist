@@ -210,7 +210,11 @@ static ID3D12PipelineState* bl_fptr_select(const rsx_vertex_layout_plan* masked_
         const u8* uc = guest_ptr(loc, off, 16);
         const u32 size = uc ? rsx_fp_program_size(uc, 0x10000) : 0;
         uc = size ? guest_ptr(loc, off, size) : NULL;
-        if (!uc || fnv1a(uc, size, 1469598103934665603ull) != g_bl_fptr.key) return NULL;
+        /* ... or its structural hash (rsx_fp_structural_hash: opcodes without the inline constants,
+         * which the game rewrites between frames, so the byte hash only matches some frames). */
+        if (!uc || (fnv1a(uc, size, 1469598103934665603ull) != g_bl_fptr.key &&
+                    rsx_fp_structural_hash(uc, size, 1469598103934665603ull) != g_bl_fptr.key))
+            return NULL;
     }
     { static int seen; if (!seen++) fprintf(stderr, "[fp-trace] key first seen at frame %u\n", g_ld_frames); }
     if (!g_bl_fptr.pso) {

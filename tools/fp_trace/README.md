@@ -187,8 +187,17 @@ CMakeLists.txt). Unset, it changes nothing.
     BLACKLIST_FP_TRACE=<legacy PSO key hex>:<from frame>:<x>:<y>
 
 1. The target is the first draw at or after <from frame> whose draw-CSV key
-   (live_legacy_pso_key) is <key>. The selection uses key and frame, not the
-   draw index, because draw order and the camera path differ between runs.
+   (live_legacy_pso_key) is <key>, or whose fragment program bytes hash to
+   <key> (FNV-1a 64 of the ucode, as LD_FP_DUMP writes it). Prefer the ucode
+   hash: the CSV key also hashes the whole render state, which changes with
+   env switches and patches (on 2026-11-30 the ambient pass's CSV key
+   d2b0b13e54f02a27 from earlier runs never matched; its ucode hash
+   14215161ba86c565 did). The selection uses key and frame, not the draw
+   index, because draw order and the camera path differ between runs.
+
+       python -I -c "import sys; h=1469598103934665603
+       for b in open(sys.argv[1],'rb').read(): h=((h^b)*1099511628211)%2**64
+       print('%016x'%h)" <fp>.ucode
    <x>,<y> are D3D raster coordinates of the draw's target (the shader compares
    them with input.position.xy). They are on the scaled sample grid, not guest
    pixels: the result line prints the target size and the AA scale.
