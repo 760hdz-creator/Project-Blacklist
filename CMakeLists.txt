@@ -503,7 +503,7 @@ static ID3D12PipelineState* build_pso("
         pso = build_pso("
         "    if (g_bl_trace_mode)
         bl_fptr_note_translation(vi, fi, decompiled_constant_count, fp_uc, fp_size, fp_ctrl, cube_mask,
-                                 rs.alpha_test_enable, unnorm_mask)@SEMI@
+                                 rs.alpha_test_enable, unnorm_mask, ps_hlsl)@SEMI@
     if (vi > 0 && fi > 0)
         pso = build_pso("
         "        ld_vertex_compact_payload())@SEMI@

@@ -88,6 +88,7 @@ static HRESULT bl_fptr_compile_ps(const char* hlsl, u32 len, ID3DBlob** ps, ID3D
             g_bl_fptr.state = BL_FPTR_FAILED;
             return E_FAIL;
         }
+        free(g_bl_fptr.hlsl);
         g_bl_fptr.hlsl = (char*)malloc(len + 1u);
         if (!g_bl_fptr.hlsl) { g_bl_fptr.state = BL_FPTR_FAILED; return E_OUTOFMEMORY; }
         memcpy(g_bl_fptr.hlsl, hlsl, len); g_bl_fptr.hlsl[len] = 0; g_bl_fptr.hlsl_len = len;
@@ -337,14 +338,22 @@ static void bl_fptr_after_draw(u32 target)
     if (g_bl_fptr.ucode) bl_fptr_write(stem, ".ucode", g_bl_fptr.ucode, g_bl_fptr.ucode_size, 0);
     { char c[32]; const int n = snprintf(c, sizeof c, "0x%X\n", g_bl_fptr.ctrl); bl_fptr_write(stem, ".ctrl", c, (size_t)n, 1); }
     if (g_bl_fptr.hlsl) bl_fptr_write(stem, ".hlsl", g_bl_fptr.hlsl, g_bl_fptr.hlsl_len, 1);
+    /* Ground truth for the same frame and draw: the target right after the traced draw (RGB8 PPM;
+     * fp16 targets go through ld_dump_texel_rgb). Pick black pixels to trace from this image. */
+    if (target < g.n_surfaces) {
+        char ppm[MAX_PATH];
+        snprintf(ppm, sizeof ppm, "%s.after.ppm", stem);
+        ld_dump_surface_ppm(ppm, &g.surfaces[target]);
+    }
     rsx_dsp_surface sf;
     rsx_dsp_get_surface(&g.rsx, &sf);
     const u32 tw = target < g.n_surfaces ? g.surfaces[target].w : 0;
     const u32 th = target < g.n_surfaces ? g.surfaces[target].h : 0;
     fprintf(stderr, "[fp-trace] frame %u key %016llx pixel %u,%u: %u invocation(s), inv0 %u steps, exports 0x%X; "
-                    "target %ux%u (guest clip %ux%u, AA scale %ux%u, colour off 0x%X) -> %s.bin\n",
+                    "target %ux%u (guest clip %ux%u, AA scale %ux%u, colour off 0x%X, guest fmt %u, DXGI %d) -> %s.bin\n",
             g_ld_frames, (unsigned long long)g_bl_fptr.key, g_bl_fptr.x, g_bl_fptr.y, inv, steps, exported,
-            tw, th, sf.clip_w, sf.clip_h, (unsigned)sf.aa_sx, (unsigned)sf.aa_sy, sf.color_offset[0], stem);
+            tw, th, sf.clip_w, sf.clip_h, (unsigned)sf.aa_sx, (unsigned)sf.aa_sy, sf.color_offset[0], sf.color_format,
+            target < g.n_surfaces ? (int)g.surfaces[target].fmt : -1, stem);
     if (!inv)
         fprintf(stderr, "[fp-trace] no invocation hit pixel %u,%u: pick a pixel inside the draw "
                         "(re-arm with another frame/pixel)\n", g_bl_fptr.x, g_bl_fptr.y);
@@ -353,8 +362,16 @@ static void bl_fptr_after_draw(u32 target)
 /* get_pso in trace mode, right before build_pso: say once which translation stage failed (the traced
  * variant runs the same post-patches as the live one: constant count, alpha test, unnorm scale). */
 static void bl_fptr_note_translation(int vi, int fi, u32 constants, const u8* fp_uc, u32 fp_size,
-                                     u32 fp_ctrl, u32 cube_mask, int alpha, u32 unnorm_mask)
+                                     u32 fp_ctrl, u32 cube_mask, int alpha, u32 unnorm_mask,
+                                     const char* ps_hlsl)
 {
+    /* Keep the traced HLSL for the .hlsl sidecar even when the blob comes from a shader cache. */
+    if (fi > 0 && !g_bl_fptr.hlsl) {
+        const size_t n = strlen(ps_hlsl);
+        if ((g_bl_fptr.hlsl = (char*)malloc(n + 1u)) != NULL) {
+            memcpy(g_bl_fptr.hlsl, ps_hlsl, n + 1u); g_bl_fptr.hlsl_len = (u32)n;
+        }
+    }
     static int said;
     if (said++) return;
     int raw = -2; u32 raw_constants = 0;

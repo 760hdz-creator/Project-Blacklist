@@ -16,6 +16,19 @@ NEXT: runtime part in live draw (README "Runtime integration"): BLACKLIST_FP_TRA
 recompile that draw's PS with BL_FP_TRACE=<hash> on a big-stack thread, root UAV u7, read back, write
 out/fp_trace/*.bin + .ucode/.ctrl/.hlsl/.meta; then trace a black wall pixel and run fp_trace.py replay.
 Worktree G:\pb-tracer is obsolete (scratch notes in its _resume/).
+LIVE TRACER WORKS (2026-11-30 ~11:30 AM, commits 8389f76 / 04e93c5 + this one): BLACKLIST_FP_TRACE=<key>:<frame>:<x>:<y>,
+<key> = FP STRUCTURAL hash (fpstruct.py in G:\pb-tracer\_resume; the CSV key and the ucode byte hash change per
+frame/build). Ambient pass struct 571c31795a1de1fb (= CSV d2b0b13e in old runs). Files: out/fp_trace/f<frame>_<key>_<x>_<y>
+.bin/.ucode/.ctrl/.hlsl/.after.ppm (target right after the traced draw). fptr6 (BL_FP_FIX=15, frame 14300, pixel 568,320):
+replay MATCH, 55 steps, no NaN/Inf; out[0] = (0.0023, 0.0013, 0.0012, 1) = PPM (1,0,0); composite 85.2% zero after
+this draw. The ambient shader is CORRECT on real inputs: dark = albedo tex2 (0.4,0.25,0.19)^2 x ambient factor 0.142
+(step 26 DP3) x sky constant ~(0.10,0.15,0.23). Exactly-0 pixels = values < 1/510 in an 8-bit view. Open: the composite's
+guest format: fptr7 = guest fmt 11 (W16Z16Y16X16 FP16), DXGI 10 (R16G16B16A16_FLOAT). No quantization: the "81-85%
+exactly 0" was the 8-bit PPM view of real, tiny HDR values. VERDICT: the ambient pass is not the bug. NEXT: trace the
+passes after it at a black-wall pixel (light accumulation into 0x0CFB0000, then the exposure / tonemap chain: fmt 0xC
+targets are RGBA8 by default, which clamps the exposure values; BLACKLIST_FP32_RT=1 made the walls black, fb_run87).
+Find the tonemap FP (last draws of the frame, LD_FP_DUMP + fpstruct.py), take a black pixel from a frame dump, and
+trace it with BL_FP_FIX=15 and with FP32_RT=1.
 
 ## SINGLE-TERMINAL RESUME (2026-11-29 ~6 PM; lanes A-E folded back into one session)
 One terminal now does everything (static analysis, builds, runs). The lane rules below are history.
