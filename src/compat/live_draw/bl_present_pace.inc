@@ -34,6 +34,15 @@ static void bl_present_pace(void)
     if (on < 0) { const char* e = getenv("BLACKLIST_PRESENT_PACE"); on = (e && e[0] == '0') ? 0 : 1;
                   fprintf(stderr, "[present-pace] %s (BLACKLIST_PRESENT_PACE)\n", on ? "on" : "off"); }
     if (!on) return;
+    /* Gameplay is not paced (fb_run120, 2026-11-30): the guest presents an EMPTY frame (0 draws) after most drawn
+     * frames, and holding that one ~40 ms held the game: pacing off gave +20% drawn frames (7.4 vs 6.2/s). Only
+     * light frames (1..128 draw packets: Bink video, menus, loading screens), the case this pacer exists for,
+     * are paced; empty and heavy frames present at once. */
+    {   static unsigned long long last_packets;
+        const unsigned long long p = g_ld_stats.packets_seen, d = p - last_packets;
+        last_packets = p;
+        if (d == 0 || d > 128) return;
+    }
     static int have_last; static double last_arrival, last_present;
     static double iv[16]; static u32 n_iv;
     static unsigned long long waits, frames; static double waited_ms;

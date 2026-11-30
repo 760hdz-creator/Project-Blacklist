@@ -100,7 +100,23 @@ fb_run100 (scratch/run100.sh) = FP32_RT=1 + draw CSV + LD_DRAW_DUMP at 14400: fi
     all 82 bound textures >= 512 have filled mips, frame 14400 clean (no rainbow poles, no blocky sandbags).
     bl_mip_clamp.inc stays as a safety net (no longer fires). Possible fps cost: copies out of render targets call
     rsx_draw_engine_guest_read (surface writeback) - compare frames/900 s with fb_run110 (16160).
-  - NEXT: re-test BL_FP_FIX bit 2 (_rsx_q16) with the mip clamp (its "black wall" was likely this bug), then
+  - DONE 2026-11-30 afternoon: BL_FP_FIX default 15 (fcf6e8d, fb_run115 clean), float RT/tex/alpha-ref default ON
+    (d0c5d97, fb_run116 clean, 0 aborts). BL_PERF_PROFILE=ON cmake option -> [rsx-perf] lines (build/d3d12 is
+    currently CONFIGURED WITH IT ON; reconfigure -DBL_PERF_PROFILE=OFF for normal builds).
+  - FPS BASELINE fb_run117 (new defaults): gameplay 700-880 s = 7.9 presents/s, p50 138 ms, bimodal: 30% ~40 ms
+    frames have 0 draws (repeat presents), drawn frames ~250 ms with 1707 draws: renderer draw_cpu 62.7 ms
+    (37 us/draw), fetch_pack 10.3, flush 9.8, fence 9.3 -> ~92 ms renderer, ~160 ms game side (PPU waiting on
+    SPU JobQueue jobs that partly run INTERPRETED, see JQ JOB OVERLAY notes). fb_run118 = SPU_INTERP_STATS=120 +
+    BLACKLIST_PROF=700,880 to split the game-side time.
+  - fb_run118 (SPU_INTERP_STATS): 17-33M interpreted SPU steps/s in gameplay, hot = JQ job binaries in PM image
+    0x319C012A LS 0x8000-0x1B400 (the 6 lifted JQ overlays were OFF: the run recipe had BLACKLIST_JQ_OVERLAY=0).
+  - fb_run119 = fb_run117 WITHOUT BLACKLIST_JQ_OVERLAY=0 (overlays on, the code default): 10.3 presents/s (was 7.9),
+    p50 127 ms, frame 17984 in 900 s, 0 FATAL/stuck/pure-virtual/spu-depth, image correct. RECIPE CHANGE: drop
+    BLACKLIST_JQ_OVERLAY=0 from every run from now on (it was a session-B A/B baseline that got copied around).
+    Drawn frame ~128 ms = draw_cpu 48 ms (~1250 draws, ~38 us/draw) + fetch_pack 8 + flush/fence 6-12 + ~60 ms game;
+    plus ~40% of presents are EMPTY (0 draws, ~40 ms) between drawn frames: check bl_present_pace (A/B
+    BLACKLIST_PRESENT_PACE=0) and whether the guest flips twice per update.
+  - NEXT (old): re-test BL_FP_FIX bit 2 (_rsx_q16) with the mip clamp (its "black wall" was likely this bug), then
     rainbow poles, then fps (3 sync flushes/frame).
   - Side fix (fb_run107, default ON, src/compat/live_draw/bl_dxt_surf_alias.inc, BLACKLIST_DXT_SURF=0 = off): DXT
     texture units were bound to stale gen=0 render surfaces at the same address (4096+ hits by frame 12483, e.g.
