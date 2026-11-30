@@ -29,6 +29,31 @@ passes after it at a black-wall pixel (light accumulation into 0x0CFB0000, then 
 targets are RGBA8 by default, which clamps the exposure values; BLACKLIST_FP32_RT=1 made the walls black, fb_run87).
 Find the tonemap FP (last draws of the frame, LD_FP_DUMP + fpstruct.py), take a black pixel from a frame dump, and
 trace it with BL_FP_FIX=15 and with FP32_RT=1.
+[2026-11-30 noon] Post-composite chain (fb_run99 frame 14401, light_check pipeline): 1198-1208 exposure downsample
+(fmt 12), 1209-1220 light points 0xCAC0000 + adapted lum 1x1 0xCB30000; 1221 bright-pass (PSO 4889d2546418cc4f,
+FP struct 6f11e7f6508c03e3) reads composite + 0xCB30000; 1222-1224 bloom; 1225 TONEMAP -> 0x0CFB4C00 RGBA8
+(PSO f4b30f2c167ae6bd, FP struct 3ae1a8ca668e22a9) reads composite, bloom 0xDEB3800, LUT 0x58C5E80, 0xCB30000;
+1226/1227 post to 0x0F530000. Struct hash via fpstruct.shash over out/m5/fb_run99/fp/fp_<pso>.bin.
+fb_run100 (scratch/run100.sh) = FP32_RT=1 + draw CSV + LD_DRAW_DUMP at 14400: find the draw that blackens the wall.
+  fb_run100 wrote NO draw dumps: LD_DRAW_DUMP needs an existing dir (mkdir it first). fb_run101 = same + dir.
+  fb_run101 (FP32_RT=1) results, black left wall at target pixel 90,380 (rect 70,360,110,400):
+  - tonemap trace (out/fp_trace/f14405_3ae1a8ca668e22a9_90_380.bin): composite sample = exactly 0.0, no NaN in; the
+    tonemap's negative black offset (c10.y, -0.00075) -> saturate 0 -> log2 -inf -> exp2 0. Tonemap correct.
+  - composite 0x0CFB0000 rect stays 0 through all 349 dumps (no light/ambient ever adds anything there).
+  - G-buffer: wall = draw 427 (PSO 0e41bae12ba6a4eb terrain layer blend, 3348 verts, ct=0x1F, cmask all on)
+    writes plane A 0x0CFB2400 and plane B 0x0CFB4C00 there, but plane C 0x0CFB7400 STAYS 0 in the rect
+    (rest of plane C ~40 mean). Plane C 0 -> nothing lit. Suspect the wall FP's export to plane C is NaN and the
+    (_o==_o)?_o:0 guard zeroes it (synthetic trace had first Inf at instr 37 h3.w).
+  - wall FP struct hash f0d5c507c1e5d6d3. fb_run102 (scratch/run102.sh) = live trace of it at 90,380.
+  - fb_run102: 0 invocations (first draw with the key at that frame was another terrain piece). Tracer now
+    RE-ARMS on a miss (bl_fp_trace_rt.inc, up to 64 misses, no files written for a miss).
+  - fb_run103 wall trace (out/fp_trace/f14400_f0d5c507c1e5d6d3_90_380.*): hit on the 3rd draw, 110 steps, exports
+    0xF, no NaN/Inf. Reference gives the SAME out[2] = 0 (plane C), so the wall FP is not the cause. Side
+    finding: instr 32 MUL h0.w * tc3 with the perspective flag -> HLSL multiplies by 1/w (rsx_fp_decompiler.c:404,
+    from RPCS3 semantics); tc3 is a unit vector here, so the GPU value is ~385x smaller than fpref's (fpref has
+    no 1/w). Only a small target-1 difference results. Who is right on the 1/w is still open.
+  - Plane C 0x0CFB7400 is NOT read by the light/ambient draws (they read 0xCFB2400 BF, 0xCFB4C00 A5, 0xCFB3800),
+    so the plane-C-zero lead is a red herring. NEXT = fb_run104: ambient FP 571c31795a1de1fb traced at 90,380.
 
 ## SINGLE-TERMINAL RESUME (2026-11-29 ~6 PM; lanes A-E folded back into one session)
 One terminal now does everything (static analysis, builds, runs). The lane rules below are history.

@@ -13,7 +13,8 @@
  *   `fp_trace.py replay <bin> <ucode>` (the .ctrl sidecar is read automatically).
  * <x>,<y> are D3D raster coordinates of the draw's target (input.position.xy), i.e. on the scaled
  * sample grid, not guest pixels; the [fp-trace] log line prints the target size and AA scale.
- * Selecting by key + frame, not by draw index: draw order and camera differ between runs.
+ * Selecting by key + frame, not by draw index: draw order and camera differ between runs. A draw that
+ * does not cover <x>,<y> (0 invocations) re-arms the trace for the next draw with the key (64 max).
  * Unset (default): no effect, the PSO cache and every draw are untouched.
  */
 
@@ -23,7 +24,7 @@ static ID3D12PipelineState* get_pso(const rsx_vertex_layout_plan* masked_layout,
 
 enum { BL_FPTR_IDLE, BL_FPTR_COMPILING, BL_FPTR_READY, BL_FPTR_FAILED };
 enum { BL_FPTR_INVOCATIONS = 4, BL_FPTR_STEPS = 1024, BL_FPTR_STEP_BYTES = 1584,
-       BL_FPTR_INV_BYTES = 4384 + BL_FPTR_STEPS * BL_FPTR_STEP_BYTES };
+       BL_FPTR_INV_BYTES = 4384 + BL_FPTR_STEPS * BL_FPTR_STEP_BYTES, BL_FPTR_MAX_MISSES = 64 };
 
 static struct {
     int parsed, armed, done, active;
@@ -35,7 +36,7 @@ static struct {
     ID3D12RootSignature* rootsig;
     ID3D12PipelineState* pso;        /* traced PSO, built once the blob is ready */
     ID3D12Resource *gpu, *up, *rb;
-    u32 bytes;
+    u32 bytes, misses;
     u8* ucode; u32 ucode_size; u32 ctrl;
 } g_bl_fptr;
 
@@ -319,6 +320,25 @@ static void bl_fptr_after_draw(u32 target)
     g.list->lpVtbl->ResourceBarrier(g.list, 2, b);
     g.list->lpVtbl->CopyBufferRegion(g.list, g_bl_fptr.rb, 0, g_bl_fptr.gpu, 0, g_bl_fptr.bytes);
     ld_flush(LD_FLUSH_READBACK);
+
+    /* Several draws share one key (terrain pieces), and the first one at <from frame> often does not
+     * cover the pixel. A miss re-arms the trace for the next draw with the key, up to
+     * BL_FPTR_MAX_MISSES, and writes no files; the run log names the frame of each miss. */
+    {
+        void* mp0 = NULL; D3D12_RANGE r0 = {0, 64}, none0 = {0, 0};
+        u32 inv0 = 1;
+        if (SUCCEEDED(g_bl_fptr.rb->lpVtbl->Map(g_bl_fptr.rb, 0, &r0, &mp0))) {
+            inv0 = ((const u32*)mp0)[4];
+            g_bl_fptr.rb->lpVtbl->Unmap(g_bl_fptr.rb, 0, &none0);
+        }
+        if (!inv0 && ++g_bl_fptr.misses < BL_FPTR_MAX_MISSES) {
+            g_bl_fptr.done = 0;
+            if (g_bl_fptr.misses <= 4 || (g_bl_fptr.misses % 16) == 0)
+                fprintf(stderr, "[fp-trace] frame %u: draw missed pixel %u,%u (miss %u), re-armed for the next "
+                                "draw with the key\n", g_ld_frames, g_bl_fptr.x, g_bl_fptr.y, g_bl_fptr.misses);
+            return;
+        }
+    }
 
     CreateDirectoryA("out", NULL);
     CreateDirectoryA("out/fp_trace", NULL);
