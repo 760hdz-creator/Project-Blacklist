@@ -13,21 +13,20 @@ import re
 
 
 def load_map(path):
-    """lld-link map: lines '  Address  Size  Align Out In Symbol' with VA in hex; take symbol lines."""
+    """lld-link /MAP (MSVC layout): ' 0001:1ae31760       texture_srv_slot   000000015ae32760   lib:obj'.
+    Section 0001 = code; the VA column minus the preferred load address is the RVA. No sizes: a symbol
+    extends to the next one."""
     syms = []
     image_base = 0x140000000
-    pat = re.compile(r"^\s*([0-9a-fA-F]{8,16})\s+([0-9a-fA-F]{8,16})\s+\S+\s+(.*)$")
+    pat = re.compile(r"^\s*0001:[0-9a-fA-F]{8}\s+(\S+)\s+([0-9a-fA-F]{16})\b")
     with open(path, errors="replace") as f:
         for line in f:
+            if "Preferred load address is" in line:
+                image_base = int(line.split()[-1], 16)
+                continue
             m = pat.match(line)
-            if not m:
-                continue
-            addr, size, rest = int(m.group(1), 16), int(m.group(2), 16), m.group(3).strip()
-            if not rest or rest.endswith(":(.text)") or rest.startswith("<") or ".obj:" in rest and " " not in rest:
-                continue
-            name = rest.split()[-1]
-            if addr >= image_base:
-                syms.append((addr - image_base, size, name))
+            if m:
+                syms.append((int(m.group(2), 16) - image_base, 0, m.group(1)))
     syms.sort()
     return syms
 

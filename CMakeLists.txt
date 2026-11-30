@@ -491,6 +491,24 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
     case TEX_FMT_A8R8G8B8:
     case TEX_FMT_DEPTH24_D8: texel_size = 4@SEMI@ break@SEMI@
     default: return 0@SEMI@"
+        # Texture cache lookup hint (src/compat/live_draw/bl_tex_hint.inc): texture_srv_slot scanned all
+        # ~2800 entries per unit per draw (11% of the render thread, fb_run125). Hinted index first, then
+        # the old scan; entries are still compared field by field. BLACKLIST_TEX_HINT=0 = old scan only.
+        "static u32 texture_srv_slot(const rsx_dsp_texture* t)
+{"
+        "#include \"${LD_COMPAT_DIR}/bl_tex_hint.inc\"
+static u32 texture_srv_slot(const rsx_dsp_texture* t)
+{"
+        "    for (u32 i = 0@SEMI@ i < g.n_textures@SEMI@ i++) {"
+        "    const u32 bl_th0 = bl_tex_hint_first(t, remap)@SEMI@
+    for (u32 bl_k = 0@SEMI@ bl_k < g.n_textures@SEMI@ bl_k++) {
+        const u32 i = bl_k == 0 ? bl_th0 : (bl_k <= bl_th0 ? bl_k - 1u : bl_k)@SEMI@"
+        "        entry->last_use_serial = ++g_ld_texture_use_serial@SEMI@"
+        "        bl_tex_hint_store(t, remap, i)@SEMI@
+        entry->last_use_serial = ++g_ld_texture_use_serial@SEMI@"
+        "    return replacement.tex ? SRV_TEXTURE_BASE + index : SRV_WHITE@SEMI@"
+        "    bl_tex_hint_store(t, remap, index)@SEMI@
+    return replacement.tex ? SRV_TEXTURE_BASE + index : SRV_WHITE@SEMI@"
         # Streamed DXT textures with an all-zero mip tail (src/compat/live_draw/bl_mip_clamp.inc):
         # upload only the levels that hold data. BLACKLIST_MIP_CLAMP=0 = off.
         "        return create_texture_mipped(dxgi, levels, n)@SEMI@"
@@ -542,7 +560,8 @@ static ID3D12PipelineState* build_pso("
     DEPENDS "${LD_COMPAT_DIR}/bl_float_rt.inc" "${LD_COMPAT_DIR}/bl_float_tex.inc" "${LD_COMPAT_DIR}/bl_tex_watch.inc" "${LD_COMPAT_DIR}/bl_hlsl_alias.inc" "${LD_COMPAT_DIR}/bl_zeta_dump.inc" "${LD_COMPAT_DIR}/bl_present_pace.inc" "${LD_COMPAT_DIR}/bl_volume_tex.inc" "${LD_COMPAT_DIR}/bl_b8_alpha.inc" "${LD_COMPAT_DIR}/bl_zeta_color.inc" "${LD_COMPAT_DIR}/bl_alias_reinterp.inc" "${LD_COMPAT_DIR}/bl_draw_dump_mrt.inc"
             "${LD_COMPAT_DIR}/bl_zeta_reuse.inc" "${LD_COMPAT_DIR}/bl_pso_manifest.inc"
             "${LD_COMPAT_DIR}/bl_pso_timing.inc" "${LD_COMPAT_DIR}/bl_fp_trace_rt.inc"
-            "${LD_COMPAT_DIR}/bl_dxt_surf_alias.inc" "${LD_COMPAT_DIR}/bl_mip_clamp.inc")
+            "${LD_COMPAT_DIR}/bl_dxt_surf_alias.inc" "${LD_COMPAT_DIR}/bl_mip_clamp.inc"
+            "${LD_COMPAT_DIR}/bl_tex_hint.inc")
 
 # RSX fragment-program decompiler (src/compat/fp_decompiler, session C): destination
 # precision, fp16 rounding, h/r register aliasing, raw packed words, SRC2 abs. Found

@@ -116,6 +116,16 @@ fb_run100 (scratch/run100.sh) = FP32_RT=1 + draw CSV + LD_DRAW_DUMP at 14400: fi
     Drawn frame ~128 ms = draw_cpu 48 ms (~1250 draws, ~38 us/draw) + fetch_pack 8 + flush/fence 6-12 + ~60 ms game;
     plus ~40% of presents are EMPTY (0 draws, ~40 ms) between drawn frames: check bl_present_pace (A/B
     BLACKLIST_PRESENT_PACE=0) and whether the guest flips twice per update.
+  - PACER (0c57037 + 963bf57): bl_present_pace.inc paces only light frames (1..128 packets) and empty presents
+    after a light frame. Gameplay fb_run124 11.9 presents/s (was 10.3); video fb_run123 <8 ms 0.0% (smooth).
+  - HOSTPROF (963bf57): BLACKLIST_HOSTPROF=<from>,<to> -> out/hostprof.txt; python scripts/hostprof_sym.py
+    out/hostprof.txt build/d3d12/ProjectBlacklist.map (needs -DBL_PERF_PROFILE=ON build, which adds /MAP).
+    fb_run125 (720-780 s gameplay): render/FIFO thread (unnamed) RUNS only 36% (rest waits); of its samples:
+    texture_srv_slot 11.3% (linear scan of ~2800 cache entries per unit per draw), sink_end_impl 4.7%,
+    texture_content_hash 4.3% (per-frame full-span rehash of every used texture), get_pso 2.9%. SPU "spurs pm"
+    threads ~50% running each, 16% of samples in spu_lockline_lock (atomic reservation contention), spu_wrch 8%;
+    "spurs jc 0" 72% running, VCRUNTIME (memcpy) 22%. PPU threads mostly waiting.
+  - fb_run126: bl_tex_hint.inc (hinted index first in texture_srv_slot, BLACKLIST_TEX_HINT=0 off) fps test.
   - NEXT (old): re-test BL_FP_FIX bit 2 (_rsx_q16) with the mip clamp (its "black wall" was likely this bug), then
     rainbow poles, then fps (3 sync flushes/frame).
   - Side fix (fb_run107, default ON, src/compat/live_draw/bl_dxt_surf_alias.inc, BLACKLIST_DXT_SURF=0 = off): DXT
