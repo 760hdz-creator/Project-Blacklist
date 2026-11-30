@@ -31,6 +31,18 @@ first, 60 fps last):
    left wall is black again (87.6% at frame 14400). Same symptom as _rsx_q16: a value that clamping hid (>1 or
    fp16-range) likely turns into NaN/inf on that wall. Float fixes stay default OFF. NEXT: bisect the three float
    switches (one 900 s run each), then find the NaN source (LD_DRAW_DUMP from 14400, composite 0x0CFB0000).
+   INTRO VIDEO GLITCH = PRESENT JUDDER (2026-11-30 ~2:30 AM). scripts/video_check.py (Codex wrote it, Gemini
+   reviewed, 11 tests) on vid_run1 (BLACKLIST_VIDEO_LOG=1 LD_TEX_RACE=1 BLACKLIST_FRAMETIME SPU_INTERP_STATS):
+   Bink decode 29.6 fps, 2% held, 0 Y/chroma mismatch, 0.012% torn, SPU interpreter IDLE in the video (no
+   [spu-interp] block frames 3000-12424, so not the MP3 overlay); presents: 22% < 8 ms apart, bucket changes
+   80.6% = judder. Fix: src/compat/live_draw/bl_present_pace.inc (default ON, BLACKLIST_PRESENT_PACE=0 off)
+   waits before Present to the mean arrival cadence (Gemini-reviewed: mean not median, high-res waitable timer,
+   no paced-interval feedback). vid_run3: <8 ms 0%, bucket changes 31.9%, p99 44.7 ms, verdict CLEAN.
+   Gameplay effect of the pacer not measured yet. Real hitches 0.5-1.1 s start at frame ~12674 (level load).
+   DARK LIGHTING lead: the fullscreen ambient/sun pass (2nd draw into composite 0x0CFB0000, reads G-buffer
+   0x0CFB2400 as Y16X16F + planes B/C/D + 0x0CFB3800) leaves 81% of the frame exactly 0 (fb_run97 draw 808).
+   Its HLSL is not dumped even with LD_HLSL_FORCE=all (151/331 keys): run with LD_HLSL_DUMP and read the
+   new [pso-map] lines to find which file holds it.
    LIGHT/SHADOW TOOLS (2026-11-30 ~12:30 AM): tools/light_check (pipeline / region / lights from draw.csv +
    LD_DRAW_DUMP) and tools/shadow_check (passes / dumps), READMEs in each. New diags: BLACKLIST_ZETA_DUMP_AT=<frame>
    (bl_zeta_dump.inc, reads each zeta's R32F snapshot at the flip -> scratch/zetadump/*.f32; a raw depth-resource
