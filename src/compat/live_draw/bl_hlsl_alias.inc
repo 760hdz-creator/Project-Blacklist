@@ -21,6 +21,33 @@ static void bl_hlsl_alias_note_create(u32 index)
 
 static void bl_hlsl_alias_copy(u32 index, u64 legacy);
 
+/* LD_FP_DUMP=<dir>: at every PSO lookup, the first time a legacy (CSV) key is seen, write the fragment program
+ * exactly as the GPU sees it (inline constants folded) to <dir>/fp_<csvkey>.bin and its control word to
+ * <dir>/fp_<csvkey>.ctrl. Covers every key the draw CSV prints without recompiling anything (LD_HLSL_FORCE=all
+ * filled the 8192-entry PSO cache in fb_run98: the legacy key changes with every folded constant). */
+static void bl_fp_dump_key(const u8* fp_uc, u32 fp_size, u32 fp_ctrl)
+{
+    static const char* dir = (const char*)-1;
+    if (dir == (const char*)-1) { dir = getenv("LD_FP_DUMP"); if (dir) CreateDirectoryA(dir, NULL); }
+    if (!dir || !fp_uc || !fp_size) return;
+    const u64 key = live_legacy_pso_key();
+    static u64 seen[1u << 17]; static u32 n_seen;
+    u32 h = (u32)(key ^ (key >> 29)) & ((1u << 17) - 1u);
+    for (u32 n = 0; n < (1u << 17); n++, h = (h + 1u) & ((1u << 17) - 1u)) {
+        if (seen[h] == key) return;
+        if (!seen[h]) break;
+    }
+    if (n_seen >= (1u << 16)) return;                       /* keep the table at most half full */
+    seen[h] = key; n_seen++;
+    char fn[MAX_PATH]; FILE* f;
+    snprintf(fn, sizeof fn, "%s/fp_%016llx.bin", dir, (unsigned long long)key);
+    f = fopen(fn, "wb"); if (f) { fwrite(fp_uc, 1, fp_size, f); fclose(f); }
+    snprintf(fn, sizeof fn, "%s/fp_%016llx.ctrl", dir, (unsigned long long)key);
+    f = fopen(fn, "wb");
+    if (f) { fprintf(f, "fp_ctrl=0x%08X shader_control=0x%08X fp_size=%u frame=%u\n", fp_ctrl,
+                     rsx_dsp_shader_control(&g.rsx), fp_size, g_ld_frames); fclose(f); }
+}
+
 /* LD_HLSL_FORCE=<hex key>[,<hex key>...] (with LD_HLSL_DUMP): the first cache hit of each listed legacy key is
  * turned into a miss, so get_pso recompiles that draw's shaders and LD_HLSL_DUMP writes them under that key.
  * Returns 0 = treat as a miss. */
@@ -66,11 +93,11 @@ static void bl_hlsl_alias_copy(u32 index, u64 legacy)
         if (!bl_hlsl_seen[h]) { bl_hlsl_seen[h] = legacy; break; }
         if (n == 4095u) return;
     }
-    static const char* ext[2] = { "vs", "ps" };
-    for (int k = 0; k < 2; k++) {
+    static const char* ext[4] = { "vs.txt", "ps.txt", "fp.bin", "fp.ctrl" };
+    for (int k = 0; k < 4; k++) {
         char from[MAX_PATH], to[MAX_PATH];
-        snprintf(from, sizeof from, "%s/hlsl_%016llx.%s.txt", hd, (unsigned long long)creator, ext[k]);
-        snprintf(to, sizeof to, "%s/hlsl_%016llx.%s.txt", hd, (unsigned long long)legacy, ext[k]);
+        snprintf(from, sizeof from, "%s/hlsl_%016llx.%s", hd, (unsigned long long)creator, ext[k]);
+        snprintf(to, sizeof to, "%s/hlsl_%016llx.%s", hd, (unsigned long long)legacy, ext[k]);
         CopyFileA(from, to, TRUE);
     }
 }

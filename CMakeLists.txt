@@ -406,6 +406,14 @@ static u64 ld_dump_surface_ppm(const char* path, const surface_t* surface)
 {"
         # BLACKLIST_PRESENT_PACE=1 (src/compat/live_draw/bl_present_pace.inc): spread bursts of presents to the
         # game's own cadence (the intro video judders: presents land 7 ms / 28 ms apart on the 143 Hz display).
+        # LD_HLSL_DUMP also writes the FP ucode as the GPU sees it (inline constants folded) and the SHADER_CONTROL
+        # value next to the HLSL, for tools/fp_check on gameplay programs (requested by session F).
+        "        f = fopen(fn, \"wb\")@SEMI@ if (f) { fputs(fi > 0 ? ps_hlsl : \"<fp fail>\", f)@SEMI@ fclose(f)@SEMI@ }"
+        "        f = fopen(fn, \"wb\")@SEMI@ if (f) { fputs(fi > 0 ? ps_hlsl : \"<fp fail>\", f)@SEMI@ fclose(f)@SEMI@ }
+        snprintf(fn, sizeof fn, \"%s/hlsl_%016llx.fp.bin\", hd, (unsigned long long)live_legacy_pso_key())@SEMI@
+        f = fopen(fn, \"wb\")@SEMI@ if (f) { fwrite(fp_uc, 1, fp_size, f)@SEMI@ fclose(f)@SEMI@ }
+        snprintf(fn, sizeof fn, \"%s/hlsl_%016llx.fp.ctrl\", hd, (unsigned long long)live_legacy_pso_key())@SEMI@
+        f = fopen(fn, \"wb\")@SEMI@ if (f) { fprintf(f, \"fp_ctrl=0x%08X shader_control=0x%08X fp_size=%u\\n\", fp_ctrl, rsx_dsp_shader_control(&g.rsx), fp_size)@SEMI@ fclose(f)@SEMI@ }"
         "    ld_flush(LD_FLUSH_PRESENT)@SEMI@
     {
         const HRESULT present_hr = g.swap->lpVtbl->Present(g.swap, 1, 0)@SEMI@"
@@ -413,6 +421,14 @@ static u64 ld_dump_surface_ppm(const char* path, const surface_t* surface)
     bl_present_pace()@SEMI@
     {
         const HRESULT present_hr = g.swap->lpVtbl->Present(g.swap, 1, 0)@SEMI@"
+        # LD_FP_DUMP=<dir> (bl_hlsl_alias.inc): each new CSV key's fragment program bytes at the PSO lookup.
+        "    for (u32 i = 0@SEMI@ i < g.n_psos@SEMI@ i++) {
+#if defined(YZ_PERF_PROFILE)
+        g_ld_profile.total.pso_probes++@SEMI@"
+        "    bl_fp_dump_key(fp_uc, fp_size, fp_ctrl)@SEMI@
+    for (u32 i = 0@SEMI@ i < g.n_psos@SEMI@ i++) {
+#if defined(YZ_PERF_PROFILE)
+        g_ld_profile.total.pso_probes++@SEMI@"
         "    /* LD_RECORD=<out.mp4> (boot_main's --record): every presented frame, as"
         "    bl_zeta_dump_frame()@SEMI@
     /* LD_RECORD=<out.mp4> (boot_main's --record): every presented frame, as"
