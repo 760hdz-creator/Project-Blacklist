@@ -111,4 +111,14 @@ static void bl_tex_watch_ex(const rsx_dsp_texture* t, int force)
     }
     fwrite(src, 1, bytes, f);
     fclose(f);
+    /* Bound dumps also write the whole source span (base level + every mip level the decoder uploads,
+     * texture_source_span) as <name>.span: a minified draw samples the lower mips, which the base-level
+     * dump above does not show (fb_run103: wall textures valid at mip 0, yet the shader sampled 0). */
+    if (force) {
+        const u32 span = texture_source_span(t);
+        const u8* all = span > bytes ? guest_ptr(t->location, t->offset, span) : NULL;
+        char sfn[180];
+        snprintf(sfn, sizeof sfn, "%s.span", fn);
+        if (all && (f = fopen(sfn, "wb")) != NULL) { fwrite(all, 1, span, f); fclose(f); }
+    }
 }

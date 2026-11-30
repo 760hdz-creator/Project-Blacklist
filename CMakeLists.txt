@@ -481,6 +481,12 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
     case TEX_FMT_A8R8G8B8:
     case TEX_FMT_DEPTH24_D8: texel_size = 4@SEMI@ break@SEMI@
     default: return 0@SEMI@"
+        # DXT texture unit resolved to a stale render surface at the same address
+        # (src/compat/live_draw/bl_dxt_surf_alias.inc): skip the surface, decode the guest texture.
+        # BLACKLIST_DXT_SURF=0 = upstream bind, log only.
+        "        if (sampled < 0 && LD_DIAG_ENABLED(\"LD_ALIAS_DBG\")) {"
+        "#include \"${LD_COMPAT_DIR}/bl_dxt_surf_alias.inc\"
+        if (sampled < 0 && LD_DIAG_ENABLED(\"LD_ALIAS_DBG\")) {"
         # FP pixel tracer, live-draw runtime part (src/compat/live_draw/bl_fp_trace_rt.inc,
         # tools/fp_trace/README.md): BLACKLIST_FP_TRACE=<key>:<frame>:<x>:<y>; unset = no effect.
         "static ID3D12PipelineState* build_pso("
@@ -520,7 +526,8 @@ static ID3D12PipelineState* build_pso("
     bl_fptr_after_draw(target)@SEMI@"
     DEPENDS "${LD_COMPAT_DIR}/bl_float_rt.inc" "${LD_COMPAT_DIR}/bl_float_tex.inc" "${LD_COMPAT_DIR}/bl_tex_watch.inc" "${LD_COMPAT_DIR}/bl_hlsl_alias.inc" "${LD_COMPAT_DIR}/bl_zeta_dump.inc" "${LD_COMPAT_DIR}/bl_present_pace.inc" "${LD_COMPAT_DIR}/bl_volume_tex.inc" "${LD_COMPAT_DIR}/bl_b8_alpha.inc" "${LD_COMPAT_DIR}/bl_zeta_color.inc" "${LD_COMPAT_DIR}/bl_alias_reinterp.inc" "${LD_COMPAT_DIR}/bl_draw_dump_mrt.inc"
             "${LD_COMPAT_DIR}/bl_zeta_reuse.inc" "${LD_COMPAT_DIR}/bl_pso_manifest.inc"
-            "${LD_COMPAT_DIR}/bl_pso_timing.inc" "${LD_COMPAT_DIR}/bl_fp_trace_rt.inc")
+            "${LD_COMPAT_DIR}/bl_pso_timing.inc" "${LD_COMPAT_DIR}/bl_fp_trace_rt.inc"
+            "${LD_COMPAT_DIR}/bl_dxt_surf_alias.inc")
 
 # RSX fragment-program decompiler (src/compat/fp_decompiler, session C): destination
 # precision, fp16 rounding, h/r register aliasing, raw packed words, SRC2 abs. Found

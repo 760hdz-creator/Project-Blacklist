@@ -54,6 +54,31 @@ fb_run100 (scratch/run100.sh) = FP32_RT=1 + draw CSV + LD_DRAW_DUMP at 14400: fi
     no 1/w). Only a small target-1 difference results. Who is right on the 1/w is still open.
   - Plane C 0x0CFB7400 is NOT read by the light/ambient draws (they read 0xCFB2400 BF, 0xCFB4C00 A5, 0xCFB3800),
     so the plane-C-zero lead is a red herring. NEXT = fb_run104: ambient FP 571c31795a1de1fb traced at 90,380.
+  - fb_run104 ambient trace at the wall (out/fp_trace/f14400_571c31795a1de1fb_90_380.*): out[0] = 3.4e-8 (black),
+    no NaN, matches the reference (fp16-level diff at instr 30). Chain: instr 19 samples G-buffer plane D
+    (0x0CFB8800) = (6,6,6,1)/255, instr 20 h7 = rgb*a = 9.2e-5, instr 37 h3 = h7^2 = 8.5e-9, out = h3*c16 + ...
+  - Plane D comes from the wall FP's out[3] = h8: .w = c33.x = 1/255 (constant, material id?), .xyz =
+    saturate(r4/(1/255)) with r4 = max(h1, c29.x = 1e-4) (instr 91). h1 = 0 because the layer weight h3.w = 0
+    (instr 72-75: h7.z = h2.w*h7.z + h6.y; instr 67: h7.z = h6.w - h6.y), and h6 = 0 because TEX unit 5
+    (DXT5 1024x1024, 0x09E6D180 in fb_run101) returns R,G = 0 at BOTH UVs (instr 33 r3.xy, instr 36 r0.zw), and
+    unit 0 (DXT1 albedo 0x0986CF80) returns R,G = 0 at instr 20. UVs are (-0.14, 3.13) / (-0.12, 2.61) (wrap).
+    => Real cause candidate: the wall's textures hold zero/stale data when sampled (decoded once, never refreshed?).
+  - fb_run105 (scratch/run105.sh): TEX_DUMP_AT=14400 (guest memory now) + TEX_WATCH=all (dump at decode time) + CSV,
+    compare the wall draw's unit 0/5 decode-time dump with the frame-14400 guest data.
+  - fb_run105: the wall's textures are NOT stale (decode-time hash == frame-14400 guest hash, mip 0 valid).
+  - fb_run103 per-unit samples at the wall: unit 1 (DXT5 512x512) returns data, units 0/2/3/4/5 (all DXT 1024x1024)
+    return 0. fb_run107 (bound_*.dds.span = full mip chain from guest memory): every streamed terrain texture in
+    0x0991xxxx-0x0AA1xxxx has a VALID BASE LEVEL AND ALL-ZERO MIP LEVELS (512x512 down to 4x4: 0% non-zero);
+    textures elsewhere have full chains. fb_run108 [fp-trace-unit]: the wall draw binds units 0-5 via the texture
+    cache (no surface alias), filter min=6 (trilinear), control0 0x80060020 = max_lod 12, min_lod 0. The distant
+    wall samples the zero mips -> G-buffer plane D floor -> ambient 3e-8 -> black. ROOT CAUSE = guest mip levels of
+    streamed textures never filled. NEXT: fb_run109 = same without BLACKLIST_STREAM_BUDGET (it zeroes LEAD::Stream's
+    budget floats; docs/SECTOR_STREAMING.md mentions a TextureMipsAtlas) -> are the mips filled then?
+  - Side fix (fb_run107, default ON, src/compat/live_draw/bl_dxt_surf_alias.inc, BLACKLIST_DXT_SURF=0 = off): DXT
+    texture units were bound to stale gen=0 render surfaces at the same address (4096+ hits by frame 12483, e.g.
+    0x08215700 128x128 -> 640x1 RT). Not the wall's cause; visual effect not checked yet.
+  - CAUTION: kill the previous game before launching the next (fb_run104 was still running when fb_run105 first
+    started at 12:50 PM; both killed, fb_run105 restarted alone).
 
 ## SINGLE-TERMINAL RESUME (2026-11-29 ~6 PM; lanes A-E folded back into one session)
 One terminal now does everything (static analysis, builds, runs). The lane rules below are history.
