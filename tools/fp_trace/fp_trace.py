@@ -351,36 +351,39 @@ def alias_skips(views):
 
 
 def alias_consistent(values, reg, lane):
-    """True when the GPU's r and h views of these bits are the same bits."""
+    """True when the GPU's r and h views of these bits agree.
+
+    Each 16-bit half may differ by one fp16 ulp: the shader packs halves with
+    f32tof16, which rounds toward zero on D3D, while an h register that kept
+    an unrounded fp32 value (BL_FP_FIX without fp16 rounding) converts here
+    to nearest. A desync from a real backend bug is far larger."""
     def r_bits(k, j):
         return fpref.bits32(values[k][j])
 
-    def h_bits(idx, c):
-        return fpref.f16_bits(values[48 + idx][c])
+    def half_close(half_bits, h_value):
+        if math.isnan(h_value):
+            return math.isnan(fpref.from_f16_bits(half_bits))
+        return close(fpref.from_f16_bits(half_bits), h_value, half=True)
+
+    def denormal_flush(k, j, idx, pair):
+        word = fpref.f16_bits(values[48 + idx][pair]) | fpref.f16_bits(values[48 + idx][pair + 1]) << 16
+        return word & 0x7F800000 == 0 and r_bits(k, j) & 0x7FFFFFFF == 0
 
     if reg < 48:
         if reg >= 24:
             return True
-        idx = 2 * reg + (lane >> 1)
-        c = (lane & 1) * 2
-        if any(math.isnan(values[48 + idx][c + i]) for i in (0, 1)):
-            return True
-        want = h_bits(idx, c) | h_bits(idx, c + 1) << 16
-        got = r_bits(reg, lane)
+        idx, pair = 2 * reg + (lane >> 1), (lane & 1) * 2
         # D3D flushes fp32 denormals: halves that pair into a denormal word
         # read back as a signed zero in the r view.
-        if want & 0x7F800000 == 0 and got & 0x7FFFFFFF == 0:
+        if denormal_flush(reg, lane, idx, pair):
             return True
-        return got == want
+        bits = r_bits(reg, lane)
+        return all(half_close((bits >> (16 * i)) & 0xFFFF, values[48 + idx][pair + i]) for i in (0, 1))
     idx = reg - 48
     k, j = idx >> 1, (idx & 1) * 2 + (lane >> 1)
-    pair = 2 * (j & 1)
-    word = h_bits(idx, pair) | h_bits(idx, pair + 1) << 16
-    if word & 0x7F800000 == 0 and r_bits(k, j) & 0x7FFFFFFF == 0:
-        return True  # denormal word flushed to zero in the r view (see above)
-    if math.isnan(values[reg][lane]):
-        return math.isnan(fpref.from_f16_bits((r_bits(k, j) >> (16 * (lane & 1))) & 0xFFFF))
-    return h_bits(idx, lane) == (r_bits(k, j) >> (16 * (lane & 1))) & 0xFFFF
+    if denormal_flush(k, j, idx, 2 * (lane >> 1)):
+        return True
+    return half_close((r_bits(k, j) >> (16 * (lane & 1))) & 0xFFFF, values[reg][lane])
 
 
 def difference(ins, reference, gpu, skip=frozenset()):

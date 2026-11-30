@@ -1,7 +1,13 @@
 /* Emit the BLFT v2 GPU trace alongside the existing fragment translation. */
 
+/* Live-draw runtime tracer (src/compat/live_draw/bl_fp_trace_rt.inc): set on the RSX thread only while
+ * it re-translates the one traced draw, so no other program ever gets the u7 trace buffer. */
+extern __declspec(thread) int g_bl_fp_trace_force;
+__declspec(thread) int g_bl_fp_trace_force;
+
 static int bl_fp_trace_enabled(const u8* ucode, u32 size)
 {
+    if (g_bl_fp_trace_force) return 1;
     const char* e = getenv("BL_FP_TRACE"); /* The draw tool can change it between programs. */
     if (!e || !*e) return 0;
     if (!strcmp(e, "all")) return 1;

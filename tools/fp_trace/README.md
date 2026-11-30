@@ -181,27 +181,37 @@ lands within a constant can produce an instruction index of 0xFFFFFFFF.
 
 ## Runtime integration (live draw)
 
-The game renderer needs to wire up live capture.
+Built in src/compat/live_draw/bl_fp_trace_rt.inc (patched into rsx_live_draw.c by
+CMakeLists.txt). Unset, it changes nothing.
 
-1. Parse BLACKLIST_FP_TRACE=<frame>:<draw index as in draw.csv>:<x>:<y>[:<max_inv>]
-   and select the corresponding draw and raster pixel.
-2. Recompile that draw's pixel shader with BL_FP_TRACE set to its structural
-   hash and compile it as ps_5_0. Compile it on a thread with a large stack
-   (64 MB or more): fxc recursed past the default 1 MB on long traced
-   shaders in fp_harness (0xC00000FD), and a traced compile can take
-   minutes. The live PSO root-signature variant
-   appends a pixel-visible root UAV at u7, space 0 while preserving all
-   existing bindings and their indices. Keep the regular cached PSO
-   available for other draws.
-3. Allocate a default-heap UAV buffer and a readback buffer. Zero the
-   capture buffer and write the header with the target and capacity. A
-   capacity of four invocations and 1024 steps is a starting point.
-   Transition the buffer to unordered access, bind it, and submit the draw.
-4. Insert a UAV barrier, transition to copy-source, copy to readback, and
-   read it after the frame's fence. Write out/fp_trace/f<frame>_d<draw>_<x>_<y>.bin.
-   Beside it write .ucode with the draw's fp_uc bytes, .ctrl with its control
-   word as text (for example 0x40), and .hlsl with the shader used for the PSO.
-5. After the draw, read each target's pixel at (x,y) and record it in the
+    BLACKLIST_FP_TRACE=<legacy PSO key hex>:<from frame>:<x>:<y>
+
+1. The target is the first draw at or after <from frame> whose draw-CSV key
+   (live_legacy_pso_key) is <key>. The selection uses key and frame, not the
+   draw index, because draw order and the camera path differ between runs.
+   <x>,<y> are D3D raster coordinates of the draw's target (the shader compares
+   them with input.position.xy). They are on the scaled sample grid, not guest
+   pixels: the result line prints the target size and the AA scale.
+2. At the first sighting, get_pso runs again in trace mode. It skips the PSO
+   cache, re-translates the program with g_bl_fp_trace_force (thread-local, so
+   only this translation gets the u7 buffer) and starts fxc on a worker thread
+   with a 256 MB stack. It uses the live compile flags, because fxc overflowed
+   1 MB on traced shaders and a traced compile takes minutes. Until the worker
+   is done, the draw keeps its normal PSO. The traced PSO uses rootsig_x's five
+   parameters unchanged plus parameter 5, a pixel-visible root UAV at u7.
+3. The next sighting after the compile draws once with the traced PSO. The
+   buffer holds four invocations of 1024 steps, with the same header words as
+   fp_harness. It is zeroed through an upload copy, then transitioned to
+   unordered access and bound.
+4. After that draw: a UAV barrier, a copy to readback and one synchronous flush.
+   The files are written to out/fp_trace/f<frame>_<key>_<x>_<y>.bin, with .ucode
+   (the draw's FP bytes), .ctrl (shader control word) and .hlsl (the traced
+   shader) beside it. A `[fp-trace]` line reports invocations, steps and the
+   export mask. Then run `fp_trace.py replay <stem>.bin <stem>.ucode --hlsl <stem>.hlsl`.
+   The first runtime trace must replay as MATCH before a verdict on game
+   values means anything.
+
+Not built yet (optional): after the draw, read each target's pixel at (x,y) and record it in the
    same-stem .meta JSON file. For codegen parity, take the RT reading from
    the ordinary untraced draw with the same inputs and initial RT contents.
    A UAV-writing pixel shader without [earlydepthstencil] can be traced
