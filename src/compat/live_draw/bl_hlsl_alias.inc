@@ -19,11 +19,45 @@ static void bl_hlsl_alias_note_create(u32 index)
     if (index < MAX_PSOS) bl_hlsl_creator[index] = live_legacy_pso_key();
 }
 
-static void bl_hlsl_alias_hit(u32 index)
+static void bl_hlsl_alias_copy(u32 index, u64 legacy);
+
+/* LD_HLSL_FORCE=<hex key>[,<hex key>...] (with LD_HLSL_DUMP): the first cache hit of each listed legacy key is
+ * turned into a miss, so get_pso recompiles that draw's shaders and LD_HLSL_DUMP writes them under that key.
+ * Returns 0 = treat as a miss. */
+static int bl_hlsl_alias_hit(u32 index)
 {
     const char* hd = bl_hlsl_dir();
-    if (!hd || index >= MAX_PSOS) return;
+    if (!hd || index >= MAX_PSOS) return 1;
     const u64 legacy = live_legacy_pso_key();
+    { static u64 fk[8]; static int nfk = -1, done[8], all;
+      if (nfk < 0) { nfk = 0; const char* e = getenv("LD_HLSL_FORCE");
+          if (e && !strcmp(e, "all")) { all = 1; e = NULL; }   /* every new legacy key recompiles once */
+          while (e && *e && nfk < 8) { char* end; fk[nfk++] = _strtoui64(e, &end, 16); e = (*end == ',') ? end + 1 : ""; } }
+      for (int k = 0; k < nfk; k++)
+          if (fk[k] == legacy && !done[k]) { done[k] = 1;
+              fprintf(stderr, "[hlsl-force] recompiling key %016llx\n", (unsigned long long)legacy); return 0; }
+      if (all && legacy != bl_hlsl_creator[index]) {
+          static u64 forced[16384];
+          u32 h = (u32)(legacy ^ (legacy >> 32)) & 16383u;
+          for (u32 n = 0; n < 16384u; n++, h = (h + 1u) & 16383u) {
+              if (forced[h] == legacy) break;                     /* already recompiled once */
+              if (!forced[h]) { forced[h] = legacy; return 0; }
+          } } }
+    bl_hlsl_alias_copy(index, legacy);
+    return 1;
+}
+
+static void bl_hlsl_alias_copy(u32 index, u64 legacy)
+{
+    const char* hd = bl_hlsl_dir();
+    { static u64 mapped[16384];   /* "[pso-map]": which dumped file holds this legacy key's shaders */
+      u32 h = (u32)(legacy ^ (legacy >> 32)) & 16383u;
+      for (u32 n = 0; n < 16384u; n++, h = (h + 1u) & 16383u) {
+          if (mapped[h] == legacy) break;
+          if (!mapped[h]) { mapped[h] = legacy;
+              fprintf(stderr, "[pso-map] legacy=%016llx file=%016llx\n", (unsigned long long)legacy,
+                      (unsigned long long)bl_hlsl_creator[index]); break; }
+      } }
     const u64 creator = bl_hlsl_creator[index];
     if (!legacy || legacy == creator) return;
     u32 h = (u32)(legacy ^ (legacy >> 32)) & 4095u;

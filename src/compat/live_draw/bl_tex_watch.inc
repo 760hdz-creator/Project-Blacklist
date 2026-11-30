@@ -8,7 +8,29 @@
 static struct { int n; int all; u32 all_dumps; u32 off[16]; u32 dumps[16]; } bl_tw = { -1 };
 
 static void bl_tex_watch_ex(const rsx_dsp_texture* t, int force);
-static void bl_tex_watch(const rsx_dsp_texture* t) { bl_tex_watch_ex(t, 0); }
+/* BLACKLIST_VIDEO_LOG=1: every decode (first upload or content refresh) of a video plane = B8 LINEAR (fmt 0xA1)
+ * >= 320 wide (Bink: Y 1280x720, chroma 640x360) prints
+ *   [video-plane] t=<ms QPC> frame=<presented> off=0x<offset> <w>x<h> hash=<fnv of the plane>
+ * Input for scripts/video_check.py (cadence, held/skipped video frames, Y-vs-chroma refresh mismatch). */
+static void bl_video_plane_log(const rsx_dsp_texture* t)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("BLACKLIST_VIDEO_LOG"); on = (e && e[0] == '1') ? 1 : 0; }
+    if (!on || (t->format & 0xFFu) != 0xA1u || t->width < 320) return;
+    const u32 pitch = t->pitch ? t->pitch : t->width;
+    const u8* p = guest_ptr(t->location, t->offset, pitch * t->height);
+    u64 h = 1469598103934665603ull;
+    if (p) for (u32 y = 0; y < t->height; y++) {
+        const u8* row = p + (size_t)y * pitch;
+        for (u32 x = 0; x < t->width; x += 4) h = (h ^ row[x]) * 1099511628211ull;   /* every 4th byte: cheap */
+    }
+    LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f);
+    fprintf(stderr, "[video-plane] t=%.3f frame=%u off=0x%08X %ux%u hash=%016llX\n",
+            (double)c.QuadPart * 1000.0 / (double)f.QuadPart, g_ld_frames, t->offset, t->width, t->height,
+            (unsigned long long)h);
+}
+
+static void bl_tex_watch(const rsx_dsp_texture* t) { bl_video_plane_log(t); bl_tex_watch_ex(t, 0); }
 
 /* BLACKLIST_TEX_DUMP_AT=<frame>: every texture bound during that frame (fragment units, 2D), once per
  * offset+format, dumped to scratch/texwatch/bound_<offset>_<fmt>.dds/.bin with a "[tex-bound]" line. That is
