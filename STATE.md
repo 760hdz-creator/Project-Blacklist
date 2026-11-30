@@ -2,6 +2,33 @@
 
 Splinter Cell: Blacklist (PS3, BLUS31025 v01.00, FW 4.46) static recomp with ps3recomp. Repo started 2026-11-27.
 
+## SESSION F RESUME: FP PIXEL TRACER (paused 2026-11-30 ~2:00 AM ET, NOT committed)
+Goal: find why the sandbag wall turns black (and the ambient pass leaves 81% of composite 0x0CFB0000 at 0).
+Facts so far:
+- fp_check baseline (rebuilt against ff9b249): 2066 pass / 6 fail with BL_FP_FIX=15, 1721 / 404 with the default
+  13 (fp16 rounding off = expected precision drift, not a regression).
+- The live FP bytes (LD_FP_DUMP, out/m5/fb_run99/fp) of the wall 0e41bae12ba6a4eb (= corpus 1103_6F628FA746D2B0FD)
+  and the ambient pass d2b0b13e54f02a27 (= corpus 0174_2577E3EC9C38546B) PASS fp_check on synthetic inputs with
+  their real inline constants (ambient: only fp16 drift under mask 13). So the black comes from the REAL inputs
+  (G-buffer values, interpolants, buffered constants): needs a per-pixel trace of the real draw.
+- Every HLSL export is `(_o == _o) ? _o : 0`: a NaN becomes black.
+Tracer (Codex wrote it, Gemini reviewed the spec and the GPU side; one real bug found by testing = register
+space7 needs ps_5_1, fixed to `register(u7)` space 0 + ps_5_0 like the game): lives in the separate worktree
+G:\pb-tracer (at c0695d8). Full steps in G:\pb-tracer\_resume\RESUME.md; use _resume/tracer2.diff (Codex v2).
+- Decompiler trace mode src/compat/fp_decompiler/bl_fp_trace.inc + fp_patch.cmake anchors (env BL_FP_TRACE=
+  <structural hash>|all): after every executed instruction, r[48]/h[48]/cc0/cc1 of one pixel to RWByteAddressBuffer
+  u7, plus inputs, constants, exports and the killed flag. fp_harness --trace X,Y; tools/fp_trace/fp_trace.py
+  replay/dump/gpu-check; scripts/test_fp_trace.py (17 pass); tools/fp_trace/README.md (incl. live-draw runtime spec).
+- Verified: tracing OFF leaves all 2139 corpus HLSL byte-identical (no game impact). Traced WARP replays of the
+  real wall / ambient / fill FPs MATCH the reference (110 / 55 / 2 steps). First Inf: wall instr 37 (h3.w),
+  ambient instr 42 (r2.z = -inf), and the reference produces the same.
+NEXT: (1) traced runs over the corpus crash the harness (0xC00000FD stack overflow; untraced is fine): find the
+program (trace the first 12 corpus programs, then bisect) and fix; then `fp_trace.py gpu-check` must give clean
+MATCH + mutations DIVERGE. (2) Gemini review of fp_trace.py: the send failed, re-send
+_resume/gemini_tracer_py.txt in a new Auto-mode chat. (3) Commit to main, then the game terminal does the runtime
+part: BLACKLIST_FP_TRACE=<frame>:<draw>:<x>:<y>, recompile that draw's PS with BL_FP_TRACE=<hash>, a root UAV at
+u7, read back, then out/fp_trace/*.bin + .ucode/.ctrl/.hlsl; trace a black wall pixel and run fp_trace.py replay.
+
 ## SINGLE-TERMINAL RESUME (2026-11-29 ~6 PM; lanes A-E folded back into one session)
 One terminal now does everything (static analysis, builds, runs). The lane rules below are history.
 Read the "E handoff", "B handoff" and "C HANDOFF" blocks for detail. Order of work (user plan: playable
