@@ -31,6 +31,15 @@ first, 60 fps last):
    left wall is black again (87.6% at frame 14400). Same symptom as _rsx_q16: a value that clamping hid (>1 or
    fp16-range) likely turns into NaN/inf on that wall. Float fixes stay default OFF. NEXT: bisect the three float
    switches (one 900 s run each), then find the NaN source (LD_DRAW_DUMP from 14400, composite 0x0CFB0000).
+   LIGHT/SHADOW TOOLS (2026-11-30 ~12:30 AM): tools/light_check (pipeline / region / lights from draw.csv +
+   LD_DRAW_DUMP) and tools/shadow_check (passes / dumps), READMEs in each. New diags: BLACKLIST_ZETA_DUMP_AT=<frame>
+   (bl_zeta_dump.inc, reads each zeta's R32F snapshot at the flip -> scratch/zetadump/*.f32; a raw depth-resource
+   copy crashed fb_run95, the snapshot version ran fb_run96 to frame 15616 clean) and bl_hlsl_alias.inc
+   (LD_HLSL_DUMP copies the creating key's HLSL to every legacy key that hits the PSO; still only 170/338 keys of
+   a frame, some draws reuse the current PSO without a lookup). Findings: shadow maps are the 512x256 depth-only
+   passes 0x08D70500/0x08E70500 (fb_run96 addresses; 0x05B05D00/0x05C05D00 in run93), 33-74% written, read as
+   zeta-as-colour by max-depth chains; 0x0CB50000 is a half-res camera depth for the light volumes (light buffer
+   0x0CFB8800 568x320), not a shadow map. The camera path differs per run (terrain PSO 0e41bae1 absent in run94).
    WALL TEXTURES CHECKED (fb_run89-93, src/compat/live_draw/bl_tex_watch.inc + tools/tex_check from session
    F): BLACKLIST_TEX_DUMP_AT=<frame> dumps every texture bound in the first frame >= <frame> to
    scratch/texwatch/bound_<OFF>_<FMT>.dds/.bin (BLACKLIST_TEX_WATCH=all|<offsets> logs/dumps decodes; the counter can

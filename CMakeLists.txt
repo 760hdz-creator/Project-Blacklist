@@ -381,6 +381,7 @@ static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)"
         "static void decode_render_state(render_state_t* rs)
 {"
         "#include \"${LD_COMPAT_DIR}/bl_float_rt.inc\"
+#include \"${LD_COMPAT_DIR}/bl_hlsl_alias.inc\"
 static void decode_render_state(render_state_t* rs)
 {"
         "    rs->alpha_ref_format = alpha_surface.color_format@SEMI@
@@ -395,6 +396,31 @@ static void decode_render_state(render_state_t* rs)
                                       msf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16"
         "                                      msf.clip_w, msf.clip_h,
                                       bl_color_fmt_fp16(msf.color_format)"
+        # BLACKLIST_ZETA_DUMP_AT=<frame> (src/compat/live_draw/bl_zeta_dump.inc): every host depth buffer read back
+        # raw at that frame's flip, for tools/shadow_check.
+        "static u64 ld_dump_surface_ppm(const char* path, const surface_t* surface)
+{"
+        "#include \"${LD_COMPAT_DIR}/bl_zeta_dump.inc\"
+static u64 ld_dump_surface_ppm(const char* path, const surface_t* surface)
+{"
+        "    /* LD_RECORD=<out.mp4> (boot_main's --record): every presented frame, as"
+        "    bl_zeta_dump_frame()@SEMI@
+    /* LD_RECORD=<out.mp4> (boot_main's --record): every presented frame, as"
+        # LD_HLSL_DUMP for every legacy PSO key, not only the creating one (src/compat/live_draw/bl_hlsl_alias.inc).
+        "    g.psos[g.n_psos].pso = pso@SEMI@"
+        "    g.psos[g.n_psos].pso = pso@SEMI@
+    bl_hlsl_alias_note_create(g.n_psos)@SEMI@"
+        "            return g.psos[i].pso@SEMI@
+        }
+    }
+#if defined(YZ_PERF_PROFILE)
+    g_ld_profile.total.pso_misses++@SEMI@"
+        "            bl_hlsl_alias_hit(i)@SEMI@
+            return g.psos[i].pso@SEMI@
+        }
+    }
+#if defined(YZ_PERF_PROFILE)
+    g_ld_profile.total.pso_misses++@SEMI@"
         # Float data textures (src/compat/live_draw/bl_float_tex.inc, BLACKLIST_FLOAT_TEX=1, default off): 0x9A/0x9B
         # uploaded raw as FP16/FP32 (upstream: 0x9A clamped through RGBA8, 0x9B white); SRV maps the remap.
         "static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
@@ -429,7 +455,7 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
     case TEX_FMT_A8R8G8B8:
     case TEX_FMT_DEPTH24_D8: texel_size = 4@SEMI@ break@SEMI@
     default: return 0@SEMI@"
-    DEPENDS "${LD_COMPAT_DIR}/bl_float_rt.inc" "${LD_COMPAT_DIR}/bl_float_tex.inc" "${LD_COMPAT_DIR}/bl_tex_watch.inc" "${LD_COMPAT_DIR}/bl_volume_tex.inc" "${LD_COMPAT_DIR}/bl_b8_alpha.inc" "${LD_COMPAT_DIR}/bl_zeta_color.inc" "${LD_COMPAT_DIR}/bl_alias_reinterp.inc" "${LD_COMPAT_DIR}/bl_draw_dump_mrt.inc"
+    DEPENDS "${LD_COMPAT_DIR}/bl_float_rt.inc" "${LD_COMPAT_DIR}/bl_float_tex.inc" "${LD_COMPAT_DIR}/bl_tex_watch.inc" "${LD_COMPAT_DIR}/bl_hlsl_alias.inc" "${LD_COMPAT_DIR}/bl_zeta_dump.inc" "${LD_COMPAT_DIR}/bl_volume_tex.inc" "${LD_COMPAT_DIR}/bl_b8_alpha.inc" "${LD_COMPAT_DIR}/bl_zeta_color.inc" "${LD_COMPAT_DIR}/bl_alias_reinterp.inc" "${LD_COMPAT_DIR}/bl_draw_dump_mrt.inc"
             "${LD_COMPAT_DIR}/bl_zeta_reuse.inc" "${LD_COMPAT_DIR}/bl_pso_manifest.inc"
             "${LD_COMPAT_DIR}/bl_pso_timing.inc")
 
