@@ -33,6 +33,18 @@ static void bl_present_pace(void)
     static int on = -1;
     if (on < 0) { const char* e = getenv("BLACKLIST_PRESENT_PACE"); on = (e && e[0] == '0') ? 0 : 1;
                   fprintf(stderr, "[present-pace] %s (BLACKLIST_PRESENT_PACE)\n", on ? "on" : "off"); }
+    /* BLACKLIST_RENDER_DELAY_MS=<ms> (A/B only, default 0): busy-wait that long before presenting a frame with
+     * > 128 draw packets. Critical-path test: if drawn-frame time grows by the same amount, the render thread
+     * is serially on the frame's path; if not, it has slack and render-side optimizations buy no fps. */
+    {   static int delay_ms = -1; static unsigned long long dl_last;
+        if (delay_ms < 0) { const char* e = getenv("BLACKLIST_RENDER_DELAY_MS"); delay_ms = e ? atoi(e) : 0;
+                            if (delay_ms < 0) delay_ms = 0;
+                            if (delay_ms) fprintf(stderr, "[render-delay] %d ms per heavy frame\n", delay_ms); }
+        const unsigned long long p = g_ld_stats.packets_seen, d = p - dl_last;
+        dl_last = p;
+        if (delay_ms && d > 128) { const double until = bl_pace_now_ms() + delay_ms;
+                                   while (bl_pace_now_ms() < until) YieldProcessor(); }
+    }
     if (!on) return;
     /* Gameplay is not paced (fb_run120, 2026-11-30): the guest presents an EMPTY frame (0 draws) after most drawn
      * frames, and holding that one ~40 ms held the game: pacing off gave +20% drawn frames (7.4 vs 6.2/s). Only

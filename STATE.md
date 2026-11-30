@@ -145,6 +145,13 @@ fb_run100 (scratch/run100.sh) = FP32_RT=1 + draw CSV + LD_DRAW_DUMP at 14400: fi
        A/B fb_run131 BLACKLIST_PUTLLC_BACKOFF=1000 (pauses after a failed PUTLLC, default 0): lock wait
        7.1 s -> 0.75 s per 10 s, PUTLLC fails 68% -> 13%, fps 12.2 -> 12.6, p50 124 -> 120 ms. Small: the
        lock is NOT the frame's critical path. Backoff left OFF (gain within ~noise; not stability-tested).
+    CRITICAL PATH (fb_run132, 2026-11-30 ~6:55 PM): BLACKLIST_RENDER_DELAY_MS=20 (bl_present_pace.inc, busy-wait
+       before presenting a frame with > 128 packets; A/B only) vs fb_run126: drawn-frame p50 120.4 -> 138.1 ms
+       (+17.7 of 20), drawn frames 1407 -> 1247 in 700-880 s. RENDER IS ~90% SERIAL with the game: render-side
+       savings count ~1:1 (items 2-3 are worth doing), and restoring game/render overlap would be worth more.
+       Note: the "empty presents" are < 8 ms (37.6% of presents), not ~40 ms as written above.
+       NEXT: what the guest waits on while the render thread works (BLACKLIST_PROF 700,880: main tid 6 waits on
+       RSX label / flip / JQ?), then texture hash (2) and draw_cpu.
     1-old. spu_lockline_lock = ONE global spinlock (external/ps3recomp/runtime/spu/spu_coherency.c:50) for every SPU
        GETLLAR/PUTLLC and every coherent PPU store; ~16% of each "spurs pm" thread's samples. Idea: shard by
        1 KiB block (a bitmap byte covers 8 lines = 1 KiB, so one shard per byte keeps the bitmap RMW safe);
