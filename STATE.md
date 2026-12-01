@@ -1440,12 +1440,19 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     Your NN is NN". Merge: `ai_name.py solo c` -> c_verdicts.json, then `ai_name.py apply out/symbols/ai/c_verdicts.json`
     (kept = reviewer A, or reviewer's corrected name sharing >= 2/3 of the method words = "agreed").
     Calibration (hold-out, blind): 42 kept, 0 wrong (34 right, 8 close/structural), 8 unsure.
-    Status at /clear: reviewed + applied 01-07 (prop 01-10 by Fable, rev by Opus); rev_08/09/10 and prop_11-14 were
-    running at /clear: check each file exists, is valid JSON and covers its list, else rerun that agent.
-    Coverage fb_run144: 64.9%+ named (ai tier ~530+), see `symbolize.py --coverage`. ~40% of proposals are rejected
-    (unsure). OPEN USER DECISION: put the reviewer's corrected name for rejected ones in as a lower-status `ai?:` entry
-    to reach "all named"? Hard floor: 0000F6E8 has no ELF packet. NEXT: finish rev 08-10, prop+rev 11-51 (~6-8 agents
-    at once), apply every ~10 lists, then docs/SYMBOLS.md "AI names" (method + calibration) and commit.
+    Status 2026-12-01 (paused by user to save resources): prop_01..45 and rev_01..42 done (prop 01-10 by Fable, rest
+    and all reviews by Opus); lists 01-42 applied (`solo c` + `apply`): c kept 1,726, unsure 973 (unsure count
+    includes prop_43-45, which have no review yet). Coverage fb_run144: 3,653/4,417 named = 82.7% (strong 197,
+    medium 887, weak 569, ai 2,000, none 764). Stopped mid-run, no output written: rev_43/44/45, prop_46/47/48.
+    Review acceptance per list ranges 15/60 (rev_35) to 56/60 (rev_31); spot checks of rev_19/27/31 (the high ones)
+    found easy code with solid evidence (zlib, cJSON, dlmalloc, cellFs/cellHttp/cellSpurs imports), not a lax reviewer.
+    Gap: prop_08 is missing 003B051C (it has a packet; the Fable agent skipped it): put it in a catch-up
+    c/list_52.txt and run prop+rev 52. Hard floor: 0000F6E8 has no ELF packet.
+    Rejected names stay out (default; user did not pick). OPEN USER DECISION: add the reviewer's corrected name
+    (NAME line of a NEITHER verdict in rev_NN.json) as a lower-status `ai?:` entry to reach "all named"?
+    NEXT: rev 43-45, prop+rev 46-51 + 52 (6 agents at once on Opus; ~110k-250k tokens each, 3-5 min), apply, then
+    docs/SYMBOLS.md "AI names" (method + hold-out calibration 42 kept / 0 wrong) and commit locally (8gram Labs).
+    Check helper: every c/prop_NN.json / rev_NN.json must load as JSON and hold every address of list_NN.txt.
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches
   the main menu. Verify with LD_FRAME_DUMP frames. Vulkan target later (draw engine needs guest programs
   + glslang).
