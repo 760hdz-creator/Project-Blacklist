@@ -2,6 +2,19 @@
 
 Splinter Cell: Blacklist (PS3, BLUS31025 v01.00, FW 4.46) static recomp with ps3recomp. Repo started 2026-11-27.
 
+## PAUSED 2026-12-01 ~5:45 PM (user decision: work on the Xbox 360 version first, come back to PS3 later)
+Where it stands: boots, intro video, menus, first mission drawn correctly, 15-min runs stable (0 FATAL),
+~16.5 fps (AVX2_SPU build, b81b7de; dark runs; one lit check fb_run185 pending at pause). Files kept as is.
+TO RESUME, in this order (user's preferred pace: breadth first, park small visual bugs):
+1. Load every mission, list crashes / blockers (nothing past mission 1 has been tested).
+2. fps: one frame in flight in rsx_live_draw (ld_flush waits for GPU idle every flush; expected +20-30%),
+   then the Edge geometry SPU job (spujob_343F840C, image 36; tid 11 waits only on its run time).
+3. Parked: first-mission fire-light race (some runs never light the orange fire light; same light data,
+   pixels rejected, see "LIGHTING RACE" below).
+Run recipe: scratch/run166.sh (FRAMETIME 700-880 s); tag every fps run lit/dark (hillside red mean > 45 at
+x950-1250 y150-350 of a frame >= 18000). build/d3d12: BL_PERF_PROFILE=ON, BL_LINE_PROFILE=ON, BL_CPU_ARCH=AVX2_SPU,
+BLACKLIST_GEN_JOBS=6 (12 ran the PC out of memory).
+
 ## FP PIXEL TRACER (committed effe7e6, 2026-11-30 ~9 AM ET)
 Goal: find why the sandbag wall turns black (and the ambient pass leaves 81% of composite 0x0CFB0000 at 0).
 The wall (0e41bae1 = corpus 1103) and ambient (d2b0b13e = corpus 0174) FPs pass fp_check on synthetic
@@ -218,6 +231,26 @@ fb_run100 (scratch/run100.sh) = FP32_RT=1 + draw CSV + LD_DRAW_DUMP at 14400: fi
     defaults), lit in the rest. Faster builds may hit it more (3 of 5 AVX2 runs) - small sample.
     fb_run170/171 (scratch/run170.sh, 171.sh) = draw CSV + per-draw dumps at frame 17280 to diff a lit run vs
     a dark one (tools/light_check pipeline / lights): find which light / exposure draw differs, then why.
+    fb_run170 (lit) vs fb_run172 (dark), draw CSV + per-draw dumps at frame 17281: same pass structure; composite
+    0x0CFB0000 ends at mean 4.2 (lit) vs 2.5 (dark). ONE LIGHT is the gap: lit draw 906 (39-vert light volume,
+    decoded_hash 48eb685e40e38383, dfunc 0x206 cullface 0x405 blend 1, 8x8 textures at slots 6/8-12) adds +1.77;
+    its partner in the dark run, draw 935 (same geometry/state/texture layout), adds 0.00. => the light IS drawn
+    in the dark run but contributes nothing: its constants (folded into the FP as inline constants) or its 8x8
+    textures differ. pso_key / frame_diff alignment is useless across runs (keys include surface addresses).
+    fb_run175-178 (scratch/hunt_fp.sh) = CSV + LD_FP_DUMP until one lit + one dark run: compare that draw's FP
+    inline constants (light colour/intensity).
+    fb_run175 (lit) vs fb_run179 (dark) LD_FP_DUMP: the light's FP (lit key 680afc2ceca2f1ec, dark 633cf1f351907aad)
+    is identical except the camera position constant (instr 7-10) and unused junk lanes (instr 42 z/w): same
+    light colour (instr 68: 3.24, 2.30, 0.30 = orange fire light), same light pos/radius (instr 34:
+    -19266.8, -2172.9, -164, r=1900). fb_run183 (lit) vs fb_run184 (dark) BLACKLIST_TEX_DUMP_AT=17283: the 8x8
+    textures at slots 6/8-12 are byte-identical (white / zero / ff000000). => same light, same data: its pixels
+    must be rejected by the stencil/depth mask (the light is a pair of draws: first adds 0, marks stencil? then
+    the shading draw dfunc 0x206 GEQUAL). Next if resumed: compare per-pixel zeta/stencil around draws 853/906
+    (fb_run170) vs 876/935 (fb_run172), or the VP constants (const_hash differs; light volume transform).
+    PARKED 2026-12-01 ~5:25 PM (user wants faster breadth-first progress).
+    FPS CAVEAT (advisor): fb_run168/169 (16.6/16.7) were DARK runs, baselines 157/158/163 LIT. Dark vs dark:
+    166 16.2 vs 168/169 16.6/16.7. Tag every fps run L/d (hillside red mean > 45 at x950-1250 y150-350) and get a
+    lit AVX2_SPU FRAMETIME run before quoting 16.5.
     RESUME HERE (2026-12-01 ~11:15 AM): baseline now ~15 fps (fb_run157/158/161/162/163: 15.0 15.1 14.8 15.0
     14.8). NEXT candidates: (1) 1 frame in flight in rsx_live_draw (see BIG LEAD above; large, needs care);
     (2) tid 11's SPURingBuffer drain wait 0x00BF52A4 (41%): find the decrementer (address changes per run:
