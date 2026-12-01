@@ -43,6 +43,35 @@ What doesn't work yet:
   target is a steady 30.
 - Some graphics effects still need checking, and nothing past the first mission has been tested.
 
+### What it looks like
+
+The first mission, as drawn by this recomp. Both pictures are frames the game itself saved during a test run
+(not screen captures), at the same spot in the level.
+
+**Before the fixes (2026-11-30, morning):**
+
+![First mission before the texture fixes](docs/screens/first_map_before.jpg)
+
+**Now (2026-12-01):**
+
+![First mission now](docs/screens/first_map_now.jpg)
+
+What changed between the two:
+
+- **The hillside on the right, the grass and the trees.** Before, they were almost completely black. The game
+  streams textures in while you play, and part of that streaming is done by the PS3's graphics chip copying
+  data from one place in memory to another. Our renderer didn't know that copy command, so it skipped every
+  copy. Textures were left with only their sharpest version filled in, and the smaller versions used for
+  anything not right in front of the camera stayed empty, which shows up as black. Now the copy command is
+  handled, so the hillside, the grass, the palm leaves and the guardrail at the top are textured and lit.
+- **Garbage textures.** The blue and white blotches at the top right and the striped shapes in the middle
+  were memory that still held old data (parts of other textures) because the copy that should have replaced
+  it never happened. Same fix.
+- **Sam and the soldier ahead.** Sam's head, hair and vest details and the soldier further up the path now
+  show their real textures.
+- **Safety net.** If a texture's smaller versions are ever still empty, the renderer now uses the sharpest
+  version instead of drawing black.
+
 ### Recent progress
 
 - **Black walls fixed.** Large parts of the level were pitch black. The tracer below followed one black pixel
