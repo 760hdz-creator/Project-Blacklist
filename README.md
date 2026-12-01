@@ -39,7 +39,7 @@ What works today:
 
 What doesn't work yet:
 
-- Speed. In gameplay it runs at about **16.5 frames per second** (it was about 10 on 2026-11-30). The
+- Speed. In gameplay it runs at about **16 frames per second** (it was about 10 on 2026-11-30). The
   target is a steady 30.
 - Some graphics effects still need checking, and nothing past the first mission has been tested.
 
@@ -79,7 +79,7 @@ What changed between the two:
   versions the graphics card uses for things far away were empty. Two fixes: we now run a PS3 memory-copy
   command that was being skipped (that is what fills those smaller versions), and as a safety net the renderer
   ignores any smaller version that is still empty.
-- **Faster frames (about 10 to 16.5 fps).** The gain came from these changes:
+- **Faster frames (about 10 to 16 fps).** The gain came from these changes:
   1. The renderer looked up every texture with a long list search. It now remembers where it found the texture
      last time, which cut its drawing work by about 40%.
   2. The game often stops and waits for the graphics side to reach a marker. Our renderer used to notice only
@@ -93,7 +93,7 @@ What changed between the two:
      of memory. It now reuses the same memory and skips the copy unless the job prints a debug message. This
      took gameplay from about 13.4 to about 15 fps.
   6. The converted SPU programs are now built for newer CPUs (AVX2), so their maths runs in fewer, wider
-     steps. The results are checked to be bit-for-bit the same as before. About 15 to 16.5 fps.
+     steps. The results are checked to be bit-for-bit the same as before. About 15 to 16 fps.
 - **Smooth intro video.** Frames are now shown at an even pace in videos and menus, which fixed the judder.
 - **Function names for 87% of the hot code.** See "AI names" under the tools below.
 

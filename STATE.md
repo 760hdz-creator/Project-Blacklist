@@ -4,7 +4,7 @@ Splinter Cell: Blacklist (PS3, BLUS31025 v01.00, FW 4.46) static recomp with ps3
 
 ## PAUSED 2026-12-01 ~5:45 PM (user decision: work on the Xbox 360 version first, come back to PS3 later)
 Where it stands: boots, intro video, menus, first mission drawn correctly, 15-min runs stable (0 FATAL),
-~16.5 fps (AVX2_SPU build, b81b7de; dark runs; one lit check fb_run185 pending at pause). Files kept as is.
+~16 fps (AVX2_SPU build, b81b7de: lit fb_run185 15.9 vs lit baselines 14.8-15.1 = +6%; dark runs 16.6/16.7). Files kept as is.
 TO RESUME, in this order (user's preferred pace: breadth first, park small visual bugs):
 1. Load every mission, list crashes / blockers (nothing past mission 1 has been tested).
 2. fps: one frame in flight in rsx_live_draw (ld_flush waits for GPU idle every flush; expected +20-30%),
