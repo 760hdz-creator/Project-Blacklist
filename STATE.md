@@ -1329,6 +1329,17 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     `ai_name.py collect b2`, review prompts -> replies/b2_review_<model>, `verdict b2`, `apply`. Then ranks 900+
     (`packets --skip 900 --top N`). Also open: the 25 unsure of top300 (top300_verdicts.json).
     No game launch, no build, src/compat untouched.
+    RANKS 300+ (2026-11-30 11:35 PM, user: "keep going until all 4,417 are named", then "stop using fable"):
+    single-model flow = proposer agent + independent reviewer agent per 60-function list, instructions in
+    out/symbols/ai/c/PROPOSE.md and REVIEW.md, lists c/list_01..51.txt (3,033 functions), outputs
+    c/prop_NN.json + c/rev_NN.json, then `ai_name.py solo c` -> c_verdicts.json -> `apply`. Done: prop_01-10
+    (Fable proposers, 599/600). No reviews yet. Account 5-hour limit hit 11:31 PM, resets 3:10 AM.
+    NEXT after reset (agents on Opus, not Fable): (1) calibrate first: Opus proposer on the 50 hold-out
+    packets (holdout/ADDR.txt, never open holdout/key.json or replies/), Opus reviewer on its output,
+    score confirmed names vs key; tighten REVIEW.md if more than ~2 wrong. (2) reviewers for 01-10.
+    (3) proposers/reviewers 11-51, `none` tier before `weak` if budget runs short. Every ~10 lists:
+    solo c, apply, --coverage. Hard floor: 1 hot function has no ELF packet (0000F6E8); NEITHER results stay
+    unnamed by rule, so "all 4,417" cannot reach 100% without a lower-status tier (user decision).
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches
   the main menu. Verify with LD_FRAME_DUMP frames. Vulkan target later (draw engine needs guest programs
   + glslang).

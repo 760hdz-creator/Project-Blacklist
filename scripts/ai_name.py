@@ -26,6 +26,11 @@
       "confirmed" when a reviewer checked the other model's reasoning and took its
       name, "agreed" when the names mean the same, else "unsure" (left out).
 
+  ai_name.py solo DIR [--model claude]
+      Single-model run: DIR/prop_NN.json (proposer agent) and DIR/rev_NN.json
+      (independent reviewer agent, VERDICT: A|NEITHER). Writes DIR_verdicts.json;
+      a name is "confirmed" only when the reviewer answers A.
+
   ai_name.py apply FILE.json
       Merge reviewed verdicts into out/symbols/ai_names.json. FILE is a list of
       {"addr", "name", "reason", "status": "agreed"|"confirmed"|"unsure",
@@ -469,8 +474,13 @@ def cmd_apply(a):
         st = it["status"]
         if st not in ("agreed", "confirmed", "unsure"):
             raise SystemExit(f"{it['addr']}: bad status {st}")
-        ent = {"status": st, "reason": it.get("reason", ""),
-               "codex": it.get("codex"), "gemini": it.get("gemini"), "review": it.get("review")}
+        ent = {"status": st, "reason": it.get("reason", ""), "review": it.get("review")}
+        for m in ("codex", "gemini", "claude"):
+            if it.get(m):
+                ent[m] = it[m]
+        old = store["names"].get(f"{fa:08X}")
+        if old and old.get("status") != "unsure" and st == "unsure":
+            continue                      # never downgrade a kept name
         if st != "unsure":
             ent["name"] = clean_name(it["name"])
             if not ent["name"]:
@@ -617,6 +627,45 @@ def cmd_verdict(a):
           f" -> {os.path.relpath(path, S.ROOT)}")
 
 
+def parse_text(t):
+    out = {}
+    for k in ("NAME", "CONFIDENCE", "REASON", "VERDICT"):
+        m = re.search(rf"^{k}:[ \t]*(.+)$", t, re.M)
+        out[k.lower()] = m.group(1).strip().strip("`") if m else ""
+    return out
+
+
+def cmd_solo(a):
+    """One proposer + one independent reviewer (both `--model`): DIR holds prop_NN.json
+    (addr -> NAME/CONFIDENCE/REASON) and rev_NN.json (addr -> VERDICT: A|NEITHER/NAME/REASON).
+    A name is kept ("confirmed") only when the reviewer answers A; else "unsure"."""
+    d = os.path.join(AI_DIR, a.dir)
+    props, revs = {}, {}
+    for f in sorted(os.listdir(d)):
+        if re.fullmatch(r"(prop|rev)_\w+\.json", f):
+            j = json.load(open(os.path.join(d, f), encoding="utf-8"))
+            (props if f.startswith("prop") else revs).update(
+                {k.upper(): v for k, v in j.items() if isinstance(v, str)})
+    res = []
+    for ad, t in sorted(props.items()):
+        if not re.fullmatch(r"[0-9A-F]{8}", ad):
+            continue
+        pr = parse_text(t)
+        rv = parse_text(revs.get(ad, ""))
+        ok = bool(pr["name"]) and rv["verdict"].split()[:1] == ["A"]
+        res.append({"addr": ad, a.model: {"name": pr["name"], "reason": pr["reason"],
+                                           "confidence": pr["confidence"]},
+                    "review": {a.model: "confirmed" if ok else (rv["verdict"] or "missing").lower(),
+                               "note": "" if ok else rv["reason"], "alt": "" if ok else rv["name"]},
+                    "status": "confirmed" if ok else "unsure",
+                    "name": pr["name"] if ok else "", "reason": pr["reason"] if ok else "not confirmed"})
+    path = os.path.join(AI_DIR, a.dir + "_verdicts.json")
+    json.dump(res, open(path, "w", encoding="utf-8"), indent=1)
+    by = collections.Counter(r["status"] for r in res)
+    print(f"[ai] {a.dir}: {len(props)} proposals, {len(revs)} reviews: " +
+          ", ".join(f"{k} {v}" for k, v in sorted(by.items())) + f" -> {os.path.relpath(path, S.ROOT)}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -638,8 +687,11 @@ def main():
     p.add_argument("--packets", default="packets")
     p = sub.add_parser("verdict")
     p.add_argument("run")
+    p = sub.add_parser("solo")
+    p.add_argument("dir")
+    p.add_argument("--model", default="claude")
     a = ap.parse_args()
-    {"collect": cmd_collect, "verdict": cmd_verdict, "rank": cmd_rank, "packets": cmd_packets, "holdout": cmd_holdout, "apply": cmd_apply}[a.cmd](a)
+    {"solo": cmd_solo, "collect": cmd_collect, "verdict": cmd_verdict, "rank": cmd_rank, "packets": cmd_packets, "holdout": cmd_holdout, "apply": cmd_apply}[a.cmd](a)
 
 
 if __name__ == "__main__":
