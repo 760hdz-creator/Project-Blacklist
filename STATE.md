@@ -1314,6 +1314,21 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     0x1bcf528, 013A0AB4 = UObject::InternalConstructor shared by abstract classes; 1,056 UField names were UObject's).
     Script packages: Blacklist.umd = EPCK (zlib) with 95 UE2 v102/lic116 packages, tables parse, object data
     not located; only ~1,100 script functions, low payoff (format notes in docs/SYMBOLS.md). Session D work is done.
+  - [session N] AI NAMING (2026-11-30 night, commits fa97dc8 + this one): scripts/ai_name.py (rank / packets /
+    holdout / collect / verdict / apply), scripts/ai_feed.py (127.0.0.1 reply receiver), tier "ai" in symbolize.py
+    (out/symbols/ai_names.json, printed ai:<name>, fills none + replaces weak only, never strong/medium).
+    Method, browser-loop lessons and accuracy: docs/SYMBOLS.md "AI names". Hold-out (50 hidden names): Codex
+    41 right + 9 close, Gemini 30 + 12 + 8 wrong, pipeline 0 wrong. DONE: top 300 by rank (+00BDE8B8, 00BDE7E0):
+    275 kept, 25 unsure; fb_run144 hot coverage 59.6% -> 62.5% named (none 1,783 -> 1,655, weak 1,550 -> 1,404,
+    ai 274). 00BDE8B8 = WaitForGcmLabel/WaitForGpuFence (not merged: strong lv2:sys_timer_usleep~9 wins; that
+    syscall rule should require no other call). Codex usage ran out (reset 2026-12-01 3:10 AM) and Gemini hit
+    its limit, so 233 of the 271 cross-reviews were done by Claude review agents on the same prompts.
+    RESUME: work files in out/symbols/ai/ (rank.json, packets/, prompts_b2/, b2_list.txt, bundle_b2_*.txt,
+    replies/<run>_<model>/). Next batch "b2" = ranks 300-899: 54 Gemini proposals are in replies/b2_gemini; get
+    the rest + Codex proposals into replies/b2_codex (browser loop or review agents), then
+    `ai_name.py collect b2`, review prompts -> replies/b2_review_<model>, `verdict b2`, `apply`. Then ranks 900+
+    (`packets --skip 900 --top N`). Also open: the 25 unsure of top300 (top300_verdicts.json).
+    No game launch, no build, src/compat untouched.
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches
   the main menu. Verify with LD_FRAME_DUMP frames. Vulkan target later (draw engine needs guest programs
   + glslang).

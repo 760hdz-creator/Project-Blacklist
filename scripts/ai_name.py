@@ -22,9 +22,9 @@
       Names with the same method words are "agreed"; for the rest it writes a
       cross-review prompt (both proposals as analyst A/B plus the packet).
   ai_name.py verdict RUN
-      Read replies/RUN_review_gemini and replies/RUN_review_codex and write
-      RUN_verdicts.json: "confirmed" when one model takes the other's name and the
-      other keeps it, "agreed" when both say the names mean the same, else "unsure".
+      Read replies/RUN_review_{gemini,codex,claude} and write RUN_verdicts.json:
+      "confirmed" when a reviewer checked the other model's reasoning and took its
+      name, "agreed" when the names mean the same, else "unsure" (left out).
 
   ai_name.py apply FILE.json
       Merge reviewed verdicts into out/symbols/ai_names.json. FILE is a list of
@@ -470,7 +470,7 @@ def cmd_apply(a):
         if st not in ("agreed", "confirmed", "unsure"):
             raise SystemExit(f"{it['addr']}: bad status {st}")
         ent = {"status": st, "reason": it.get("reason", ""),
-               "codex": it.get("codex"), "gemini": it.get("gemini")}
+               "codex": it.get("codex"), "gemini": it.get("gemini"), "review": it.get("review")}
         if st != "unsure":
             ent["name"] = clean_name(it["name"])
             if not ent["name"]:
@@ -569,7 +569,7 @@ def cmd_verdict(a):
             item.update(status="agreed", name=best["name"], reason=best["reason"])
         else:
             v = {}
-            for m in ("gemini", "codex"):
+            for m in ("gemini", "codex", "claude"):
                 r = parse_reply(os.path.join(rd, f"{a.run}_review_{m}", ad + ".txt"))
                 w = (r or {}).get("verdict", "").split()[0].upper().strip(".,") if r and r.get("verdict") else ""
                 if w in ("A", "B"):
@@ -579,6 +579,15 @@ def cmd_verdict(a):
             pick = None
             if v["gemini"] == "same" and v["codex"] == "same":
                 pick, st = (c if rank.get(c["confidence"].lower(), 0) >= rank.get(g["confidence"].lower(), 0) else g), "agreed"
+            elif not v["codex"] and not v["gemini"] and v["claude"] in ("codex", "gemini", "same"):
+                # Neither proposer could review (usage limits): a third model (Claude) checked
+                # both reasons against the packet and confirmed one, or found them equivalent.
+                pick = g if v["claude"] == "gemini" else c
+                st = "agreed" if v["claude"] == "same" else "confirmed"
+            elif not v["codex"] and v["gemini"] in ("codex", "same"):
+                # Only Gemini reviewed (Codex quota): it checked Codex's reasoning and
+                # confirmed it, or found both names equivalent. Codex's name is kept.
+                pick, st = c, "confirmed" if v["gemini"] == "codex" else "agreed"
             elif v["gemini"] == "codex" and v["codex"] in ("codex", "same"):
                 pick, st = c, "confirmed"       # Gemini checked Codex's reasoning and took its name
             elif v["codex"] == "gemini" and v["gemini"] in ("gemini", "same"):
@@ -588,6 +597,19 @@ def cmd_verdict(a):
             else:
                 item.update(status="unsure", name="", reason="models disagree")
         res.append(item)
+    # functions only one model named: kept only if the reviewer confirms that name
+    gdir = os.path.join(rd, a.run + "_gemini")
+    for f in sorted(os.listdir(gdir)):
+        ad = f[:-4]
+        if ad in props or os.path.exists(os.path.join(rd, a.run + "_codex", f)):
+            continue
+        g = parse_reply(os.path.join(gdir, f))
+        r = parse_reply(os.path.join(rd, a.run + "_review_claude", f))
+        ok = bool(r and g and g["name"] and r.get("verdict", "").split()[:1] == ["A"])
+        res.append({"addr": ad, "gemini": {"name": g["name"], "reason": g["reason"]}, "codex": None,
+                    "review": {"claude": "gemini" if ok else "neither"},
+                    "status": "confirmed" if ok else "unsure",
+                    "name": g["name"] if ok else "", "reason": g["reason"] if ok else "single proposal, not confirmed"})
     path = os.path.join(AI_DIR, a.run + "_verdicts.json")
     json.dump(res, open(path, "w", encoding="utf-8"), indent=1)
     by = collections.Counter(r["status"] for r in res)

@@ -62,6 +62,7 @@ A weaker source never replaces a stronger one.
 | medium | `prx_assert` | PRX function whose SDK assertion `printf("... line %u, function \"%s\"")` names one function (TOC-loaded r8): `eventflag_reserveBit`, `tryToWait`; several names = inlined, weak `<file>:<a+b>` |
 | weak | `prx_local` | other PRX functions: `<mod>:sub_XXXXXXXX` (PRX `_callee`/`_wrapper`/`uses:` rules give `propagated`) |
 | weak | `propagated` | `_wrapper` (<=24 instructions, one callee), `_caller` (one named callee of <=3), `_callee` (sole caller is named), `_fnptr` (no direct callers, descriptor address taken in one named function), `uses:` (only calls a few imports), `_caller` also for the most specific named callee (called from at most 50 functions); 3 rounds |
+| ai | `ai` | `out/symbols/ai_names.json`: name two models agreed on, or one confirmed by a reviewer (section "AI names"); fills unnamed and replaces weak only; printed as `ai:<name>` |
 
 Vtables sit back to back in .rodata, so a table ends at the next address that code builds as a table start.
 
@@ -112,3 +113,77 @@ Address constants are tracked per function through `lis`/`addis`/`addi`/`addic`/
 - SPU code is not covered. Only LLE PRX modules with an image in `out/prx/<mod>` are named.
 - A real function reached only by a tail `b` right after a noreturn call would be merged as a fragment.
 - Names from strings are hints, not proofs. Check `evidence` before relying on a medium/weak name.
+
+## AI names (tier `ai`, scripts/ai_name.py, 2026-11-30)
+Lowest tier. Two language models read one context packet per function and propose a name plus a
+one-line reason. A name is kept only when the models agree on the meaning or a reviewer confirms one
+model's reasoning against the packet. Kept names live in `out/symbols/ai_names.json` (game-derived,
+ignored). `Symbols` merges them at load time: they fill unnamed functions and replace `weak` hints,
+never a `strong` or `medium` name, and always print as `ai:<name>` (confidence `ai`, the old hint is
+kept in the entry's `hint` field). `--coverage` has an `ai` row.
+
+```
+.venv/Scripts/python -I scripts/ai_name.py rank out/m5/fb_run144.log --prof out/m5/fb_run134.log
+.venv/Scripts/python -I scripts/ai_name.py packets --top 300            # out/symbols/ai/packets/
+.venv/Scripts/python -I scripts/ai_name.py holdout --n 50               # accuracy test set
+.venv/Scripts/python -I scripts/ai_name.py collect RUN [--packets DIR]  # pair proposals, write review prompts
+.venv/Scripts/python -I scripts/ai_name.py verdict RUN                  # RUN_verdicts.json
+.venv/Scripts/python -I scripts/ai_name.py apply out/symbols/ai/RUN_verdicts.json
+```
+
+- Ranking: hot functions of the log (same set as `--coverage`), by `[PROF]` sample weight, then by the
+  number of `[GSTACK]` frames. fb_run144 has no `[PROF]` lines, so 15 functions carry weight from
+  older logs and the rest are ordered by frame count.
+- Packet (mean 4 KB): annotated PowerPC disassembly (capstone; calls with name and tier, resolved
+  strings, descriptors, vtables, globals, syscall names; bodies over 260 instructions keep the first
+  200 and last 60), strings, callers and callees with tiers, vtable slots, lv2 syscalls, imports, the
+  current hint. One function per packet. `guard()` refuses a packet that holds a host path, the user
+  name or an e-mail address. Only single packets are sent out, never the binary or a source file.
+- Prompt: `out/symbols/ai/prompt_head.txt` + packet; answer format `NAME / CONFIDENCE / REASON`.
+- Disagreements: `collect` writes a review prompt with both proposals as analyst A/B (authorship
+  hidden) plus the packet; answer `VERDICT: SAME|A|B|NEITHER`. `verdict`: `agreed` = same method words
+  or the reviewer says SAME; `confirmed` = the reviewer checked the other model's reasoning and took
+  its name; everything else is `unsure` and stays out of the symbol table.
+- Browser loop (Codex cloud chat + Gemini web through the Chrome extension): a page script takes a
+  bundle of prompts pasted into a scratch textarea, sends ONE packet per message, stores each answer
+  in localStorage, and hands the batch to `scripts/ai_feed.py` (127.0.0.1 only) with a navigation to
+  `/putmany?...&back=<chat URL>`. Lessons: the pages block fetch/img/form posts to localhost (CSP);
+  the extension returns about 1 KB per script call; a tab left on 127.0.0.1 blocks the extension
+  (the receiver answers 302 back to the chat); background tabs do not lay out text, so read
+  `textContent`, not `innerText`; a Codex tab can lose its reply stream (reload, the answer is there);
+  Codex turns a long paste into an attachment it does not read (paste in 1,500-character pieces);
+  Gemini needs a new chat about every 25 packets.
+
+### Accuracy (hold-out: 50 hot functions with strong/medium names, names hidden)
+29 UnrealScript natives, 9 `GetPrivateStaticClass`, 6 UE3 methods, 3 lv2 "wrappers", 2 event thunks,
+1 `Class::Method(` string. Scored by hand: right = same name or meaning, close = right behaviour with a
+wrong detail (operand type, sibling method).
+
+| who | right | close | wrong | kept |
+|---|---|---|---|---|
+| Codex alone | 41 | 9 | 0 | 50 |
+| Gemini alone | 30 | 12 | 8 | 50 |
+| pipeline, Gemini reviews | 33 | 8 | 0 | 41 (9 unsure) |
+| pipeline, Claude reviews | 41 | 9 | 0 | 50 |
+
+Caveats: the natives exist in public UE2 source, so this set is easier than game-specific helpers; the
+9 `GetPrivateStaticClass` cases are trivial (class string in the body); the 2 event thunks leaked the
+event name through a caller's derived name; the 3 "strong" lv2 wrapper names are themselves wrong
+(a 30-instruction wait loop with one `sc` is not a wrapper), there the models were scored close. On
+the 36 non-trivial cases Gemini alone is 78% right or close. Game-specific names are descriptions of
+behaviour, not recovered symbols: read the reason before relying on one.
+
+### Result (top 300 by rank + func_00BDE8B8 and func_00BDE7E0)
+- Proposals: Gemini 301/301, Codex 283/301 (Codex usage ran out; Gemini's limit followed during the
+  review). Reviews: 12 identical names, 38 by Gemini, 233 + 18 single-proposal ones by Claude review
+  agents on the same prompts. Kept 275 (agreed 170, confirmed 105), unsure 25, 1 refused (strong).
+- fb_run144 hot coverage: before 2,634/4,417 named (59.6%: strong 197, medium 887, weak 1,550, none
+  1,783); after 2,762/4,417 (62.5%: weak 1,404, ai 274, none 1,655). 128 unnamed functions got a name
+  and 146 weak hints got a descriptive one.
+- Sanity check: func_00BDE8B8 = `WaitForGcmLabel` (Gemini) / `WaitForGpuFence` (Codex): gets the label
+  address with `cellGcmGetLabelAddress`, wraparound guard, polls with `sys_timer_usleep(100)` until the
+  label reaches the target. It matches the manual finding but is not merged: its `strong`
+  `lv2:sys_timer_usleep~9` name wins. That `syscall` rule (<= 32 instructions, one `sc`) should also
+  require no other call. func_00BDE7E0 = `ai:AcquireRecursiveExclusiveLock`.
+- Open: 25 unsure; 3,033 ranked none/weak functions not done (ranks 300+; 54 Gemini proposals for
+  ranks 300-899 are in `out/symbols/ai/replies/b2_gemini`, packets and prompts are built).
