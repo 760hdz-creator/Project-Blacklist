@@ -1,5 +1,6 @@
 #include "port_extension.h"
 #include <cstddef>
+#include <cstdio>
 #include <mutex>
 
 namespace {
@@ -7,7 +8,9 @@ namespace {
  * holds a fan-out that calls each in registration order (stop in reverse);
  * with none it stays null. Registration normally happens in static
  * constructors, before main, so the lock only guards unusual late callers. */
-constexpr std::size_t kMaxRegistrants = 8;
+/* Was 8: with 12 registrants (2026-11-30) the last ones were dropped silently, BLACKLIST_PROF
+ * among them (fb_run133 printed nothing). A rejection now says so. */
+constexpr std::size_t kMaxRegistrants = 32;
 
 template <typename Fn> struct Fanout {
     Fn fn[kMaxRegistrants]{};
@@ -42,8 +45,10 @@ extern "C" int port_extension_register(const PortExtensionCallbacks* c)
     if (!c) return -1;
     std::lock_guard<std::mutex> guard(registry_lock);
     if (full(prepares, c->prepare) || full(starts, c->start) ||
-        full(polls, c->frame_poll) || full(stops, c->stop))
+        full(polls, c->frame_poll) || full(stops, c->stop)) {
+        std::fprintf(stderr, "[port-ext] registry full (%zu): an extension was NOT registered\n", kMaxRegistrants);
         return -1;
+    }
     add(prepares, registry.prepare, c->prepare, fan_prepare);
     add(starts, registry.start, c->start, fan_start);
     add(polls, registry.frame_poll, c->frame_poll, fan_poll);
