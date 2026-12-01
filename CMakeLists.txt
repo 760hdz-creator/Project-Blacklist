@@ -191,6 +191,26 @@ static u64 bl_up_GetTimeStampLocation(u32 index, u32 location)"
 set(LD_COMPAT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/compat/live_draw")
 bl_patch_upstream(libs/video/rsx_live_draw.c
     REPLACE
+        # Texture mutation hash (fb_run125: 4.3% of the render thread, which is ~90% on the frame's critical
+        # path per fb_run132): 4 independent FNV lanes instead of one multiply chain. Only compared with
+        # its own earlier values (entry->content_hash), so the values may change.
+        "    u64 hash = 1469598103934665603ull@SEMI@
+    u32 i = 0@SEMI@
+    for (@SEMI@ i + 8 <= span@SEMI@ i += 8) {"
+        "    u64 hash = 1469598103934665603ull@SEMI@
+    u32 i = 0@SEMI@
+    {   /* Project Blacklist: 4 FNV lanes, mixed at the end */
+        u64 h0 = hash, h1 = hash ^ 0x9E3779B97F4A7C15ull, h2 = hash ^ 0xC2B2AE3D27D4EB4Full, h3 = hash ^ 0x165667B19E3779F9ull@SEMI@
+        for (@SEMI@ i + 32 <= span@SEMI@ i += 32) {
+            u64 w0, w1, w2, w3@SEMI@
+            memcpy(&w0, src + i, 8)@SEMI@ memcpy(&w1, src + i + 8, 8)@SEMI@
+            memcpy(&w2, src + i + 16, 8)@SEMI@ memcpy(&w3, src + i + 24, 8)@SEMI@
+            h0 = (h0 ^ w0) * 1099511628211ull@SEMI@ h1 = (h1 ^ w1) * 1099511628211ull@SEMI@
+            h2 = (h2 ^ w2) * 1099511628211ull@SEMI@ h3 = (h3 ^ w3) * 1099511628211ull@SEMI@
+        }
+        hash = ((((h0 * 1099511628211ull) ^ h1) * 1099511628211ull ^ h2) * 1099511628211ull ^ h3) * 1099511628211ull@SEMI@
+    }
+    for (@SEMI@ i + 8 <= span@SEMI@ i += 8) {"
         # Terminal B: which primitives rsx_vertex_topology_plan rejects (it takes only TRIANGLES/STRIP/FAN/
         # QUADS; ~3.6 draws/frame drop in gameplay, 0 in menus). Per-prim count, first 4 of each logged.
         "        g_ld_stats.group_drop_primitive++@SEMI@"
@@ -678,16 +698,21 @@ bl_patch_upstream(runtime/spu/spu_channels.c
         if (ctx->atomic_stat == 0) {
             spu_taskset_line_committed(ea & ~127u)@SEMI@"
         "        spu_lockline_unlock()@SEMI@
-        if (ctx->atomic_stat != 0) { extern void bl_putllc_backoff(void)@SEMI@ bl_putllc_backoff()@SEMI@ } /* Project Blacklist */
+        { extern int bl_putllc_backoff_n@SEMI@ if (ctx->atomic_stat != 0 && __builtin_expect(bl_putllc_backoff_n, 0)) { extern void bl_putllc_backoff(void)@SEMI@ bl_putllc_backoff()@SEMI@ } } /* Project Blacklist */
         if (ctx->atomic_stat == 0) {
             spu_taskset_line_committed(ea & ~127u)@SEMI@"
         # BLACKLIST_LOCKLINE_STATS: PUTLLC commits per line (src/compat/bl_lockline_stats.inc).
         "        spu_lockline_lock()@SEMI@
         if (ctx->resv_valid && ctx->resv_ea == ea &&"
         "        spu_lockline_lock()@SEMI@
-        { extern void bl_lls_note_putllc(uint32_t, int, int, uint32_t, int)@SEMI@ /* Project Blacklist */
-          bl_lls_note_putllc(ea, ctx->resv_valid && ctx->resv_ea == ea, memcmp(mem, ls, MFC_ATOMIC_LINE) == 0, (uint32_t)ctx->pc, ctx->image_id)@SEMI@
-          if (ctx->resv_valid && ctx->resv_ea == ea) { extern void bl_lls_diff_putllc(uint32_t, const uint8_t*, const uint8_t*, uint32_t, int)@SEMI@ bl_lls_diff_putllc(ea, (const uint8_t*)mem, (const uint8_t*)ls, (uint32_t)ctx->pc, ctx->image_id)@SEMI@ } }
+        { extern int bl_lls_active@SEMI@ /* Project Blacklist: BLACKLIST_LOCKLINE_STATS only */
+          if (__builtin_expect(bl_lls_active, 0)) {
+              extern void bl_lls_note_putllc(uint32_t, int, const uint8_t*, const uint8_t*, uint32_t, int)@SEMI@
+              extern void bl_lls_diff_putllc(uint32_t, const uint8_t*, const uint8_t*, uint32_t, int)@SEMI@
+              const int bl_ok = ctx->resv_valid && ctx->resv_ea == ea@SEMI@
+              bl_lls_note_putllc(ea, bl_ok, (const uint8_t*)mem, (const uint8_t*)ls, (uint32_t)ctx->pc, ctx->image_id)@SEMI@
+              if (bl_ok) bl_lls_diff_putllc(ea, (const uint8_t*)mem, (const uint8_t*)ls, (uint32_t)ctx->pc, ctx->image_id)@SEMI@
+          } }
         if (ctx->resv_valid && ctx->resv_ea == ea &&"
         "        extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls, g_spurs_pm_exited@SEMI@"
         "        extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls, g_spurs_pm_exited@SEMI@

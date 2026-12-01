@@ -300,8 +300,17 @@ static DWORD WINAPI frame_clock(LPVOID)
         /* Wait on the FIFO kick event, not a flat Sleep(4): the runtime
          * signals it when the guest needs the walker now (a dry fence queue,
          * a ring recycle, and, opted in, an SPU write of put). Nothing kicks:
-         * the same 4 ms. GCM_FIFO_KICK=0 restores the plain sleep. */
-        cellGcm_fifo_kick_wait(4);
+         * the same 4 ms. GCM_FIFO_KICK=0 restores the plain sleep.
+         * BLACKLIST_FIFO_IDLE_MS=<ms> (default 1, was 4): the idle wait. Lifted code
+         * stores put inline (no kick), so new commands wait out this timeout.
+         * fb_run145/146: 1 ms = 13.9 / 13.8 fps vs 13.1-13.4 at 4 ms (+~5%, counter
+         * +5% at 700 s), 0 FATAL. Costs ~1000 idle wakeups/s of this thread. */
+        static const unsigned idle_ms = [] {
+            const char* e = getenv("BLACKLIST_FIFO_IDLE_MS");
+            const int v = e ? atoi(e) : 1;
+            return (unsigned)(v >= 0 && v <= 16 ? v : 1);
+        }();
+        cellGcm_fifo_kick_wait(idle_ms);
         ULONGLONG now = GetTickCount64();
 
         int fired = 0;

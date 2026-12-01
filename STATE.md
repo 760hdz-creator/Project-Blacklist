@@ -127,7 +127,13 @@ fb_run100 (scratch/run100.sh) = FP32_RT=1 + draw CSV + LD_DRAW_DUMP at 14400: fi
     "spurs jc 0" 72% running, VCRUNTIME (memcpy) 22%. PPU threads mostly waiting.
   - fb_run126 (cb8a442, bl_tex_hint.inc): draw_cpu 53.5 -> 32.0 ms per drawn frame, 12.8 presents/s (was 11.9),
     p50 120 ms, 0 problems.
-  - RESUME HERE (2026-11-30 ~8:30 PM, single terminal). World renders correctly (NV0039 fix), stable 900 s runs.
+  - RESUME HERE (2026-12-01 ~12:05 AM, single terminal): read the "fb_run149" / "fb_run150" entries below
+    (search "fb_run150"). The 4 non-"bin2" JQ job overlays (0x1E25080 = tid 11's job) are lifted and committed;
+    tid 11's JQ wait is gone (5355 -> 1 ms / 10 s). NEXT: scratch/run151.sh x2 (true-default fps vs
+    fb_run147/148 13.6-14.0) then scratch/run152.sh (PROF + HOSTPROF): find the new limit, starting with tid 11's
+    0x00BF52A4 counter wait (func_00BF529C, obj [0x02003D70]). src/gen/spujob is generated (ignored): rerun
+    .venv/Scripts/python scripts/lift_spujob.py game/PS3_GAME/USRDIR/EBOOT.elf on a fresh checkout.
+  - (older) RESUME HERE (2026-11-30 ~8:30 PM, single terminal). World renders correctly (NV0039 fix), stable 900 s runs.
     Gameplay ~12.8 presents/s (~7-8 drawn frames/s). Run recipe: the standard one WITHOUT BLACKLIST_JQ_OVERLAY=0
     (scratch/run124.sh is the template; add BLACKLIST_FRAMETIME=700,880 for fps, BLACKLIST_HOSTPROF=720,780 for
     the sampler). build/d3d12 is configured with -DBL_PERF_PROFILE=ON ([rsx-perf] lines + /MAP); fine for dev.
@@ -140,17 +146,115 @@ fb_run100 (scratch/run100.sh) = FP32_RT=1 + draw CSV + LD_DRAW_DUMP at 14400: fi
        (+0x1075); GETLLAR slow path and PPU coherent stores are negligible. ALL PUTLLCs hit ONE line,
        0x11390A00 = the JobQueue header: 7 JQ policy modules (img 832307498) take/release a spinlock bit
        (word +0x64, 0x00010800 <-> 0x00018800; take pc 0x1A50, release pc 0x2F20) ~1M times/s, 68% of
-       PUTLLCs fail (reservation lost), unchanged-data commits = 0. Lock held ~27% of wall time, 50% of
+       PUTLLCs fail (reservation lost), unchanged-data commits = 0. Lock held <= ~27% of wall time (UPPER BOUND: the hold includes the
+       instrumentation, review estimate >= 30% inflated), 50% of
        acquires contended, s_coh_n 7 (no leak). SHARDING IS USELESS (one line).
        A/B fb_run131 BLACKLIST_PUTLLC_BACKOFF=1000 (pauses after a failed PUTLLC, default 0): lock wait
        7.1 s -> 0.75 s per 10 s, PUTLLC fails 68% -> 13%, fps 12.2 -> 12.6, p50 124 -> 120 ms. Small: the
        lock is NOT the frame's critical path. Backoff left OFF (gain within ~noise; not stability-tested).
     CRITICAL PATH (fb_run132, 2026-11-30 ~6:55 PM): BLACKLIST_RENDER_DELAY_MS=20 (bl_present_pace.inc, busy-wait
        before presenting a frame with > 128 packets; A/B only) vs fb_run126: drawn-frame p50 120.4 -> 138.1 ms
-       (+17.7 of 20), drawn frames 1407 -> 1247 in 700-880 s. RENDER IS ~90% SERIAL with the game: render-side
-       savings count ~1:1 (items 2-3 are worth doing), and restoring game/render overlap would be worth more.
+       (+17.7 of 20), drawn frames 1407 -> 1247 in 700-880 s. The present is ~90% on the critical path:
+       render-side savings count ~1:1 only until another path becomes critical (slack unmeasured); restoring
+       game/render overlap would be worth more. Caveats: the delay busy-waits (burns a core; a Sleep variant
+       would rule out CPU stealing), and "> 128 packets" counts all packets_seen (queued + movie + qfull).
+       Review 2026-11-30 ~7:45 PM (Fable, independent): PUTLLC stats note ran a memcmp + 2 calls on the
+       DEFAULT path (fixed: gated by bl_lls_active / bl_putllc_backoff_n); BLACKLIST_LIN_GUARD=0 now also
+       skips installing the wraps; 4-lane hash correct (3.6x in a standalone bench) but its in-game gain is
+       unmeasured (fb_run134 confounded with lin_guard returning).
+       fb_run135 smoke (stats on, 200 s): clean, same PUTLLC picture. fb_run136 (ALL gates off incl.
+       BLACKLIST_LIN_GUARD=0, review fixes): 0 FATAL/hang, same gameplay reached, but 12.0 fps p50 127.2 vs
+       fb_run126 12.8 / 120.4 (frame counter at 700 s 16884 vs 17140). Unexplained -6%: fb_run137 = exact
+       repeat for run-to-run noise; if still ~12.0, bisect (hash lanes, lock wrapper) before the RSX label work.
+       fb_run137 repeat: 12.1 fps, p50 126.1, 0 FATAL. fb_run138 = OLD code (cb8a442) rebuilt now, same recipe.
+       fb_run138 (cb8a442 = fb_run126's code, rebuilt, same recipe): 11.5 fps, p50 125.9, 0 FATAL.
+       VERDICT: NO REGRESSION. fb_run126's 12.8 was an outlier; noise ~+-0.5 fps (~4%) between identical runs.
+       Current code (flags off) 12.0 / 12.1. Use >= 2 runs per config for any fps claim < ~8%.
+       (Tree was temporarily at cb8a442 for this; restored ~8:25 PM and checked against the backup patch.)
        Note: the "empty presents" are < 8 ms (37.6% of presents), not ~40 ms as written above.
-       NEXT: what the guest waits on while the render thread works (BLACKLIST_PROF 700,880: main tid 6 waits on
+       EXTENSION CAP BUG (fixed e00840a, ~7:10 PM): port_extension.cpp took 8 registrants, silently. Link order
+       paths, diag, fiber, frametime, fs_guard, patches, shims, host_prof filled it once host_prof landed
+       (963bf57, 4:52 PM): LIN_GUARD WAS OFF in fb_run125..133, and BLACKLIST_PROF / BLACKLIST_WATCHDOG never
+       started (fb_run133 has no [PROF]). Cap 32 + "[port-ext] registry full" warning. fps numbers of
+       fb_run125-133 are without lin_guard (fb_run124 and older had it).
+       Texture hash: 4 FNV lanes (CMakeLists rsx_live_draw.c patch), first in fb_run134.
+       fb_run134 (cap fix + 4-lane hash, PROF 760-820): 12.1 fps, p50 124.4 (vs 126: 12.8 / 120.4, but 126 had
+       NO lin_guard, so not a clean A/B of the hash; 0 FATAL). PROF now works. Main tid 6: 66.5% lr 0x00197050
+       (inside func_00197048, fiber scheduler body; fiber samples print separately), 16.4% lr 0x00BDE8D8;
+       guest render tid 11: 46% lr 0x00BDE8D8, 21.8% 0x00BF52A4, 18.7% JQ wait 0x481030D8.
+       0x00BDE8D8 = func_00BDE8B8(obj, target): label = cellGcmGetLabelAddress([obj+0x6710] & 0xFF), then
+       while (label < target) sys_timer_usleep(100) (syscall 0x8D; Windows path = precise QPC spin, no
+       oversleep). => the game WAITS ON AN RSX LABEL ~16% (main) / 46% (tid 11): that is the serialization.
+       NEXT: which label index and target value, and WHEN live draw writes it (at FIFO parse time, or only after
+       a D3D12 fence / sync flush?). PS3_WAIT_OBJ=BDE90C... (lr of the usleep is inside, use PS3_POLLTOP=10
+       to confirm the site), then the label write path in rsx_live_draw / cellGcmSys.
+       fb_run139 (PS3_WAIT_OBJ=BDE8D8): the wait is LABEL 252 (0x20000FC0 = label base + 252*0x10), value 0x209,
+       target 0x20C (= sequence counter at [0x11849CDC+8]): the game runs ~3 releases ahead of the RSX and then
+       blocks. Labels are written by the FIFO walker (cellGcmSys.c gcm_3d_method -> rsx_process_method 0x1D70)
+       when it REACHES the release, i.e. after executing every draw before it on the render thread. => the frame
+       limit is render-thread throughput (draw_cpu + fetch_pack + flush/fence waits inside the walk). Callers of
+       func_00BDE8B8: 0x00BE62BC (main), 0x01290128 / 0x0129023C / 0x0128E98C (tid 11).
+       NEXT: fresh BLACKLIST_HOSTPROF of the render thread (fb_run140), then cut its top costs; check whether
+       the walker blocks on D3D12 fences mid-frame (sync flushes) - each such wait delays label 252 directly.
+       fb_run140 HOSTPROF (720-780): render thread (unnamed, tid 35904) RUNS ONLY 24% (sink_end_impl 5.8%,
+       get_pso 3.2%, texture_content_hash 0.9% - was 4.3%, the 4-lane hash works); "spurs jc 0" 69% running
+       (24% memcpy); PPU threads mostly wait. So the render thread is IDLE while the game waits on label 252.
+       Why: the walker (main.cpp frame_clock) sleeps in cellGcm_fifo_kick_wait(4) between drains, and nothing
+       kicks it when the game flushes put - lifted code stores put with the INLINE vm_write32 (ppu_memory.h:199,
+       no hook; PS3RECOMP_GCM_PPU_PUT_KICK only sees out-of-line stores). GCM_SEMA_ACQUIRE is off (acquires do
+       not block the walker). timeBeginPeriod(1) is set (the 4 ms is real).
+       TEST: src/compat/label_kick.cpp, BLACKLIST_LABEL_KICK=1 replaces the cellGcmGetLabelAddress HLE (NID
+       0xF80196C1, same return value) with one that SetEvent()s the walker's kick event (the wait function
+       func_00BDE8B8 calls it first; it is a direct bl, so a registry wrapper would not run). Prints call
+       counts every 10 s. fb_run141 = A/B vs fb_run136/137.
+       fb_run141 (LABEL_KICK=1): 13.1 fps (vs 12.0/12.1), p50 84.4 (vs 126-127), presents 2358 vs 2183, drawn
+       frames (>= 55 ms buckets) ~1401 vs ~1355 (+3-4%), frame counter at 700 s 18585 vs 16884/17033 (+9%:
+       boot/loading faster too), multi=51, 0 FATAL. ~300 GetLabelAddress calls/s (~40 label waits per drawn
+       frame). fb_run142 repeat: 13.4 fps, p50 88.3, counter at 700 s 18558, 0 FATAL. CONFIRMED (+~10% vs
+       12.0/12.1, 2 runs each). NOW DEFAULT ON (BLACKLIST_LABEL_KICK=0 = off); fb_run143 60 s no-env smoke:
+       "[label-kick] on", 0 FATAL.
+       (was RESUME HERE 2026-11-30 ~9:25 PM; all of this is COMMITTED now, 2026-12-01 ~12:05 AM): CMakeLists.txt
+       (4-lane hash, gated PUTLLC note/backoff), bl_lockline_stats.inc, lin_guard.cpp (=0 skips install),
+       port_extension.h, label_kick.cpp (new), STATE.md. NEW FPS BASELINE fb_run144 (TRUE DEFAULTS, lin_guard
+       on + kick on): 13.2 fps, p50 86.8, counter at 700 s 18511, 0 FATAL (lin_guard costs nothing visible).
+       (lin_guard printed nothing when on; "[lin-guard] on" line added ~9:50 PM to prove install from fb_run146.)
+       BLACKLIST_FIFO_IDLE_MS=<ms> (main.cpp walker idle wait, default 4, A/B): fb_run145 =1: 13.9 fps, p50 83.6,
+       counter at 700 s 19437 (+5%), drawn frames ~same (1403 vs 1387), 0 FATAL. Edge of noise: fb_run146 repeat.
+       fb_run146 (=1, "[lin-guard] on" confirmed): 13.8 fps, p50 69.7, counter 19462, drawn ~1455, 0 FATAL.
+       CONFIRMED +~5%: DEFAULT NOW 1 ms (BLACKLIST_FIFO_IDLE_MS=4 = old).
+       fb_run147 NEW TRUE DEFAULTS, no env: 13.6 fps, p50 82.0, counter at 700 s 19415, 0 FATAL, kick + lin-guard on.
+       fb_run148 (new defaults + PROF + HOSTPROF): 14.0 fps, p50 85.3, 0 FATAL. Guest: main tid 6 label wait
+       0xBDE8D8 11.1% (was 16.4%); render-submit tid 11: label waits 39.6% (was 46%), JQ WAIT 0x481030D8 24.4%
+       (was 18.7%), 0xBF52A4 20.5%. Host: render thread (unnamed) runs ~21%; "spurs jc 0" 75% running; 5 "spurs
+       pm" ~50% each (JQ header spin, see item 1). => next limit shifts to the JobQueue: tid 11 waits for JQ
+       jobs. NEXT: which JQ jobs tid 11 waits on and how long each takes (BLACKLIST_DIAG_JQ / SPU_INTERP_STATS
+       for still-interpreted job binaries -> add to lift_spujob.py OVERLAYS); what "spurs jc 0" runs (24%
+       memcpy) and whether the frame waits on it.
+       fb_run149 (2026-11-30 ~11:25 PM, BLACKLIST_DIAG_JQ=2 per-port stats [new, diag_hooks.cpp] +
+       SPU_INTERP_STATS=60; ~12 fps = diag overhead, not a baseline): tid 11's JQ wait = func_01249A6C ->
+       cellSpursJobQueuePort2Sync(port 0x113F3700); in gameplay that port runs ONLY job binary 0x01E25080,
+       276 jobs / 10 s, sync wait 5355 ms / 10 s (~53% of tid 11), max 90 ms. Other ports (tid 6): 0x021F1A00
+       (0x01E4F780 lists), 0x167D2700 (0x01E7AE00), 0x12E27800 (0x01E6FC80), 6 ports of 0x01E9F080/0x01E9CF80/
+       0x01E67200 (~80k syncs/10 s each, ~50 ms wait) - all small. Interp: 24M steps/s, pages credited to PM
+       image 0x319C012A LS 0x9000-0x1B400 (= no resident overlay). ROOT CAUSE: 0x01E25080 is a JOBCRT Ver14 job
+       WITHOUT the "bin2" tag at +0x20 (a5 padding instead); the OVERLAYS scan required "bin2" and missed 4
+       binaries: 0x1E25080 0x15080, 0x1E3A880 0x3720, 0x1E3E200 0x111C0, 0x1E6A880 0x50B0 -> all interpreted.
+       Added to lift_spujob.py OVERLAYS (LSA 0x7C00 assumed; verified region = safe if wrong: check [spu-ovl]).
+       tid 11's other wait 0x00BF52A4 (20.5%) = func_00BF529C(obj): while ([obj+4] != 0) usleep(1); obj =
+       [0x02003D70] (set by func_00BEC00C, "DecalHash"?): a completion counter, maybe a JQ job: re-PROF after.
+       (FNV note: lift_spujob.fnv1a64 uses basis 1469598103934665603, NOT the standard 0xCBF29CE484222325;
+       compute fingerprints with the script's own function.) Lifted: 982 / 132 / 689 / 159 functions.
+       fb_run150 (same diag env + the 4 overlays): interp 20-24M -> 1-3M steps/s; tid 11's port (0x11435B80
+       this run, still only 0x01E25080) Port2Sync wait 5355 -> 1 ms / 10 s, max 90 -> 0.01 ms. 0 FATAL.
+       13.8 fps WITH diag on (fb_run149 ~12), p50 62.7; drawn frames (>= 55 ms) ~1409 vs fb_run147 ~1438:
+       the frame limit moved elsewhere. fb_run151 = true defaults fps, fb_run152 = PROF + HOSTPROF (as 148).
+       fb_run151 STOPPED by the user mid-run (~12:00 AM 2026-12-01); fb_run151/152 results invalid / not run.
+       NEXT when resumed: scratch/run151.sh (fps, 2 runs) and scratch/run152.sh (PROF) as planned.
+       Session total today: 12.0-12.1 -> 13.8-13.9 fps (+~15%); counter at 700 s 16884-17033 -> ~19450. Next fps ideas: (a) the walker still idles
+       4 ms when no label wait kicks it: also kick on the game's put flush (find libgcm's inline flush site, or
+       poll put every ~0.5 ms); (b) drawn frames only +4%: render thread busy time (sink_end_impl, get_pso);
+       (c) "spurs jc 0" 69% busy (24% memcpy) - check if the frame waits on its job chain.
+       NEXT (old): what the guest waits on while the render thread works (BLACKLIST_PROF 700,880: main tid 6 waits on
        RSX label / flip / JQ?), then texture hash (2) and draw_cpu.
     1-old. spu_lockline_lock = ONE global spinlock (external/ps3recomp/runtime/spu/spu_coherency.c:50) for every SPU
        GETLLAR/PUTLLC and every coherent PPU store; ~16% of each "spurs pm" thread's samples. Idea: shard by

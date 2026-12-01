@@ -26,7 +26,7 @@ typedef struct PortExtensionCallbacks {
     void (*stop)(void);
 } PortExtensionCallbacks;
 
-/* Adds every non-null slot. Each slot accepts up to eight registrants, called
+/* Adds every non-null slot. Each slot accepts up to 32 registrants, called
  * in registration order (stop in reverse). Returns 0, or -1 without changing
  * anything if callbacks is null or a slot it fills is full. */
 int port_extension_register(const PortExtensionCallbacks* callbacks);

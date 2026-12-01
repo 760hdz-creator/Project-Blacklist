@@ -71,11 +71,92 @@ static JqHook s_jq[] = {
     { 0xFDC4, "_cellSpursJobQueuePort2PushJobListBody" },
     { 0xFDFC, "_cellSpursJobQueuePort2CopyPushJobBody" },
     { 0xFDCC, "cellSpursJobQueuePort2Sync" },
+    { 0xFDF4, "_cellSpursJobQueuePort2PushAndReleaseJobBody" },
 };
+
+/* BLACKLIST_DIAG_JQ=2 adds per-port statistics, printed every 10 s: pushes, jobs
+ * (a job list counts each job), Port2Sync calls with total/max wait, the syncing
+ * guest tid, and the top job binaries (header eaBinary low word) per port. A slow
+ * Sync then names the port and the binaries it waits for. */
+static bool guest_ok(uint32_t ea, uint32_t n);
+static int s_jq_mode;
+struct JqPort {
+    uint32_t port; unsigned pushes, jobs, syncs; double wait_ms, max_ms; uint64_t tids;
+    uint32_t bin[12]; unsigned bin_n[12];
+};
+static JqPort s_jqp[24];
+static CRITICAL_SECTION s_jq_cs;
+static double s_qpc_ms;
+static JqPort* jq_port(uint32_t port)
+{
+    for (JqPort& p : s_jqp) if (p.port == port) return &p;
+    for (JqPort& p : s_jqp) if (!p.port) { p.port = port; return &p; }
+    return nullptr;
+}
+static void jq_bin(JqPort* p, uint32_t hdr)
+{
+    if (!guest_ok(hdr, 8)) return;
+    const uint32_t b = vm_read32(hdr + 4);
+    p->jobs++;
+    for (int k = 0; k < 12; k++) {
+        if (p->bin[k] == b) { p->bin_n[k]++; return; }
+        if (!p->bin_n[k]) { p->bin[k] = b; p->bin_n[k] = 1; return; }
+    }
+}
+static void jq_stats_pre(int i, ppu_context* c, LARGE_INTEGER* t0)
+{
+    QueryPerformanceCounter(t0);
+    if (i < 2) return;
+    const uint32_t port = (uint32_t)c->gpr[3];
+    EnterCriticalSection(&s_jq_cs);
+    if (JqPort* p = jq_port(port)) {
+        if (i == 5) { p->syncs++; p->tids |= 1ull << (c->thread_id & 63); }
+        else {
+            p->pushes++;
+            const uint32_t a = (uint32_t)c->gpr[4];
+            if (i == 3) {   /* job list: numJobs, sizeOfJob, eaJobList (u64) */
+                if (guest_ok(a, 16)) {
+                    const uint32_t n = vm_read32(a), sz = vm_read32(a + 4), ea = vm_read32(a + 12);
+                    for (uint32_t k = 0; k < n && k < 64; k++) jq_bin(p, ea + k * sz);
+                }
+            } else jq_bin(p, a);
+        }
+    }
+    LeaveCriticalSection(&s_jq_cs);
+}
+static void jq_stats_post(int i, ppu_context* c, uint32_t port, const LARGE_INTEGER& t0)
+{
+    if (i != 5) return;
+    LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
+    const double ms = (double)(t1.QuadPart - t0.QuadPart) * s_qpc_ms;
+    EnterCriticalSection(&s_jq_cs);
+    if (JqPort* p = jq_port(port)) { p->wait_ms += ms; if (ms > p->max_ms) p->max_ms = ms; }
+    LeaveCriticalSection(&s_jq_cs);
+    (void)c;
+}
+static DWORD WINAPI jq_stats_thread(void*)
+{
+    for (unsigned t = 10;; t += 10) {
+        Sleep(10000);
+        EnterCriticalSection(&s_jq_cs);
+        for (JqPort& p : s_jqp) {
+            if (!p.port || (!p.pushes && !p.syncs)) continue;
+            fprintf(stderr, "[diag-jq-stat] t=%us port 0x%08X pushes %u jobs %u syncs %u wait %.0f ms max %.2f tids 0x%llX bins",
+                    t, p.port, p.pushes, p.jobs, p.syncs, p.wait_ms, p.max_ms, (unsigned long long)p.tids);
+            for (int k = 0; k < 12 && p.bin_n[k]; k++) fprintf(stderr, " %08X:%u", p.bin[k], p.bin_n[k]);
+            fprintf(stderr, "\n");
+            const uint32_t keep = p.port; p = JqPort{}; p.port = keep;
+        }
+        fflush(stderr);
+        LeaveCriticalSection(&s_jq_cs);
+    }
+}
 
 static void jq_call(int i, ppu_context* c)
 {
     JqHook& h = s_jq[i];
+    LARGE_INTEGER t0{}; const uint32_t port = (uint32_t)c->gpr[3];
+    if (s_jq_mode >= 2) jq_stats_pre(i, c, &t0);
     const bool show = h.n++ < 16;
     if (show)
         fprintf(stderr, "[diag-jq] %s(0x%08X, 0x%08X, 0x%08X, 0x%08X, 0x%08X) tid=%llu\n", h.name,
@@ -91,15 +172,22 @@ static void jq_call(int i, ppu_context* c)
         hex("arg r7", (uint32_t)c->gpr[7], 64);
     }
     h.orig(c);
+    if (s_jq_mode >= 2) jq_stats_post(i, c, port, t0);
     if (show) { fprintf(stderr, "[diag-jq] %s -> 0x%08X\n", h.name, (uint32_t)c->gpr[3]); fflush(stderr); }
 }
 #define JQW(i) static void jq_w##i(ppu_context* c) { jq_call(i, c); }
-JQW(0) JQW(1) JQW(2) JQW(3) JQW(4) JQW(5)
-static void (*const s_jqw[])(ppu_context*) = { jq_w0, jq_w1, jq_w2, jq_w3, jq_w4, jq_w5 };
+JQW(0) JQW(1) JQW(2) JQW(3) JQW(4) JQW(5) JQW(6)
+static void (*const s_jqw[])(ppu_context*) = { jq_w0, jq_w1, jq_w2, jq_w3, jq_w4, jq_w5, jq_w6 };
 
 static void diag_jq_install()
 {
-    for (int i = 0; i < 6; i++) {
+    s_jq_mode = atoi(getenv("BLACKLIST_DIAG_JQ"));
+    if (s_jq_mode >= 2) {
+        InitializeCriticalSection(&s_jq_cs);
+        LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_qpc_ms = 1000.0 / (double)f.QuadPart;
+        CreateThread(nullptr, 0, jq_stats_thread, nullptr, 0, nullptr);
+    }
+    for (int i = 0; i < 7; i++) {
         JqHook& h = s_jq[i];
         const uint8_t* p = vm_base + 0x48100000u + h.opd_off;
         h.code = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];

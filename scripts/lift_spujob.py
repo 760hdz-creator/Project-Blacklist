@@ -100,6 +100,13 @@ OVERLAYS = [
     (0x01E7AE00, 0x7E40, 0x7C00, 0xEA6CB0CF5B05F21A),
     (0x01E9CF80, 0x1FC0, 0x7C00, 0x8273A262B14CCDA4),
     (0x01E9F080, 0x146C0, 0x7C00, 0x55A53073E9FA8C94),
+    # JOBCRT Ver14 binaries WITHOUT the "bin2" tag (a5 padding at +0x20, sizeBinary still at
+    # +0x40); the first scan missed them. 0x01E25080 is the only job on render-submit tid 11's
+    # Port2Sync port (fb_run149: ~53% of tid 11 waiting on it, interpreted).
+    (0x01E25080, 0x15080, 0x7C00, 0xD633D2CE11297492),
+    (0x01E3A880, 0x3720, 0x7C00, 0xDC946954D62BEBEE),
+    (0x01E3E200, 0x111C0, 0x7C00, 0xFAD5965AD2279754),
+    (0x01E6A880, 0x50B0, 0x7C00, 0x059A72B4D85B8285),
 ]
 
 # 5. Task code overlays streamed from game data (OVERLAY_FILES). A SPURS task GETs code

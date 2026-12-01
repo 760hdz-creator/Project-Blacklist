@@ -127,9 +127,12 @@ static void lin_read2_wrap(ppu_context* c) { lg_check_read(c, "012F3B0C"); func_
 
 static void lin_guard_start(const char*)
 {
+    /* BLACKLIST_LIN_GUARD=0 also leaves the functions unwrapped, so on/off can be A/B'd. */
+    if (!lg_on()) { fprintf(stderr, "[lin-guard] off (BLACKLIST_LIN_GUARD=0): not installed\n"); return; }
     ppu_register_function(0x012F2E68, lin_stack_wrap);
     ppu_register_function(0x012F3CBC, lin_read_wrap);
     ppu_register_function(0x012F3B0C, lin_read2_wrap);
+    fprintf(stderr, "[lin-guard] on: 012F2E68 / 012F3CBC / 012F3B0C wrapped\n");
 }
 
 namespace {
