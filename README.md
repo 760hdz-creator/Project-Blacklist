@@ -6,7 +6,7 @@
 
 **Tom Clancy's Splinter Cell: Blacklist (PS3) rebuilt as a native PC game.**
 
-[![Status](https://img.shields.io/badge/status-early_research-lightgrey)](#status)
+[![Status](https://img.shields.io/badge/status-in--game,_slow-orange)](#status)
 
 This project is free, and it stays free. I work on it in my free time. If you'd like to support that, you can leave a tip on Ko-fi. Donations are completely optional and don't unlock anything.
 
@@ -28,7 +28,42 @@ compiled natively for 64-bit Windows, with its own renderer in place of the RSX.
 
 ## Status
 
-Early research. Nothing is playable yet.
+**In-game, but not playable yet.** (Updated 2026-12-01.)
+
+What works today:
+
+- The game boots, plays the intro video, reaches the menus and accepts controller input.
+- The first mission loads. Sam walks around a world that is drawn correctly, including the textures that are
+  streamed in while you play.
+- A 15-minute test run finishes with no crash or freeze.
+
+What doesn't work yet:
+
+- Speed. In gameplay it runs at about **14 frames per second** (it was about 10 on 2026-11-30). The
+  target is a steady 30.
+- Some graphics effects still need checking, and nothing past the first mission has been tested.
+
+### Recent progress
+
+- **Black walls fixed.** Large parts of the level were pitch black. The tracer below followed one black pixel
+  back to its cause: textures that the game streams in had only their sharpest version filled in. The smaller
+  versions the graphics card uses for things far away were empty. Two fixes: we now run a PS3 memory-copy
+  command that was being skipped (that is what fills those smaller versions), and as a safety net the renderer
+  ignores any smaller version that is still empty.
+- **Faster frames (about 10 to 14 fps).** The gain came from these changes:
+  1. The renderer looked up every texture with a long list search. It now remembers where it found the texture
+     last time, which cut its drawing work by about 40%.
+  2. The game often stops and waits for the graphics side to reach a marker. Our renderer used to notice only
+     every few milliseconds. Now the game wakes the renderer the moment it starts waiting (about +10%), and the
+     renderer checks for new work every 1 ms instead of every 4 ms (about +5%).
+  3. Gameplay frames are no longer held back by the pacing that keeps videos smooth.
+  4. Four of the helper-processor (SPU) programs had slipped through our converter and were being run the slow
+     way, one instruction at a time. They are now converted like the rest. One game thread used to spend half
+     its time waiting on them; now it almost never waits. How much fps this adds is being measured now.
+- **Smooth intro video.** Frames are now shown at an even pace in videos and menus, which fixed the judder.
+- **Function names for 87% of the hot code.** See "AI names" under the tools below.
+
+## Plan
 
 ## Plan
 
@@ -62,6 +97,49 @@ as we know, no other public PS3 recomp has yet. Other PS3 projects are free to r
 - **Symbolizer** ([`docs/SYMBOLS.md`](docs/SYMBOLS.md)): the game has about 108,000 functions, and without help they
   only show up as numbers. This tool recovers real names for about 59% of them from data the game's engine (Unreal
   Engine 3) leaves behind, so logs and crash reports are readable.
+
+**New tools (added since the last update)**
+
+Every command runs from the repo folder. "A run" means starting the game with `scripts/run_secondary.py`, which
+opens the game window on your second monitor so it never covers your work.
+
+- **AI names** ([`scripts/ai_name.py`](scripts/ai_name.py), [`docs/SYMBOLS.md`](docs/SYMBOLS.md) "AI names"):
+  the symbolizer can't name small helper functions that have no text in them. For those, an AI reads a short
+  description of one function (its machine code with notes, and who calls it) and suggests a name. A second AI
+  checks that guess against the same description without being told the answer. A name is kept only if the
+  checker agrees. We tested this on 50 functions whose real names we already knew but hid: none of the names it
+  kept were wrong. Result: 3,834 of the 4,417 functions that show up most while the game runs now have a name
+  (86.8%, up from 59.6%). AI names always show up as `ai:<name>`, so you can tell them apart from proven names.
+  ```
+  .venv/Scripts/python -I scripts/ai_name.py rank out/m5/<run>.log        # pick the busiest unnamed functions
+  .venv/Scripts/python -I scripts/ai_name.py packets --top 300            # write one description per function
+  .venv/Scripts/python -I scripts/ai_name.py apply out/symbols/ai/<run>_verdicts.json   # add the kept names
+  .venv/Scripts/python -I scripts/symbolize.py --coverage out/m5/<run>.log             # how much is named now
+  ```
+- **Pixel tracer** ([`tools/fp_trace`](tools/fp_trace/README.md)): picks one pixel on screen and records every
+  step of the shader that coloured it, straight from the graphics card. Then it replays the same steps with the
+  shader checker's separate maths and tells you the first step where the two disagree, or where a value turned
+  into "not a number" (which ends up as a black pixel). This is how the black walls were tracked down. You set
+  `BLACKLIST_FP_TRACE=<shader id>:<frame>:<x>:<y>` before a run, then
+  `python -I tools/fp_trace/fp_trace.py replay <file>.bin <file>.ucode --hlsl <file>.hlsl` on what it wrote.
+- **Texture, light and shadow checkers** ([`tools/tex_check`](tools/tex_check/README.md),
+  [`tools/light_check`](tools/light_check/README.md), [`tools/shadow_check`](tools/shadow_check/README.md)): the
+  game can save its textures, lighting steps and depth images during a run. These tools read those files
+  afterwards and point out what looks wrong: a texture that is empty or in the wrong layout, a light step that adds
+  nothing to an area, a depth image that is read but never drawn into. Each README lists the exact run setting and
+  command.
+- **Video checker** ([`scripts/video_check.py`](scripts/video_check.py)): reads the log of a run that played a
+  video and reports frames that were shown twice, skipped or torn, which is how the judder was measured.
+- **Speed tools** (on in a run only when you set them):
+  - `BLACKLIST_FRAMETIME=700,880`: between 700 and 880 seconds into the run, measure every frame and print the
+    average fps and how long the slow frames took.
+  - `BLACKLIST_PROF=<from>,<to>`: shows where the game's own threads spend their time and what they are waiting on.
+  - `BLACKLIST_HOSTPROF=<from>,<to>`: the same for our PC-side code (renderer, SPU helpers). Turn the result into
+    readable names with `python scripts/hostprof_sym.py out/hostprof.txt build/d3d12/ProjectBlacklist.map`
+    (needs a build with `-DBL_PERF_PROFILE=ON`).
+  - `BLACKLIST_LOCKLINE_STATS=<seconds>`: counts how often the helper processors fight over the same piece of
+    memory, and where. It showed that all of the fighting is over one job-queue lock, and that the lock is not
+    what slows the frame down.
 
 **How the recomp works**
 
