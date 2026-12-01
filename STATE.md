@@ -197,6 +197,27 @@ fb_run100 (scratch/run100.sh) = FP32_RT=1 + draw CSV + LD_DRAW_DUMP at 14400: fi
     overhead because nothing overlaps anyway.
     fb_run163 (+ vertex remap patch): 14.8 fps, p50 59.9, drawn 1402, 0 FATAL, image OK. All three renderer CPU
     patches are fps-NEUTRAL (kept: exact, cheaper). Avg draw_cpu per [rsx-perf] line 16-17 ms either way.
+    RESUME HERE (2026-12-01 ~3:10 PM): tid 11 drain wait SOLVED as a question: the obj at [0x02003D70] is the
+    game's Lead job-chain wrapper (ctor core.h func_00BF5174, called from Main.cpp LeadSpursJobChain 00BF1858);
+    obj+0x30 = CellSpursJobChain, [obj+4] -> u64 {hi32 pending jobs, lo32 pushes} (func_00BF5084 adds, jobs take
+    off); func_00BF529C spins (sys_timer_usleep(1) = QPC spin + SwitchToThread, no sleep latency) until hi32 == 0.
+    Probe BLACKLIST_JTS_PENDING=<s> (src/compat/spurs_jts/jc_jts_step.inc, off by default), fb_run165: while the
+    walker idles on a JTS the pending count is 0 (0-1 ms per 20 s window; jc 0x112C6700 idle 4.6 s / 20 s, jc
+    0x113AE300 idle 17.3 s / 20 s). => tid 11 waits only while the Edge geometry job (image 36, spujob_343F840C)
+    RUNS: its speed is the limit (fb_run164 HOSTPROF: jc 0 66% busy, hottest loop spu_func_000072DC 11.5% = 23
+    shufb + 16 fma per pass).
+    AVX2 (CMakeLists BL_CPU_ARCH; upstream already adds -msse4.1 PUBLIC). DEFAULT NOW AVX2_SPU (AVX2 on the lifted
+    SPU sources + ps3recomp_runtime only): fb_run168/169 16.7 / 16.6 fps, p50 51.5 ms (vs 14.8-15.1, p50 ~58),
+    0 FATAL. Full AVX2 (game too) fb_run165/166 16.0 / 16.2: no better, not used. SPU float helpers are
+    bit-identical under AVX2 (test_spu_float_exact 1.2e9 lanes + vector_scalar 16.7e6 lanes, clang-cl -mavx2: 0
+    mismatches).
+    LIGHTING RACE (pre-existing, NOT caused by AVX2): at gameplay start (~frame 62*240) the first-mission scene
+    switches from the dark cutscene look (Sam a black silhouette, hillside moonlit grey) to the orange fire-lit
+    look. In some runs the switch never happens and the whole run stays dark. Scan of fb_run120-169 at frame
+    ~18000 (hillside red mean > 45 = lit): dark in 131 134 138 141 144 151 152 159 166 168 169 (151 = true
+    defaults), lit in the rest. Faster builds may hit it more (3 of 5 AVX2 runs) - small sample.
+    fb_run170/171 (scratch/run170.sh, 171.sh) = draw CSV + per-draw dumps at frame 17280 to diff a lit run vs
+    a dark one (tools/light_check pipeline / lights): find which light / exposure draw differs, then why.
     RESUME HERE (2026-12-01 ~11:15 AM): baseline now ~15 fps (fb_run157/158/161/162/163: 15.0 15.1 14.8 15.0
     14.8). NEXT candidates: (1) 1 frame in flight in rsx_live_draw (see BIG LEAD above; large, needs care);
     (2) tid 11's SPURingBuffer drain wait 0x00BF52A4 (41%): find the decrementer (address changes per run:

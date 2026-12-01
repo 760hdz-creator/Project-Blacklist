@@ -1059,6 +1059,30 @@ endif()
 # guest memory is accessed through differently typed pointers.
 target_compile_options(ProjectBlacklist PRIVATE
     ${CL}-fwrapv ${CL}-fno-strict-aliasing ${CL}-ffp-contract=off)
+
+# CPU baseline for the game and the runtime. Upstream already adds -msse4.1
+# (PUBLIC on ps3recomp_runtime). The SPU helpers (spu_helpers.h) also have AVX2
+# paths: SPU single-precision add/mul/fma done as one f64x4 step instead of two
+# f64x2 halves, and wider shufb/compare forms. The Edge geometry SPU job is
+# float-heavy and is most of the "spurs jc 0" thread.
+# AVX2_SPU (default): AVX2 for the lifted SPU sources and ps3recomp_runtime only.
+#   fb_run168/169: 16.7 / 16.6 fps vs 14.8-15.1 (SSE4.1), p50 51.5 vs ~58 ms.
+# AVX2: also the PPU code and src/compat. fb_run165/166: 16.0 / 16.2, no better.
+# The SPU float helpers are bit-identical under AVX2 (upstream test_spu_float_exact
+# and _vector_scalar built with -mavx2: 0 mismatches). Needs Intel Haswell (2013) /
+# AMD Excavator (2015) or newer. -ffp-contract=off keeps FMA out of float maths.
+# NONE = upstream's SSE4.1 only.
+set(BL_CPU_ARCH "AVX2_SPU" CACHE STRING "CPU baseline: AVX2_SPU, AVX2, SSE4.2 or NONE")
+if(BL_CPU_ARCH STREQUAL "AVX2_SPU")
+    target_compile_options(ps3recomp_runtime PRIVATE ${CL}-mavx2)
+    set(BL_SPU_ARCH_FLAG "${CL}-mavx2")
+elseif(BL_CPU_ARCH STREQUAL "AVX2")
+    target_compile_options(ProjectBlacklist PRIVATE ${CL}-mavx2)
+    target_compile_options(ps3recomp_runtime PRIVATE ${CL}-mavx2)
+elseif(BL_CPU_ARCH STREQUAL "SSE4.2")
+    target_compile_options(ProjectBlacklist PRIVATE ${CL}-msse4.2)
+    target_compile_options(ps3recomp_runtime PRIVATE ${CL}-msse4.2)
+endif()
 if(MSVC)
     target_compile_options(ProjectBlacklist PRIVATE /W3 /Zc:__cplusplus)
 endif()
@@ -1076,7 +1100,7 @@ if(SPU_SOURCES)
     set_source_files_properties(${SPU_SOURCES} PROPERTIES
         INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
         COMPILE_DEFINITIONS SPU_USE_DISPATCH_MT
-        COMPILE_OPTIONS "${CL}-O2")
+        COMPILE_OPTIONS "${CL}-O2;${BL_SPU_ARCH_FLAG}")
 endif()
 
 # Big lifted TUs need several GB each at O2: cap parallel compiles of them.
