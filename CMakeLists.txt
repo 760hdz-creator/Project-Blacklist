@@ -795,8 +795,38 @@ bl_patch_upstream(runtime/spu/spurs_job.c
       bl_job_diag(job_ea, size_bin, dsz, io_ls, out_ls, s_ls, stack_top, n_dma, n_cache)@SEMI@ } /* Project Blacklist */
     /* SPURS_JOB_DESCDUMP=1: hexdump the guest job descriptor."
         "    memcpy(s_job_ls, ctx.ls, SPU_LS_SIZE)@SEMI@   /* keep the store readable */"
-        "    memcpy(s_job_ls, ctx.ls, SPU_LS_SIZE)@SEMI@   /* keep the store readable */
+        "    /* Project Blacklist: the copy is only read by the SPU printf service (lv2_register.c,
+     * spurs_job_ls_for_handle), which follows a pointer the job posted to its outbound
+     * mailbox. 256 KB per job at ~6,300 jobs/s, so copy only when a mailbox was posted
+     * (BLACKLIST_JOB_LS_COPY=1: always, the old behaviour). */
+    { static int bl_lsc = -1@SEMI@ if (bl_lsc < 0) bl_lsc = ps3_env_once(\"BLACKLIST_JOB_LS_COPY\") ? 1 : 0@SEMI@
+      if (bl_lsc || spu_channel_has_data(&ctx.ch_out_mbox) || spu_channel_has_data(&ctx.ch_out_intr_mbox))
+    memcpy(s_job_ls, ctx.ls, SPU_LS_SIZE)@SEMI@ }  /* keep the store readable */
     { extern void bl_job_post(const spu_context*, uint32_t)@SEMI@ bl_job_post(&ctx, size_bin)@SEMI@ } /* Project Blacklist */"
+        "    uint8_t* ls = (uint8_t*)calloc(1, SPU_LS_SIZE)@SEMI@"
+        "    /* Project Blacklist: one reusable SPU context per host thread. The job's local store
+     * is built straight into it. Was: calloc 256 KB + zeroed stack context + 256 KB copy +
+     * free, per job (~6,300 jobs/s on the jc 0 chain, fb_run152/156). A nested job on the
+     * same thread (never seen) gets its own heap context. */
+    static _Thread_local spu_context* bl_tctx@SEMI@ static _Thread_local int bl_depth@SEMI@
+    spu_context* bl_cp = bl_depth ? (spu_context*)malloc(sizeof(spu_context))
+                                  : (bl_tctx ? bl_tctx : (bl_tctx = (spu_context*)malloc(sizeof(spu_context))))@SEMI@
+    if (!bl_cp) return -1@SEMI@
+    bl_depth++@SEMI@
+    spu_context_init(bl_cp, 0)@SEMI@
+    uint8_t* ls = bl_cp->ls@SEMI@"
+        "    spu_context ctx@SEMI@
+    spu_context_init(&ctx, 0)@SEMI@"
+        "#define ctx (*bl_cp)   /* Project Blacklist: the per-thread context above */"
+        "    memcpy(ctx.ls, ls, SPU_LS_SIZE)@SEMI@"
+        "    /* Project Blacklist: ls already is ctx.ls */"
+        "    free(ls)@SEMI@
+    return 0@SEMI@
+}"
+        "    bl_depth--@SEMI@ if (bl_cp != bl_tctx) free(bl_cp)@SEMI@  /* Project Blacklist */
+    return 0@SEMI@
+}
+#undef ctx"
         "    ctx.gpr[1]._u32[1] = (sp > stk_base) ? (sp - stk_base) : 0u@SEMI@"
         "    /* Project Blacklist: the JOBCRT writes DEADBEEF stack guards in the 32 bytes BELOW
      * sp - word1. With word1 = sp - stk_base they overwrote the end of the buffer under

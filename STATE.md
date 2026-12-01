@@ -133,6 +133,43 @@ fb_run100 (scratch/run100.sh) = FP32_RT=1 + draw CSV + LD_DRAW_DUMP at 14400: fi
     fb_run147/148 13.6-14.0) then scratch/run152.sh (PROF + HOSTPROF): find the new limit, starting with tid 11's
     0x00BF52A4 counter wait (func_00BF529C, obj [0x02003D70]). src/gen/spujob is generated (ignored): rerun
     .venv/Scripts/python scripts/lift_spujob.py game/PS3_GAME/USRDIR/EBOOT.elf on a fresh checkout.
+  - RESUME HERE (2026-12-01 ~9 AM, single terminal; AI naming finished + README updated, 38c7102):
+    fps with the 4 lifted JQ overlays, TRUE DEFAULTS: fb_run151 12.8 fps (p50 69.9, drawn >=55 ms 1238), fb_run153
+    13.9 (p50 63.2, drawn 1351), 0 FATAL both -> mean 13.35 = same as fb_run147/148 (13.6/14.0): the overlay fix
+    removed tid 11's JQ wait but gave NO fps. fb_run152 (PROF 760-820 + HOSTPROF 720-780, 12.7 fps): tid 11 =
+    40.3% 0x00BF52A4 (was 20.5%) + 48% RSX label waits (0xBDE8D8 via 01290128 28.2%, 0129023C 17.7%, 0128E98C 2.2%);
+    main tid 6 = 50.5% worker event wait (idle) + 33.1% label wait 0xBDE8D8 via 0x00BE62BC (was 11%). Host: render
+    thread (unnamed) runs 29% (sink_end_impl 5.3%, get_pso 3.8%, vertex_remap_build 1.9%, tex hash 1.5%);
+    "spurs jc 0" runs 61% (memcpy 15%, spu__x4_fa_fix 5%, jobs spujob_343F840C4887F4E4_*); "spurs jc 1" 8%;
+    3 "spurs pm" ~44% each (spu_lockline_lock 13%, spu_wrch 9%). => game waits on RSX AND on SPU, render
+    thread idle 71%.
+    0x00BF52A4 = func_00BF529C(obj): while (*(u32*)[obj+4] != 0) usleep(1) (lwarx read). Called from
+    func_00BEC3E4 (single caller 0x00BE13CC) for obj = [0x02003D70] then [0x02003D74]; the lr says the first.
+    Both are stored by func_00BEC00C (s:DecalHash) next to s:SPURingBuffer setup (0x21F2xxx statics) -> tid 11
+    waits for an SPU ring buffer to DRAIN. Lead: cellSpurs.c jc_thread runs a job chain's jobs SERIALLY on one
+    host thread ("one virtual SPU", SYNC = no-op); the PS3 runs them on up to 5-6 SPUs. If the ring consumer is
+    jc 0's chain, running independent jobs between SYNCs in parallel would cut this wait.
+    fb_run154 (scratch/run154.sh, 420 s, PS3_WAIT_OBJ=BF52A4): obj + counter address. Then
+    PS3RECOMP_SPU_PUT_WATCH=<counter ea> to see which SPU job writes it.
+    fb_run154: obj 0x114611F0, counter EA [obj+4] = 0x114DFA50 (36 pending). Heap address: NOT stable between
+    runs (fb_run156: obj 0x1141F680, counter 0x1142DC30). fb_run155 (PUT_WATCH + PPU_WWATCH at 0x114DFA50) saw
+    only boot-time PPU writes (other data at that address that run). Both jc chains (0x112C6700, 0x113AE300) are
+    created with maxContention=1, so the PS3 also runs their jobs serially: parallelising the chain is wrong.
+    fb_run156 SPU_JOBPROF=20: per 20 s, image 36 = spujob_343F840C4887F4E4 125,800 jobs, 15.25 s (0.12 ms/job,
+    ~76% of one core), image 53 51,500 jobs 2.1 s, image 29 145 jobs 0.08 s. => image 36 throughput is the
+    SPU-side limit.
+    FIX TRY (CMakeLists spurs_job.c patch, built 9:06 AM): spu_run_spurs_job did per job calloc(256 KB) +
+    spu_context_init of a stack context (memset 256 KB) + memcpy ls->ctx.ls 256 KB + memcpy ctx.ls->s_job_ls
+    256 KB + free. Now: one _Thread_local spu_context per host thread (nested job -> own malloc), LS built
+    directly in ctx.ls (`#define ctx (*bl_cp)` for the rest of the function, #undef after), s_job_ls copy only
+    when the job posted an outbound (intr) mailbox (the SPU printf service is its only reader);
+    BLACKLIST_JOB_LS_COPY=1 = always copy. fb_run157/158 (scratch/run157.sh, run158.sh) = fps A/B vs fb_run151/153.
+    RESULT: fb_run157 15.0 fps (p50 57.7, drawn >=55 ms 1382), fb_run158 15.1 (p50 55.7, drawn 1363), 0 FATAL /
+    stuck / pure-virtual; vs fb_run151/153 12.8/13.9 (p50 69.9/63.2, drawn 1238/1351) = +13% fps. Frame 21840
+    identical in content to fb_run153 (same scene, no artefacts). DEFAULT ON (committed). NEXT: re-PROF (as
+    run152) to see whether tid 11's 0x00BF52A4 drain wait shrank and what limits now; then image 36 itself
+    (0.12 ms/job: memcpy staging of io/cache lists, spu__x4_fa_fix 5% = slow path of spu_fa when a lane is
+    denormal/large-gap).
   - (older) RESUME HERE (2026-11-30 ~8:30 PM, single terminal). World renders correctly (NV0039 fix), stable 900 s runs.
     Gameplay ~12.8 presents/s (~7-8 drawn frames/s). Run recipe: the standard one WITHOUT BLACKLIST_JQ_OVERLAY=0
     (scratch/run124.sh is the template; add BLACKLIST_FRAMETIME=700,880 for fps, BLACKLIST_HOSTPROF=720,780 for
