@@ -577,11 +577,44 @@ static ID3D12PipelineState* build_pso("
         "    if (g_bl_points_draw) bl_points_writeback(target)@SEMI@"
         "    if (g_bl_points_draw) bl_points_writeback(target)@SEMI@
     bl_fptr_after_draw(target)@SEMI@"
+        # Render-thread costs (fb_run160 line profile, BL_LINE_PROFILE): 68% of sink_end_impl was the
+        # per-texture-unit linear scan of up to 1024 colour surfaces for one at the texture's address; most
+        # textures are not render targets. A 65,536-bit bloom of every (location, offset) a surface was ever
+        # created at skips the scan when the bit is clear (a surface only gets its address at the one place
+        # below; stale bits just cost a scan). 76% of get_pso was the byte-wise FNV of render_state_t: a
+        # one-entry memo of (key in, rs bytes) -> key out returns the same value without rehashing.
+        "static u64 fnv1a(const void* data, u32 n, u64 h)@SEMI@"
+        "static u64 fnv1a(const void* data, u32 n, u64 h)@SEMI@
+static u64 bl_surf_bloom[1024]@SEMI@   /* Project Blacklist: (location, offset) of every created surface */
+static u32 bl_surf_bit(u32 location, u32 offset)
+{ u64 k = ((u64)location << 32 | offset) * 0x9E3779B97F4A7C15ull@SEMI@ return (u32)(k >> 48)@SEMI@ }
+static int bl_surf_maybe(u32 location, u32 offset)
+{ static int off = -1@SEMI@ if (off < 0) off = getenv(\"BLACKLIST_SURF_BLOOM\") && getenv(\"BLACKLIST_SURF_BLOOM\")[0] == '0'@SEMI@
+  const u32 b = bl_surf_bit(location, offset)@SEMI@ return off || (bl_surf_bloom[b >> 6] >> (b & 63) & 1)@SEMI@ }"
+        "    s->location = location@SEMI@ s->offset = offset@SEMI@ s->w = want_w@SEMI@ s->h = want_h@SEMI@"
+        "    s->location = location@SEMI@ s->offset = offset@SEMI@ s->w = want_w@SEMI@ s->h = want_h@SEMI@
+    { const u32 bl_b = bl_surf_bit(location, offset)@SEMI@ bl_surf_bloom[bl_b >> 6] |= 1ull << (bl_b & 63)@SEMI@ } /* Project Blacklist */"
+        "        if (!zeta_pref && !current_feedback) { u32 best_gen = 0@SEMI@"
+        "        if (!zeta_pref && !current_feedback && bl_surf_maybe(t.location, t.offset)) { u32 best_gen = 0@SEMI@ /* Project Blacklist: bloom */"
+        "        key = fnv1a(&rs, sizeof(rs), key)@SEMI@"
+        "        { /* Project Blacklist: one-entry memo, same value as fnv1a(&rs, sizeof(rs), key) */
+          static render_state_t bl_rs_last@SEMI@ static u64 bl_rs_in, bl_rs_out@SEMI@ static int bl_rs_ok@SEMI@
+          if (bl_rs_ok && key == bl_rs_in && memcmp(&rs, &bl_rs_last, sizeof(rs)) == 0) key = bl_rs_out@SEMI@
+          else { bl_rs_in = key@SEMI@ bl_rs_last = rs@SEMI@ key = fnv1a(&rs, sizeof(rs), key)@SEMI@ bl_rs_out = key@SEMI@ bl_rs_ok = 1@SEMI@ } }"
     DEPENDS "${LD_COMPAT_DIR}/bl_float_rt.inc" "${LD_COMPAT_DIR}/bl_float_tex.inc" "${LD_COMPAT_DIR}/bl_tex_watch.inc" "${LD_COMPAT_DIR}/bl_hlsl_alias.inc" "${LD_COMPAT_DIR}/bl_zeta_dump.inc" "${LD_COMPAT_DIR}/bl_present_pace.inc" "${LD_COMPAT_DIR}/bl_volume_tex.inc" "${LD_COMPAT_DIR}/bl_b8_alpha.inc" "${LD_COMPAT_DIR}/bl_zeta_color.inc" "${LD_COMPAT_DIR}/bl_alias_reinterp.inc" "${LD_COMPAT_DIR}/bl_draw_dump_mrt.inc"
             "${LD_COMPAT_DIR}/bl_zeta_reuse.inc" "${LD_COMPAT_DIR}/bl_pso_manifest.inc"
             "${LD_COMPAT_DIR}/bl_pso_timing.inc" "${LD_COMPAT_DIR}/bl_fp_trace_rt.inc"
             "${LD_COMPAT_DIR}/bl_dxt_surf_alias.inc" "${LD_COMPAT_DIR}/bl_mip_clamp.inc"
             "${LD_COMPAT_DIR}/bl_tex_hint.inc")
+
+# Vertex de-duplication (fb_run160: rsx_vertex_remap_build 9.9% of the render thread): the probe mask
+# was the table's whole capacity, which only grows (largest draw ever seen), so every small draw scattered
+# its keys over a huge, cold table. Slots are validated by generation, so masking to the size this draw
+# needs (>= 2 x count) is exact.
+bl_patch_upstream(libs/video/rsx_vertex_compact.c
+    REPLACE
+        "    const u32 mask = remap->slot_capacity - 1u@SEMI@"
+        "    const u32 mask = slot_capacity - 1u@SEMI@   /* Project Blacklist: this draw's size, not the high-water capacity */")
 
 # RSX fragment-program decompiler (src/compat/fp_decompiler, session C): destination
 # precision, fp16 rounding, h/r register aliasing, raw packed words, SRC2 abs. Found
@@ -996,6 +1029,15 @@ if(WIN32)
     # BL_PERF_PROFILE: a linker map for scripts/hostprof_sym.py (BLACKLIST_HOSTPROF samples -> functions).
     if(BL_PERF_PROFILE)
         target_link_options(ProjectBlacklist PRIVATE "/MAP:${CMAKE_BINARY_DIR}/ProjectBlacklist.map")
+    endif()
+    # BL_LINE_PROFILE (default OFF): CodeView line info for the patched live-draw renderer + a PDB, so
+    # `scripts/hostprof_sym.py --lines` can turn BLACKLIST_HOSTPROF samples into source lines.
+    option(BL_LINE_PROFILE "line info for rsx_live_draw.c + PDB (host profiler line view)" OFF)
+    if(BL_LINE_PROFILE)
+        set_property(SOURCE "${CMAKE_BINARY_DIR}/patched/rsx_live_draw.c"
+                     DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" "${PS3RECOMP_DIR}"
+                     APPEND PROPERTY COMPILE_OPTIONS "/Z7")
+        target_link_options(ProjectBlacklist PRIVATE "/DEBUG:FULL" "/OPT:REF" "/OPT:ICF")
     endif()
 endif()
 

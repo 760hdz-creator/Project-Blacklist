@@ -170,6 +170,38 @@ fb_run100 (scratch/run100.sh) = FP32_RT=1 + draw CSV + LD_DRAW_DUMP at 14400: fi
     run152) to see whether tid 11's 0x00BF52A4 drain wait shrank and what limits now; then image 36 itself
     (0.12 ms/job: memcpy staging of io/cache lists, spu__x4_fa_fix 5% = slow path of spu_fa when a lane is
     denormal/large-gap).
+    fb_run159 (PROF+HOSTPROF after ff003dd, 14.7 fps with profilers): tid 11 still 41.3% 0xBF52A4 + 45% label
+    waits; main 33% label. Render thread now runs 46% (sink_end_impl 11.2%, get_pso 5.4%, vertex_remap_build
+    5.3%, tex hash 1.8%) -> the renderer is the main limit. jc 0's remaining "running" is mostly ntdll (chain
+    polling), jobs themselves are small now.
+    HOSTPROF BUG fixed (src/compat/host_prof.cpp): the "busy thread gets every RIP" test compared with ALL
+    threads' samples, so every thread printed only its top 20 RIPs; per-function numbers of fb_run125-159 are
+    top-20-only. Now: running >= 2% of the thread's own samples.
+    NEW: -DBL_LINE_PROFILE=ON (CMakeLists): /Z7 on the patched rsx_live_draw.c + /DEBUG:FULL /OPT:REF /OPT:ICF
+    -> build/d3d12/ProjectBlacklist.pdb (447 MB); `hostprof_sym.py ... --lines sink_end_impl [--thread X]`
+    prints samples per source line (llvm-symbolizer). build/d3d12 is configured with it ON now.
+    fb_run160 (scratch/run160.sh) = HOSTPROF only on that build -> line view of sink_end_impl / get_pso.
+    fb_run160 (14.2 fps, HOSTPROF): render thread runs 62% with full RIP lists: rsx_vertex_remap_build 9.9%,
+    sink_end_impl 8.8% (line 7701 = 68%: per texture unit linear scan of up to 1024 surfaces), get_pso 6.9%
+    (line 4986 = 76%: byte FNV of render_state_t), vertex decode/fetch ~13%, nvwgf2umx 3.5%, gcm walker ~5%.
+    FIXES (CMakeLists patches): surface bloom (65,536 bits of created (location, offset); scan skipped when clear;
+    BLACKLIST_SURF_BLOOM=0 = off), one-entry render_state memo in get_pso (same key value), and
+    rsx_vertex_compact.c remap probe mask = this draw's table size, not the high-water capacity.
+    fb_run161/162 (bloom + memo): 14.8 / 15.0 fps vs 15.0 / 15.1 -> NO fps change (drawn +1%), image OK.
+    => render-thread CPU is not the frame limit now. [rsx-perf] per drawn frame (~110-124 ms): draw_cpu 26-39,
+    fetch_pack 9, flush 7-19 + fence 7-19, readback=3 (bl_points_vis.inc: one synchronous flush per POINTS
+    draw). ld_flush is FULLY SYNCHRONOUS (Close, Execute, Signal, wait for idle): CPU recording and GPU execution
+    never overlap, the present waits the whole GPU frame. BIG LEAD: keep 1 frame in flight (wait the previous
+    frame's fence at present; needs double command allocators and ring/retire/readback/guest-writeback paths
+    that today assume idle after every flush). Deferring the 3 points readbacks alone saves only submit
+    overhead because nothing overlaps anyway.
+    fb_run163 (+ vertex remap patch): 14.8 fps, p50 59.9, drawn 1402, 0 FATAL, image OK. All three renderer CPU
+    patches are fps-NEUTRAL (kept: exact, cheaper). Avg draw_cpu per [rsx-perf] line 16-17 ms either way.
+    RESUME HERE (2026-12-01 ~11:15 AM): baseline now ~15 fps (fb_run157/158/161/162/163: 15.0 15.1 14.8 15.0
+    14.8). NEXT candidates: (1) 1 frame in flight in rsx_live_draw (see BIG LEAD above; large, needs care);
+    (2) tid 11's SPURingBuffer drain wait 0x00BF52A4 (41%): find the decrementer (address changes per run:
+    resolve [[0x02003D70]+4] at runtime in a compat diag, then arm a watch); (3) image 36 job cost.
+    build/d3d12 is configured BL_PERF_PROFILE=ON + BL_LINE_PROFILE=ON.
   - (older) RESUME HERE (2026-11-30 ~8:30 PM, single terminal). World renders correctly (NV0039 fix), stable 900 s runs.
     Gameplay ~12.8 presents/s (~7-8 drawn frames/s). Run recipe: the standard one WITHOUT BLACKLIST_JQ_OVERLAY=0
     (scratch/run124.sh is the template; add BLACKLIST_FRAMETIME=700,880 for fps, BLACKLIST_HOSTPROF=720,780 for

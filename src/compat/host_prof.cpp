@@ -136,7 +136,8 @@ static DWORD WINAPI hp_thread(LPVOID)
                 (unsigned long long)(st.samples - wait));
         std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
         /* busy threads get their whole RIP list (hostprof_sym.py sums it per function); idle ones the top 20 */
-        const size_t cap = (st.samples - wait) * 50 >= total ? v.size() : 20;
+        /* busy = running >= 2% of THIS thread's samples (was: of all threads' samples, so every thread got only 20 RIPs) */
+        const size_t cap = (st.samples - wait) * 50 >= st.samples ? v.size() : 20;
         for (size_t i = 0; i < v.size() && i < cap; i++)
             fprintf(f, "  %8u  %5.1f%%  %s\n", v[i].second, 100.0 * v[i].second / (double)st.samples,
                     where(v[i].first).c_str());
