@@ -1440,18 +1440,15 @@ Vulkan SDK 1.4.363.0. No FFmpeg needed (game uses Bink + MultiStream, no cellVde
     Your NN is NN". Merge: `ai_name.py solo c` -> c_verdicts.json, then `ai_name.py apply out/symbols/ai/c_verdicts.json`
     (kept = reviewer A, or reviewer's corrected name sharing >= 2/3 of the method words = "agreed").
     Calibration (hold-out, blind): 42 kept, 0 wrong (34 right, 8 close/structural), 8 unsure.
-    Status 2026-12-01 (paused by user to save resources): prop_01..45 and rev_01..42 done (prop 01-10 by Fable, rest
-    and all reviews by Opus); lists 01-42 applied (`solo c` + `apply`): c kept 1,726, unsure 973 (unsure count
-    includes prop_43-45, which have no review yet). Coverage fb_run144: 3,653/4,417 named = 82.7% (strong 197,
-    medium 887, weak 569, ai 2,000, none 764). Stopped mid-run, no output written: rev_43/44/45, prop_46/47/48.
-    Review acceptance per list ranges 15/60 (rev_35) to 56/60 (rev_31); spot checks of rev_19/27/31 (the high ones)
-    found easy code with solid evidence (zlib, cJSON, dlmalloc, cellFs/cellHttp/cellSpurs imports), not a lax reviewer.
-    Gap: prop_08 is missing 003B051C (it has a packet; the Fable agent skipped it): put it in a catch-up
-    c/list_52.txt and run prop+rev 52. Hard floor: 0000F6E8 has no ELF packet.
-    Rejected names stay out (default; user did not pick). OPEN USER DECISION: add the reviewer's corrected name
-    (NAME line of a NEITHER verdict in rev_NN.json) as a lower-status `ai?:` entry to reach "all named"?
-    NEXT: rev 43-45, prop+rev 46-51 + 52 (6 agents at once on Opus; ~110k-250k tokens each, 3-5 min), apply, then
-    docs/SYMBOLS.md "AI names" (method + hold-out calibration 42 kept / 0 wrong) and commit locally (8gram Labs).
+    DONE 2026-12-01: all 52 lists proposed and reviewed (list_52 = 003B051C, the one prop_08 skipped; prop 01-10
+    by Fable, everything else by Opus). `solo c` + `apply`: 3,033 proposals/reviews, kept 2,107 (agreed 161,
+    confirmed 1,946), unsure 926; store agreed 331, confirmed 2,051, unsure 951. Coverage fb_run144:
+    3,834/4,417 named = 86.8% (strong 197, medium 887, weak 369, ai 2,381, none 583). Last lists' acceptance:
+    rev 43-52 = 51, 40, 49, 42, 25, 40, 44, 48, 22/33, 1/1 of 60. docs/SYMBOLS.md "Ranks 300+" has method,
+    calibration (42 kept / 0 wrong / 8 unsure) and result.
+    Rejected names stay out (user did not pick). OPEN USER DECISION: add the reviewer's corrected name
+    (NAME line of a NEITHER verdict in rev_NN.json) as a lower-status `ai?:` entry for the 926 unsure?
+    Also open: 25 unsure of top300 (top300_verdicts.json); 0000F6E8 has no ELF packet.
     Check helper: every c/prop_NN.json / rev_NN.json must load as JSON and hold every address of list_NN.txt.
 - Milestone 4 (approved 2026-11-27): press-start text/UI overlay visible, then controller input reaches
   the main menu. Verify with LD_FRAME_DUMP frames. Vulkan target later (draw engine needs guest programs

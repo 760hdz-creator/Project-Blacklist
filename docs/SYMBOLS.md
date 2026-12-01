@@ -185,5 +185,38 @@ behaviour, not recovered symbols: read the reason before relying on one.
   label reaches the target. It matches the manual finding but is not merged: its `strong`
   `lv2:sys_timer_usleep~9` name wins. That `syscall` rule (<= 32 instructions, one `sc`) should also
   require no other call. func_00BDE7E0 = `ai:AcquireRecursiveExclusiveLock`.
-- Open: 25 unsure; 3,033 ranked none/weak functions not done (ranks 300+; 54 Gemini proposals for
-  ranks 300-899 are in `out/symbols/ai/replies/b2_gemini`, packets and prompts are built).
+- Open: 25 unsure (`top300_verdicts.json`).
+
+### Ranks 300+ (all remaining hot none/weak functions, 2026-12-01)
+Method: one proposer agent and one independent reviewer agent (Claude Opus; lists 01-10 proposed by
+Fable) per list of 60 functions, no browser models. Instructions are files, so every agent gets the same
+prompt: `out/symbols/ai/c/PROPOSE.md` and `REVIEW.md` (hold-out variants `PROPOSE_HO.md`,
+`REVIEW_HO.md`). Lists `c/list_01..52.txt` (3,034 addresses; list_52 is the one function list 08's
+proposer skipped), outputs `c/prop_NN.json` and `c/rev_NN.json` (address -> `NAME/CONFIDENCE/REASON`
+and `VERDICT: A|NEITHER / NAME / REASON`). The reviewer works out the function from the disassembly
+before it reads the proposal and answers NEITHER for any class or purpose taken from a `[weak]` hint
+alone.
+
+```
+.venv/Scripts/python -I scripts/ai_name.py solo c          # c_verdicts.json
+.venv/Scripts/python -I scripts/ai_name.py apply out/symbols/ai/c_verdicts.json
+.venv/Scripts/python -I scripts/symbolize.py --coverage out/m5/fb_run144.log
+```
+
+`solo` keeps a name when the reviewer says A (`confirmed`), or when the reviewer's corrected name
+shares at least 2/3 of the method words with the proposal (`agreed`); everything else is `unsure`.
+Rejected names (NEITHER with a different meaning) stay out of the symbol table; the reviewer's
+corrected name is kept only in `rev_NN.json`.
+
+Calibration (blind hold-out of 50 functions with strong/medium names hidden, `_HO` prompts): 42 kept,
+0 wrong (34 right, 8 close or structural), 8 unsure.
+
+Result: 3,033 proposals, 3,033 reviews (0000F6E8 has no ELF packet). Kept 2,107 (agreed 161,
+confirmed 1,946), unsure 926. Reviewer acceptance per list ranges from 15/60 (rev_35) to 56/60
+(rev_31); spot checks of the high lists found easy code with solid evidence (zlib, cJSON, dlmalloc,
+cellFs/cellHttp/cellSpurs imports). Store `out/symbols/ai_names.json`: agreed 331, confirmed 2,051,
+unsure 951.
+
+fb_run144 hot coverage: 2,762/4,417 (62.5%) after the top 300 -> 3,834/4,417 named (86.8%: strong
+197, medium 887, weak 369, ai 2,381, none 583). Open: the 926 unsure (reviewer's corrected names in
+`rev_NN.json` could be a lower-status entry if wanted) and 0000F6E8.
