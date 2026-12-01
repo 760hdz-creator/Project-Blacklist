@@ -21,6 +21,8 @@ Name sources (strongest first, a weaker one never overrides a stronger one):
           strings referenced by exactly one function
   weak    call-graph propagation: thin wrappers, sole-caller helpers,
           functions that only reach a few imports
+  ai      out/symbols/ai_names.json (scripts/ai_name.py): model-proposed names for
+          unnamed and weak functions, merged at load time, printed as ai:<name>
 
 Python stdlib only. Run with .venv/Scripts/python -I.
 """
@@ -1725,7 +1727,7 @@ class Builder:
 # --------------------------------------------------------------- symbolizer
 
 class Symbols:
-    def __init__(self, path):
+    def __init__(self, path, ai=True):
         if not os.path.exists(path):
             raise SystemExit(f"{path} missing: run 'symbolize.py build' first")
         j = json.load(open(path))
@@ -1738,6 +1740,26 @@ class Symbols:
             st = sorted(int(x, 16) for x in m["functions"])
             self.prx.append((int(m["base"], 16), int(m["end"], 16), st))
             self.names.update({int(x, 16): v for x, v in m["names"].items()})
+        if ai:
+            self.merge_ai(os.path.join(os.path.dirname(os.path.abspath(path)), "ai_names.json"))
+
+    def merge_ai(self, path):
+        """Lowest tier: names two language models agreed on (scripts/ai_name.py). They fill
+        unnamed functions and replace weak hints only, and always print as ai:<name>."""
+        if not os.path.exists(path):
+            return
+        seen = collections.Counter()
+        for a, v in sorted(json.load(open(path, encoding="utf-8")).get("names", {}).items()):
+            fa = int(a, 16)
+            cur = self.names.get(fa)
+            if v.get("status") not in ("agreed", "confirmed") or not v.get("name"):
+                continue
+            if cur and cur["confidence"] in ("strong", "medium"):
+                continue
+            seen[v["name"]] += 1
+            nm = "ai:" + v["name"] + (f"~{seen[v['name']]}" if seen[v["name"]] > 1 else "")
+            self.names[fa] = {"name": nm, "confidence": "ai", "source": "ai",
+                              "evidence": v.get("reason", ""), "hint": cur["name"] if cur else None}
 
     def func_of(self, a):
         """Function start for an EBOOT address (None outside the EBOOT code)."""
@@ -1858,7 +1880,7 @@ def coverage(paths, sym):
     n = len(uniq)
     wsum = sum(uniq.values())
     out = [f"hot functions: {n} unique (from [PROF] lr/chain and [GSTACK] frames)"]
-    for c in ("strong", "medium", "weak", "none"):
+    for c in ("strong", "medium", "weak", "ai", "none"):
         out.append(f"  {c:6s} {by[c]:5d} ({100.0 * by[c] / max(n, 1):5.1f}%)  "
                    f"sample weight {100.0 * byw[c] / max(wsum, 1e-9):5.1f}%")
     named = n - by["none"]
