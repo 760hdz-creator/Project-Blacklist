@@ -39,7 +39,7 @@ What works today:
 
 What doesn't work yet:
 
-- Speed. In gameplay it runs at about **14 frames per second** (it was about 10 on 2026-11-30). The
+- Speed. In gameplay it runs at about **15 frames per second** (it was about 10 on 2026-11-30). The
   target is a steady 30.
 - Some graphics effects still need checking, and nothing past the first mission has been tested.
 
@@ -50,7 +50,7 @@ What doesn't work yet:
   versions the graphics card uses for things far away were empty. Two fixes: we now run a PS3 memory-copy
   command that was being skipped (that is what fills those smaller versions), and as a safety net the renderer
   ignores any smaller version that is still empty.
-- **Faster frames (about 10 to 14 fps).** The gain came from these changes:
+- **Faster frames (about 10 to 15 fps).** The gain came from these changes:
   1. The renderer looked up every texture with a long list search. It now remembers where it found the texture
      last time, which cut its drawing work by about 40%.
   2. The game often stops and waits for the graphics side to reach a marker. Our renderer used to notice only
@@ -59,19 +59,29 @@ What doesn't work yet:
   3. Gameplay frames are no longer held back by the pacing that keeps videos smooth.
   4. Four of the helper-processor (SPU) programs had slipped through our converter and were being run the slow
      way, one instruction at a time. They are now converted like the rest. One game thread used to spend half
-     its time waiting on them; now it almost never waits. How much fps this adds is being measured now.
+     its time waiting on them; now it almost never waits. On its own this did not change fps.
+  5. One SPU job runs about 6,300 times a second. Each time, our job loader cleared, copied and freed about 1 MB
+     of memory. It now reuses the same memory and skips the copy unless the job prints a debug message. This
+     took gameplay from about 13.4 to about 15 fps.
 - **Smooth intro video.** Frames are now shown at an even pace in videos and menus, which fixed the judder.
 - **Function names for 87% of the hot code.** See "AI names" under the tools below.
 
 ## Plan
 
-## Plan
+Done:
 
 1. Decrypt and analyze `EBOOT.BIN` (SELF to ELF), map PPU functions and imports.
 2. PPU recompiler: PowerPC 64 + VMX/AltiVec to C.
 3. HLE for the PS3 system modules the game imports (cellSysutil, cellFs, cellGcm, ...).
-4. SPU jobs: recompile or HLE.
-5. RSX/GCM command stream to a native renderer.
+4. SPU jobs: recompiled ahead of time, plus the ones the game loads while it runs.
+5. RSX/GCM command stream to a native D3D12 renderer.
+
+Next (speed, to reach a steady 30 fps):
+
+1. Let the graphics card draw one frame while the PC side already prepares the next. Today each waits for the
+   other, so they never work at the same time.
+2. Find what one game thread waits on for 41% of its time (a counter in the game's graphics-memory ring buffer).
+3. Make the busiest SPU job cheaper.
 
 ## What's new in this recomp
 
@@ -137,6 +147,8 @@ opens the game window on your second monitor so it never covers your work.
   - `BLACKLIST_HOSTPROF=<from>,<to>`: the same for our PC-side code (renderer, SPU helpers). Turn the result into
     readable names with `python scripts/hostprof_sym.py out/hostprof.txt build/d3d12/ProjectBlacklist.map`
     (needs a build with `-DBL_PERF_PROFILE=ON`).
+  - Line view: add `--lines <function name>` to the same command to see which source lines inside that function
+    take the time. Needs a build with `-DBL_LINE_PROFILE=ON` too (works for the renderer file).
   - `BLACKLIST_LOCKLINE_STATS=<seconds>`: counts how often the helper processors fight over the same piece of
     memory, and where. It showed that all of the fighting is over one job-queue lock, and that the lock is not
     what slows the frame down.
