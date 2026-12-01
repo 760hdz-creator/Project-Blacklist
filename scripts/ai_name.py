@@ -517,6 +517,9 @@ def tokens(name):
     return {t.lower() for t in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+", name)}
 
 
+STOP = {"and", "the", "of", "to", "for", "a", "on", "by", "from", "with", "in", "at", "or"}
+
+
 def same_name(a, b):
     """Cheap pre-filter only: identical method tokens. Everything else goes to cross-review."""
     ta, tb = tokens(a), tokens(b)
@@ -642,7 +645,7 @@ def cmd_solo(a):
     d = os.path.join(AI_DIR, a.dir)
     props, revs = {}, {}
     for f in sorted(os.listdir(d)):
-        if re.fullmatch(r"(prop|rev)_\w+\.json", f):
+        if re.fullmatch(a.pattern, f):
             j = json.load(open(os.path.join(d, f), encoding="utf-8"))
             (props if f.startswith("prop") else revs).update(
                 {k.upper(): v for k, v in j.items() if isinstance(v, str)})
@@ -653,13 +656,26 @@ def cmd_solo(a):
         pr = parse_text(t)
         rv = parse_text(revs.get(ad, ""))
         ok = bool(pr["name"]) and rv["verdict"].split()[:1] == ["A"]
+        # The reviewer rejected the proposal but its own corrected name describes the same
+        # behaviour (most rejections only drop a class prefix taken from a weak hint): both
+        # models agree on the meaning, so keep the reviewer's stricter name.
+        alt = rv["name"] if not ok else ""
+        ta, tp = tokens(alt) - STOP, tokens(pr["name"]) - STOP
+        same = bool(alt) and len(ta) >= 2 and len(ta & tp) >= max(2, (2 * len(ta) + 2) // 3)
+        if same:
+            res.append({"addr": ad, a.model: {"name": pr["name"], "reason": pr["reason"],
+                                               "confidence": pr["confidence"]},
+                        "review": {a.model: "corrected", "note": rv["reason"], "alt": alt},
+                        "status": "agreed", "name": alt, "reason": rv["reason"]})
+            continue
         res.append({"addr": ad, a.model: {"name": pr["name"], "reason": pr["reason"],
                                            "confidence": pr["confidence"]},
                     "review": {a.model: "confirmed" if ok else (rv["verdict"] or "missing").lower(),
                                "note": "" if ok else rv["reason"], "alt": "" if ok else rv["name"]},
                     "status": "confirmed" if ok else "unsure",
                     "name": pr["name"] if ok else "", "reason": pr["reason"] if ok else "not confirmed"})
-    path = os.path.join(AI_DIR, a.dir + "_verdicts.json")
+    tag = "" if a.pattern == r"(prop|rev)_\d+\.json" else "_" + re.sub(r"\W+", "", a.pattern)[-12:]
+    path = os.path.join(AI_DIR, a.dir + tag + "_verdicts.json")
     json.dump(res, open(path, "w", encoding="utf-8"), indent=1)
     by = collections.Counter(r["status"] for r in res)
     print(f"[ai] {a.dir}: {len(props)} proposals, {len(revs)} reviews: " +
@@ -690,6 +706,7 @@ def main():
     p = sub.add_parser("solo")
     p.add_argument("dir")
     p.add_argument("--model", default="claude")
+    p.add_argument("--pattern", default=r"(prop|rev)_\d+\.json", help="files in DIR to read")
     a = ap.parse_args()
     {"solo": cmd_solo, "collect": cmd_collect, "verdict": cmd_verdict, "rank": cmd_rank, "packets": cmd_packets, "holdout": cmd_holdout, "apply": cmd_apply}[a.cmd](a)
 
