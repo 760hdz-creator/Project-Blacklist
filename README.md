@@ -236,5 +236,19 @@ powershell -File scripts\build.ps1 -Rsx d3d12                          # or null
 
 ## Legal
 
-Splinter Cell and Splinter Cell: Blacklist are trademarks of Ubisoft. This project is not affiliated with or endorsed
-by Ubisoft or Sony. It contains no copyrighted game code or data.
+This is an unofficial fan project. It isn't made, approved or supported by Ubisoft or Sony. *Splinter Cell*,
+*Splinter Cell: Blacklist*, Sam Fisher and everything related belong to Ubisoft Entertainment. PlayStation and
+PlayStation 3 are trademarks of Sony Interactive Entertainment.
+
+- **No game files are included.** This repository only has original source code, build scripts and settings (like
+  where functions are in the game's program). It contains no game program, recompiled game code, graphics, sound,
+  video or text. The lifted code (`src/gen/`) is made on your own PC and is never published.
+- **You need to own the game.** Building only works with the program and data from your own PS3 copy of
+  *Splinter Cell: Blacklist*. Please don't ask for or share game files, disc images, EBOOTs or keys here. Those
+  issues will be closed.
+- **No piracy.** This project doesn't help anyone get the game, and it contains no keys or decryption tools.
+- **Screenshots** in `docs/screens/` were taken with this project running the author's own copy of the game. They're
+  only here to show progress.
+- **Third-party code** keeps its own license: `external/ps3recomp` is an unmodified upstream submodule.
+- **Rights holders:** if you have a concern, please open an issue or contact the maintainer, and it will be handled
+  quickly.
